@@ -66,11 +66,18 @@ export class Automation {
 		this.role = options.role;
 		this.prompt = prompts[options.role];
 		if (options.role === "setup") {
-			this.toolNames = [...localRead, "automation_options", "propose_automation"];
+			// Setup is an interactive surface like any other session: the session's full
+			// tool set (builtins and extensions) plus the two setup-only tools below.
+			this.toolNames = [];
 		} else {
 			validateTools(options.role, options.tools);
 			this.toolNames = [...options.tools];
 		}
+	}
+
+	/** Only the unattended roles are tool-bound to their approved grants; setup keeps session parity. */
+	get restrictsTools(): boolean {
+		return this.role !== "setup";
 	}
 
 	invalidateDraft() {
@@ -78,25 +85,30 @@ export class Automation {
 	}
 
 	createToolDefinitions(cwd: string, autoResizeImages: boolean): Record<string, ToolDef> {
+		// Unattended roles only: the registry is exactly the approved grant.
 		const builtins: Record<string, ToolDef> = createAllToolDefinitions(cwd, { read: { autoResizeImages } });
-		if (this.role === "setup") {
-			builtins.automation_options = {
-				name: "automation_options",
-				label: "Automation options",
-				promptSnippet: "List available models and allowed automation tools",
-				description: "List exact available provider/model IDs and allowed tool names for each unattended role.",
-				parameters: Type.Object({}),
-				execute: async () =>
-					textResult(
-						JSON.stringify({
-							models: this.registry.getAvailable().map(({ provider, id }) => ({ provider, model: id })),
-							tools: catalog,
-						}),
-					),
-			};
-			builtins.propose_automation = this.proposalTool();
-		}
 		return Object.fromEntries(this.toolNames.map((name) => [name, builtins[name]]));
+	}
+
+	/** Setup-only tools, merged into the session's normal tool set. A setup chat keeps full tool parity. */
+	createSetupExtras(): Record<string, ToolDef> {
+		const extras: Record<string, ToolDef> = {};
+		extras.automation_options = {
+			name: "automation_options",
+			label: "Automation options",
+			promptSnippet: "List available models and allowed automation tools",
+			description: "List exact available provider/model IDs and allowed tool names for each unattended role.",
+			parameters: Type.Object({}),
+			execute: async () =>
+				textResult(
+					JSON.stringify({
+						models: this.registry.getAvailable().map(({ provider, id }) => ({ provider, model: id })),
+						tools: catalog,
+					}),
+				),
+		};
+		extras.propose_automation = this.proposalTool();
+		return extras;
 	}
 
 	private proposalTool(): ToolDefinition<typeof draftSchema> {

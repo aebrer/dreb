@@ -122,11 +122,11 @@ Run one turn on an `orchestrator` or `guard` automation session. Unlike `prompt`
 {"id":"turn-1","type":"response","command":"automation_turn","success":true,"data":{"text":"The changes are ready for review."}}
 ```
 
-The initial message is sent without prompt-template or skill expansion. Set `"feedback": true` to start a turn with a visible custom message labeled `automation-guard-feedback` instead. Automation sessions use their role's foreground tools, not `subagent` or `wait`. A second in-flight automation turn, outstanding background work, terminal error, abort, failed transcript append or compaction, or lack of a fresh assistant answer returns `success: false`.
+The initial message is sent without prompt-template or skill expansion. Set `"feedback": true` to start a turn with a visible custom message labeled `automation-guard-feedback` instead. A second in-flight automation turn, outstanding background work, terminal error, abort, failed transcript append or compaction, or lack of a fresh assistant answer returns `success: false`. The unattended automation sessions use only their approved foreground tools, not `subagent` or `wait`; the setup session keeps a normal session's tools.
 
 `await client.automationTurn(message, feedback?)` returns the final assistant text. It has no client-side request timeout and rejects if the RPC process exits.
 
-Before the first prompt, send `configure_automation` once on a fresh, idle session (`await client.configureAutomation(options)`). Use a separate session for each role. For example, configure the interactive setup session with:
+Before the first prompt, send `configure_automation` once on a fresh, idle session (`await client.configureAutomation(options)`). Use a separate session for each role. A setup session keeps the tools of a normal session plus the setup-only tools; the unattended roles below are restricted to their approved tool list. For example, configure the interactive setup session with:
 
 ```json
 {"id":"setup-1","type":"configure_automation","options":{"role":"setup"}}

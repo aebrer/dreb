@@ -59,7 +59,13 @@ function scriptedModel(draft: AutomationDraft) {
 		const last = body.messages.at(-1);
 		const content = JSON.stringify(last?.content);
 		if (names.includes("propose_automation")) {
-			expect(names).toEqual(["automation_options", "find", "grep", "ls", "propose_automation", "read"]);
+			// Setup keeps a normal session's tool set (manual review: shell parity); the
+			// unattended roles below stay exactly at their approved grants.
+			expect(names).toEqual(
+				expect.arrayContaining(
+					["bash", "web_fetch", "subagent", "ask_user", "automation_options", "propose_automation"].sort(),
+				),
+			);
 			switch (++calls.setup) {
 				case 1:
 					expect(last?.role).toBe("user");
@@ -316,6 +322,18 @@ it("approves, reads and relaunches an automation through the mobile dashboard an
 	const setupCalls = stub.calls.setup;
 	expect([2, 3]).toContain(setupCalls);
 	expect(spawnClient).toHaveBeenCalledTimes(clientsBeforeApproval + 2); // worker, failed guard
+	// Manual review parity: only the unattended children spawn extension-free; the setup
+	// child is a normal session whose transcript is isolated by --session-dir.
+	const allSpawns: string[][] = [];
+	for (const call of spawnClient.mock.calls) allSpawns.push(call[0]?.args ?? []);
+	const launchSpawns = allSpawns.slice(clientsBeforeApproval);
+	expect(launchSpawns).toHaveLength(2);
+	expect(launchSpawns.every((args) => args.includes("--no-extensions") && args.includes("--session-dir"))).toBe(true);
+	const setupSpawns = allSpawns.filter((args) => args.includes("--session-dir") && !args.includes("--no-extensions"));
+	expect(
+		setupSpawns.length,
+		"the setup child spawns as a normal session with an isolated session dir",
+	).toBeGreaterThanOrEqual(1);
 
 	// The provider sends text first and cannot finish until the browser has read it.
 	const active = page.getByRole("region", { name: "Running automations" });

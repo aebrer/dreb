@@ -1689,7 +1689,14 @@ export class AgentSession {
 	setActiveToolsByName(toolNames: string[]): void {
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
-		for (const name of this._automation?.toolNames ?? toolNames) {
+		const names = this._automation?.restrictsTools ? [...this._automation.toolNames] : [...toolNames];
+		// A setup chat never loses the setup-only tools; every other tool stays selectable.
+		if (this._automation?.role === "setup") {
+			for (const name of Object.keys(this._automation.createSetupExtras())) {
+				if (!names.includes(name)) names.push(name);
+			}
+		}
+		for (const name of names) {
 			if (this._subagentsDisabledBySetting && name === "subagent") continue;
 			const tool = this._toolRegistry.get(name);
 			if (tool) {
@@ -3632,7 +3639,8 @@ export class AgentSession {
 		const previousActiveToolNames = this.getActiveToolNames();
 
 		const registeredTools = this._extensionRunner?.getAllRegisteredTools() ?? [];
-		const allCustomTools = this._automation
+		// Unattended roles run no extension and SDK tools; setup keeps a normal session's set.
+		const allCustomTools = this._automation?.restrictsTools
 			? []
 			: [
 					...registeredTools,
@@ -3655,6 +3663,14 @@ export class AgentSession {
 				definition: tool.definition,
 				sourceInfo: tool.sourceInfo,
 			});
+		}
+		if (this._automation?.role === "setup") {
+			for (const [name, definition] of Object.entries(this._automation.createSetupExtras())) {
+				definitionRegistry.set(name, {
+					definition,
+					sourceInfo: createSyntheticSourceInfo(`<automation:${name}>`, { source: "builtin" }),
+				});
+			}
 		}
 		this._toolDefinitions = definitionRegistry;
 		this._toolPromptSnippets = new Map(
@@ -3692,6 +3708,13 @@ export class AgentSession {
 		for (const tool of wrappedExtensionTools as AgentTool[]) {
 			toolRegistry.set(tool.name, tool);
 		}
+		if (this._automation?.role === "setup") {
+			// Setup-only tools execute on their own (they carry their own ctx); parity
+			// for everything else comes from the normal base/extension paths above.
+			for (const definition of Object.values(this._automation.createSetupExtras())) {
+				toolRegistry.set(definition.name, wrapToolDefinition(definition, baseToolCtxFactory));
+			}
+		}
 		this._toolRegistry = toolRegistry;
 
 		const nextActiveToolNames = options?.activeToolNames
@@ -3720,7 +3743,10 @@ export class AgentSession {
 
 	private _getBaseToolDefinitions() {
 		const autoResizeImages = this.settingsManager.getImageAutoResize();
-		if (this._automation) return this._automation.createToolDefinitions(this._cwd, autoResizeImages);
+		if (this._automation?.restrictsTools) return this._automation.createToolDefinitions(this._cwd, autoResizeImages);
+		// Setup role: falls through to the ordinary session path below, so setup's base
+		// tools are the tools of a normal session; the automation extras are merged in
+		// _refreshToolRegistry.
 		const shellCommandPrefix = this.settingsManager.getShellCommandPrefix();
 		return this._baseToolsOverride
 			? Object.fromEntries(
@@ -3804,8 +3830,9 @@ export class AgentSession {
 			Object.entries(this._getBaseToolDefinitions()).map(([name, tool]) => [name, tool as ToolDefinition]),
 		);
 
-		// Automation needs ctx.ui but must never execute extension tools, commands or event handlers.
-		const extensionsResult = this._automation
+		// Unattended roles need ctx.ui (via the empty runner) but must never execute
+		// extension tools, commands or event handlers; setup loads extensions normally.
+		const extensionsResult = this._automation?.restrictsTools
 			? { extensions: [], runtime: createExtensionRuntime() }
 			: this._resourceLoader.getExtensions();
 		if (options.flagValues) {
@@ -4074,8 +4101,7 @@ export class AgentSession {
 		onChunk?: (chunk: string) => void,
 		options?: { excludeFromContext?: boolean; operations?: BashOperations },
 	): Promise<BashResult> {
-		if (this._automation || this._configuringAutomation)
-			throw new Error("Bash is unavailable in automation sessions");
+		if (this._automation?.restrictsTools) throw new Error("Bash is unavailable in unattended automation sessions");
 		this._bashAbortController = new AbortController();
 
 		// Apply command prefix if configured (e.g., "shopt -s expand_aliases" for alias support)

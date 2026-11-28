@@ -11,9 +11,24 @@ import type { ExtensionUIContext } from "../src/core/extensions/types.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
+import { createAllToolDefinitions } from "../src/core/tools/index.js";
 import { lsToolDefinition } from "../src/core/tools/ls.js";
 import { createFauxStreamFn, fauxModel } from "./test-harness.js";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
+
+// A setup chat keeps a normal session's full tool set; only the unattended roles are
+// tool-bound. Mirror the session defaults exactly: builtins minus tmp_read, plus the
+// session-only builtins and the setup extras, in registry order.
+const setupToolNames = [
+	...Object.keys(createAllToolDefinitions("/fixture")).filter(
+		(name) => name !== "tmp_read" && name !== "skill" && name !== "tasks_update" && name !== "suggest_next",
+	),
+	"skill",
+	"tasks_update",
+	"suggest_next",
+	"automation_options",
+	"propose_automation",
+];
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -125,17 +140,16 @@ describe("automation role sessions", () => {
 		const { session, draft, approved, ask, call, propose, hook } = await setup();
 		expect(session.automationRole).toBe("setup");
 		expect(session.systemPrompt.endsWith(setupPrompt)).toBe(true);
-		expect(session.getActiveToolNames()).toEqual([
-			"read",
-			"grep",
-			"find",
-			"ls",
-			"automation_options",
-			"propose_automation",
-		]);
+		expect(session.getActiveToolNames()).toEqual(setupToolNames);
 		const options = (await call("automation_options", {})).content[0];
 		if (options.type !== "text") throw new Error("Expected text options");
 		const catalog = JSON.parse(options.text);
+		// Manual review (owner): setup is a normal session — a shell and the web are
+		// available for checking the job; only the unattended catalog excludes them.
+		expect(session.getActiveToolNames()).toEqual(
+			expect.arrayContaining(["bash", "web_fetch", "subagent", "ask_user"]),
+		);
+		expect([...catalog.tools.orchestrator, ...catalog.tools.guard]).not.toContain("bash");
 		expect(catalog.models).toEqual(
 			expect.arrayContaining([
 				{ provider: "faux", model: "worker/V1" },
@@ -185,7 +199,9 @@ describe("automation role sessions", () => {
 		await propose();
 		expect(approved).toHaveBeenCalledTimes(1);
 		expect(ask).toHaveBeenCalledTimes(2);
-		expect(hook).not.toHaveBeenCalled();
+		// A setup chat is a normal session: extension commands and events run exactly as
+		// they do anywhere else (the unattended cases below pin the opposite boundary).
+		expect(hook).toHaveBeenCalled();
 	});
 
 	it("keeps the setup prompt last when settings.json replaces the model prompt on reload", async () => {
@@ -199,12 +215,17 @@ describe("automation role sessions", () => {
 			}),
 		);
 		await session.reload();
+		// A setup chat can narrow its tool set like any session; the setup-only tools stay.
 		session.setActiveToolsByName(["bash"]);
+		expect(session.getActiveToolNames()).toEqual(["bash", "automation_options", "propose_automation"]);
+		session.setActiveToolsByName(["read", "grep", "find", "ls"]);
 		const scripted = createFauxStreamFn(["ok"]);
 		session.agent.streamFn = scripted.streamFn;
 		await session.prompt("What can we automate?");
 		expect(scripted.state.contexts[0].systemPrompt).toContain("Setup replacement");
 		expect(scripted.state.contexts[0].systemPrompt?.endsWith(setupPrompt)).toBe(true);
+		// A settings reload keeps the setup chat's selection (like any session); the setup-only
+		// tools stay active even when the user has narrowed the set to read-only inspection.
 		expect(scripted.state.contexts[0].tools?.map((t) => t.name)).toEqual([
 			"read",
 			"grep",

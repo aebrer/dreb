@@ -244,6 +244,38 @@ describe("RuntimePool", () => {
 		expect(pool.list()).toHaveLength(2);
 	});
 
+	it("gives setup runtimes normal session args and keeps unattended children extension-free", async () => {
+		const argsOf: string[][] = [];
+		const pool = new RuntimePool({
+			cliPath: "/fake/cli.js",
+			clientFactory: (options) => {
+				argsOf.push(options.args);
+				const client = makeFakeClient();
+				(client as unknown as Record<string, unknown>).configureAutomation = vi.fn(async () => {});
+				vi.mocked(client.getState).mockResolvedValue({ sessionFile: "/tmp/session.jsonl" } as never);
+				return client;
+			},
+		});
+		await pool.create("/tmp/setup", undefined, {
+			sessionDir: "/tmp/automation-sessions",
+			owner: "owner-1",
+		});
+		await pool.startAutomationChild(
+			"/tmp/work",
+			"orchestrator",
+			{ provider: "p", model: "m", tools: ["ls"] },
+			"/tmp/automation-sessions",
+		);
+
+		// Setup is a normal session: no extension flag, transcript isolated by --session-dir.
+		expect(argsOf[0]).toContain("--session-dir");
+		expect(argsOf[0]).not.toContain("--no-extensions");
+		// Unattended children stay extension-free and transcript-isolated.
+		expect(argsOf[1]).toContain("--no-extensions");
+		expect(argsOf[1]).toContain("--session-dir");
+		await pool.stopAll();
+	});
+
 	it("publishes confirmed model and thinking mutations without committing failures", async () => {
 		vi.useFakeTimers();
 		try {

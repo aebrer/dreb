@@ -35,14 +35,13 @@ function modelServer(errors: unknown[]) {
 			for await (const chunk of req) body += chunk;
 			const { model, stream, messages, tools } = JSON.parse(body);
 			expect({ model, stream }).toEqual({ model: first, stream: true });
-			expect(tools.map((t: { function: { name: string } }) => t.function.name).sort()).toEqual([
-				"automation_options",
-				"find",
-				"grep",
-				"ls",
-				"propose_automation",
-				"read",
-			]);
+			// A setup chat sends a normal session's tools (manual review: shell parity),
+			// not the old read-only subset. Exact names are pinned in the unit suite.
+			expect(tools.map((t: { function: { name: string } }) => t.function.name)).toEqual(
+				expect.arrayContaining(
+					["bash", "web_fetch", "subagent", "ask_user", "automation_options", "propose_automation"].sort(),
+				),
+			);
 			const resumed = JSON.stringify(messages.at(-1).content).includes(followUp);
 			expect(JSON.stringify(messages.at(-1))).toContain(resumed ? followUp : question);
 			if (resumed) {

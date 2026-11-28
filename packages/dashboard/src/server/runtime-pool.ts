@@ -419,7 +419,10 @@ export class RuntimePool {
 		const key = randomBytes(6).toString("hex");
 		const args = ["--ui", "dashboard", ...this.baseArgs];
 		if (automation) {
-			args.push("--no-extensions");
+			// Setup sessions keep the same tools as any other session (extensions
+			// included); the flag isolates only their saved transcripts from the normal
+			// session inventory. Unattended children stay extension-free in
+			// startAutomationChild.
 			if (automation.sessionDir) args.push("--session-dir", automation.sessionDir);
 		}
 		if (sessionPath) args.push("--session", sessionPath);
