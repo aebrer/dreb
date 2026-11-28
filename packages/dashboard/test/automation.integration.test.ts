@@ -740,8 +740,10 @@ it("resumes a launched setup, revises the job, and launches the revised draft (o
 	const second = runs.find((run) => run.draft.instructions === revisedInstructions)!;
 	expect(first).toMatchObject({ draft: firstDraft, setupFile: beforeSecond.runs[0].setupFile });
 	expect(second).toMatchObject({ draft: revisedDraft, setupFile: first.setupFile });
-	await expect.poll(async () => (await list()).runs.find(({ id }) => id === second.id)?.status).toBe("failed");
 	const revisedCard = past.getByRole("row").filter({ hasText: revisedName });
+	// The run is registered before either RPC child is ready. Wait for the terminal row
+	// with Playwright's browser timeout, not the short API polling assertion timeout.
+	await revisedCard.getByText("Run details · failed", { exact: true }).waitFor();
 	await button(revisedCard, "delete").click();
 	const confirmation = page.getByRole("dialog", { name: "delete session?", exact: true });
 	await button(confirmation, "delete").click();
