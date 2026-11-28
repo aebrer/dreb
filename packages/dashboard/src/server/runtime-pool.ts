@@ -390,25 +390,67 @@ export class RuntimePool {
 		sessionDir?: string,
 		owner = "local",
 	) {
-		const handle = await this.create(cwd, undefined, { sessionDir, owner, role });
-		const { client, key } = handle;
-		try {
-			await client.configureAutomation({ ...spec, role });
-			const { sessionFile: file } = await client.getState();
-			if (!file) throw new Error("Automation requires a saved session");
-			return {
-				file,
-				describe: () => this.describe(handle),
-				streamMessage: async () => (await client.getState(true)).streamMessage,
-				turn: (message: string, feedback?: boolean) => client.automationTurn(message, feedback),
-				close: async () => {
-					await this.stop(key);
-				},
-			};
-		} catch (err) {
-			await this.stop(key);
-			throw err;
-		}
+		let closed = false;
+		const assertOpen = () => {
+			if (closed || this.closing) throw new Error("Automation session is closed");
+		};
+		const open = async (resume?: { file: string; id: string }) => {
+			assertOpen();
+			const handle = await this.create(cwd, resume?.file, { sessionDir, owner, role });
+			try {
+				assertOpen();
+				await handle.client.configureAutomation({ ...spec, role, ...(resume && { resumeSessionId: resume.id }) });
+				const { sessionFile: file, sessionId: id } = await handle.client.getState();
+				if (!file || !id) throw new Error("Automation requires a saved session");
+				if (resume && (file !== resume.file || id !== resume.id)) {
+					throw new Error("Automation reopened a different session");
+				}
+				assertOpen();
+				return { handle, file, id };
+			} catch (err) {
+				await this.stop(handle.key);
+				throw err;
+			}
+		};
+		const { handle: initial, file, id } = await open();
+		let handle = initial;
+		let reopening: Promise<void> | undefined;
+		return {
+			file,
+			describe: async () => (handle.client.isConnected ? this.describe(handle) : undefined),
+			streamMessage: async () => {
+				const client = handle.client;
+				if (!client.isConnected) return undefined;
+				try {
+					return (await client.getState(true)).streamMessage;
+				} catch (err) {
+					if (client.isConnected) throw err;
+					return undefined;
+				}
+			},
+			turn: async (message: string, feedback?: boolean, nudge?: boolean) => {
+				assertOpen();
+				if (!handle.client.isConnected) {
+					// Reopen only on the next requested turn. A crash in this turn must
+					// still reach the scheduler as an error, not replay work behind its back.
+					reopening ??= (async () => {
+						await this.stop(handle.key);
+						handle = (await open({ file, id })).handle;
+						if (closed) await this.stop(handle.key);
+					})().finally(() => {
+						reopening = undefined;
+					});
+					await reopening;
+				}
+				assertOpen();
+				return handle.client.automationTurn(message, feedback, nudge);
+			},
+			close: async () => {
+				closed = true;
+				// If a replacement is still opening, open() sees closed and disposes it.
+				await Promise.allSettled([this.stop(handle.key), reopening]);
+			},
+		};
 	}
 
 	/** Spawn a new runtime in `cwd`, optionally opening an existing session file. */

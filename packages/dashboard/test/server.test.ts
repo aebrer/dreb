@@ -264,7 +264,7 @@ it("prevents a competing Dashboard from loading or writing the history while ano
 		historyFile: automationHistoryFile,
 		start: async () => ({
 			file: join(dir, "work.jsonl"),
-			turn: () => new Promise<string>(() => {}),
+			turn: () => new Promise<import("@dreb/coding-agent/rpc").AutomationTurnResult>(() => {}),
 			close: async () => {},
 		}),
 	});
@@ -540,8 +540,8 @@ describe("closed automation setup resume", () => {
 	it("confirms Stop when saving the final report fails and preserves the last accepted findings", async () => {
 		const { base, dir, pool, key, file, clients } = await fixture();
 		const close = vi.fn(async () => {});
-		const pending = Promise.withResolvers<string>();
-		const work = vi.fn().mockResolvedValueOnce("I wrote the index.").mockReturnValue(pending.promise);
+		const pending = Promise.withResolvers<import("@dreb/coding-agent/rpc").AutomationTurnResult>();
+		const work = vi.fn().mockResolvedValueOnce({ text: "I wrote the index." }).mockReturnValue(pending.promise);
 		const describeChild = vi.fn(async () => {
 			throw new Error("This fixture does not describe live children");
 		});
@@ -557,7 +557,7 @@ describe("closed automation setup resume", () => {
 			.mockResolvedValueOnce({
 				file: join(dir, "guard.jsonl"),
 				describe: describeChild,
-				turn: async () => "Verify the index.\nCONTINUE",
+				turn: async () => ({ decision: { action: "continue", report: "Verify the index." } }),
 				streamMessage: async () => undefined,
 				close: async () => {},
 			});
@@ -579,7 +579,7 @@ describe("closed automation setup resume", () => {
 			expect(save).toHaveBeenCalledOnce();
 		} finally {
 			save.mockRestore();
-			pending.resolve("Too late");
+			pending.resolve({ text: "Too late" });
 		}
 		const inventory = (await (await fetch(`${base}/api/automations`)).json()) as {
 			runs: AutomationRun[];

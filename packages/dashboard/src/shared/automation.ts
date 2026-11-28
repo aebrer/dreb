@@ -11,6 +11,8 @@ export interface AutomationRun {
 	compactions: number;
 	decisions: { action: "continue" | "stop"; report: string; at: number }[];
 	report?: string;
+	/** An unresolved guard review; does not authorize another turn. */
+	reviewIssue?: string;
 	setupFile: string;
 	/** Identity and working directory recorded at launch. Older runs have only setupFile. */
 	setupSession?: { id: string; cwd: string };

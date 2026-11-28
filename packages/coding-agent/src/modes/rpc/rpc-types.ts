@@ -8,7 +8,7 @@
 import type { AgentMessage, ThinkingLevel } from "@dreb/agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent, Model, Transport } from "@dreb/ai";
 import type { AgentSessionEvent, ConfigureAutomationOptions, SessionStats } from "../../core/agent-session.js";
-import type { AutomationDraft } from "../../core/automation.js";
+import type { AutomationDraft, AutomationTurnResult } from "../../core/automation.js";
 import type { BashResult } from "../../core/bash-executor.js";
 import type { CompactionResult } from "../../core/compaction/index.js";
 import type { DispatchArbitrationRecord } from "../../core/dispatch-arbiter.js";
@@ -25,7 +25,7 @@ import type { SourceInfo } from "../../core/source-info.js";
 export type RpcCommand =
 	// Prompting
 	| { id?: string; type: "configure_automation"; options: ConfigureAutomationOptions }
-	| { id?: string; type: "automation_turn"; message: string; feedback?: boolean }
+	| { id?: string; type: "automation_turn"; message: string; feedback?: boolean; nudge?: boolean }
 	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
@@ -316,7 +316,7 @@ export interface RpcSessionState {
 // Success responses with data
 export type RpcResponse =
 	| { id?: string; type: "response"; command: "configure_automation"; success: true }
-	| { id?: string; type: "response"; command: "automation_turn"; success: true; data: { text: string } }
+	| { id?: string; type: "response"; command: "automation_turn"; success: true; data: AutomationTurnResult }
 	// Prompting (async - events follow)
 	| { id?: string; type: "response"; command: "prompt"; success: true }
 	| { id?: string; type: "response"; command: "steer"; success: true }
@@ -769,6 +769,8 @@ export interface RpcAskQuestion {
 	title?: string;
 	options?: string[];
 	allowFreeText?: boolean;
+	freeTextLabel?: string;
+	required?: boolean;
 	multiSelect?: boolean;
 	multiline?: boolean;
 }

@@ -1688,6 +1688,8 @@ export function createRpcExtensionUIContext(
 							title: q.title,
 							options: q.options,
 							allowFreeText: q.allowFreeText,
+							freeTextLabel: q.freeTextLabel,
+							required: q.required,
 							multiSelect: q.multiSelect,
 							multiline: q.multiline,
 						})),
@@ -2075,7 +2077,9 @@ export async function runRpcMode(
 				await session.configureAutomation(command.options, (draft) =>
 					output({ type: "automation_approved", draft, setupFile: session.sessionFile }),
 				);
-				if (command.options.role === "setup") session.sessionManager.persistNow();
+				// A child can die before writing its first message. Save the identity before
+				// returning success so the host can still reopen the exact session.
+				session.sessionManager.persistNow();
 				return success(id, command.type);
 			}
 			case "automation_turn": {
@@ -2085,16 +2089,20 @@ export async function runRpcMode(
 				}
 				if (
 					typeof command.message !== "string" ||
-					(command.feedback !== undefined && typeof command.feedback !== "boolean")
+					(command.feedback !== undefined && typeof command.feedback !== "boolean") ||
+					(command.nudge !== undefined && typeof command.nudge !== "boolean")
 				) {
 					return error(
 						id,
 						command.type,
-						"automation_turn expects a string message and an optional boolean feedback",
+						"automation_turn expects a string message and optional boolean feedback and nudge flags",
 					);
 				}
-				const text = await session.automationTurn(command.message, command.feedback);
-				return success(id, command.type, { text });
+				return success(
+					id,
+					command.type,
+					await session.automationTurn(command.message, command.feedback, command.nudge),
+				);
 			}
 
 			case "prompt": {

@@ -126,6 +126,8 @@ export interface AskUiQuestion {
 	options?: string[];
 	/** Offer a free-text field (defaults true). */
 	allowFreeText?: boolean;
+	freeTextLabel?: string;
+	required?: boolean;
 	/** Render options as checkboxes instead of radios. */
 	multiSelect?: boolean;
 	/** Use a multi-line text area for free text. */
@@ -168,6 +170,8 @@ export function extensionUiRequestFromEvent(event: any): ExtensionUiRequest | un
 			title: typeof q?.title === "string" ? q.title : undefined,
 			options: Array.isArray(q?.options) ? (q.options as any[]).map((o) => String(o)) : undefined,
 			allowFreeText: typeof q?.allowFreeText === "boolean" ? q.allowFreeText : undefined,
+			freeTextLabel: typeof q?.freeTextLabel === "string" ? q.freeTextLabel : undefined,
+			required: typeof q?.required === "boolean" ? q.required : undefined,
 			multiSelect: typeof q?.multiSelect === "boolean" ? q.multiSelect : undefined,
 			multiline: typeof q?.multiline === "boolean" ? q.multiline : undefined,
 		}));

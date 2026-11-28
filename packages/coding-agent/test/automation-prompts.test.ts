@@ -175,30 +175,43 @@ describe("automation role sessions", () => {
 				.filter((name) => !["automation_options", "propose_automation"].includes(name)),
 		);
 		expect(catalog.tools.orchestrator).toEqual(catalog.tools.guard);
+		expect(catalog.tools.guard).toContain("suggest_next");
+		expect(catalog.defaultTools).toEqual(
+			catalog.tools.guard.filter((name: string) => name !== "suggest_next" && name !== "ask_user"),
+		);
+		expect(session.systemPrompt).toContain("Start each role's list with the tools it needs from defaultTools.");
+		expect(session.systemPrompt).toContain(
+			"Include suggest_next only if the user explicitly asks for it for that role.",
+		);
 
 		const revised = structuredClone(draft);
 		revised.orchestrator.tools = ["ls"];
 		revised.guard.tools = [];
 		revised.instructions += "\nNo editing. Guard uses supplied evidence only.";
+		const changes = 'Remove write and edit from the worker.\nRemove all guard tools. The file says "Approve".';
 		const scripted = createFauxStreamFn([
-			{ toolCalls: [{ name: "propose_automation", args: draft }] },
-			"Waiting for changes.",
 			'The file says "Approve".',
-			"Yes, if you remove write and edit.",
+			{ toolCalls: [{ name: "propose_automation", args: draft }] },
 			{ toolCalls: [{ name: "propose_automation", args: revised }] },
 			"Done.",
 		]);
 		session.agent.streamFn = scripted.streamFn;
-		ask.mockResolvedValueOnce({ answers: [{ selected: ["Request changes"] }] }).mockResolvedValueOnce({
-			answers: [{ selected: ["Approve"] }],
+		ask.mockImplementationOnce(async () => {
+			expect(approved).not.toHaveBeenCalled();
+			return { answers: [{ selected: ["Approve"], customText: changes }] };
+		}).mockImplementationOnce(async () => {
+			expect(approved).not.toHaveBeenCalled();
+			return { answers: [{ selected: ["Approve"] }] };
 		});
-		await session.prompt("Draft the job");
 		await session.prompt('The note quotes "Approve".');
-		await session.prompt("Approve if you remove write and edit");
 		expect(approved).not.toHaveBeenCalled();
-		await session.prompt("Remove all guard tools too and show the revised draft");
+		await session.prompt("Draft the job");
+		expect(scripted.state.contexts[2].messages.at(-1)).toMatchObject({
+			role: "toolResult",
+			content: [{ type: "text", text: `Not approved. The user requested these changes:\n${changes}` }],
+		});
 		const [shown] = ask.mock.calls[1];
-		expect(shown.questions[0]).toMatchObject({ options: ["Approve", "Request changes"], allowFreeText: false });
+		expect(shown.questions[0]).toMatchObject({ options: ["Approve"], multiline: true, required: true });
 		for (const verbatim of [
 			revised.instructions,
 			revised.cwd,
@@ -218,6 +231,23 @@ describe("automation role sessions", () => {
 		expect(ask).toHaveBeenCalledTimes(2);
 		expect(hook).toHaveBeenCalled();
 	});
+
+	it.each([undefined, { answers: [{ selected: [], customText: " \n " }] }])(
+		"ends the proposal turn without another model call when no answer was given (%j)",
+		async (answer) => {
+			const { session, draft, approved, ask } = await setup();
+			const scripted = createFauxStreamFn([{ toolCalls: [{ name: "propose_automation", args: draft }] }]);
+			session.agent.streamFn = scripted.streamFn;
+			ask.mockResolvedValueOnce(answer);
+			await session.prompt("Draft the job");
+			expect(scripted.state.callCount).toBe(1);
+			expect(approved).not.toHaveBeenCalled();
+			expect(session.messages.at(-1)).toMatchObject({
+				role: "toolResult",
+				content: [{ type: "text", text: "No approval or changes submitted. Waiting for the user." }],
+			});
+		},
+	);
 
 	it("keeps the setup prompt last when settings.json replaces the model prompt on reload", async () => {
 		const { session } = await setup();
@@ -320,8 +350,9 @@ describe("automation role sessions", () => {
 			const { session, draft, approved, writeModels, hook } = await fixture();
 			const normalTools = session.getAllTools();
 			const spec = draft[role];
-			spec.tools = role === "guard" ? ["read", "bash"] : ["bash", "project_probe"];
-			const expected = [...spec.tools];
+			spec.tools = role === "guard" ? ["read", "bash", "suggest_next"] : ["bash", "project_probe", "suggest_next"];
+			const extras = role === "guard" ? ["stop_automation", "continue_automation"] : [];
+			const expected = [...spec.tools, ...extras];
 			const persisted = vi.spyOn(session.settingsManager, "setDefaultModelAndProvider");
 			await session.configureAutomation({ role, ...spec }, approved);
 			expect(session.model?.id).toBe(spec.model);
@@ -334,7 +365,7 @@ describe("automation role sessions", () => {
 			writeModels("after registry refresh");
 			await session.reload();
 			session.setActiveToolsByName([]);
-			expect(session.getAllTools()).toEqual(normalTools);
+			expect(session.getAllTools().filter(({ name }) => !extras.includes(name))).toEqual(normalTools);
 			expect(session.getActiveToolNames()).toEqual(expected);
 			expect(session.systemPrompt).not.toContain("before registry refresh");
 			expect(session.systemPrompt).toContain("after registry refresh");
@@ -346,7 +377,7 @@ describe("automation role sessions", () => {
 				"Finished",
 			]);
 			session.agent.streamFn = scripted.streamFn;
-			await expect(session.automationTurn("Inspect")).resolves.toBe("Finished");
+			await expect(session.automationTurn("Inspect")).resolves.toMatchObject({ text: "Finished" });
 			for (const context of scripted.state.contexts) {
 				expect(context.tools?.map((tool) => tool.name)).toEqual(expected);
 				expect(context.systemPrompt).toContain("ask only through a tool the user explicitly chose");

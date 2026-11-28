@@ -9,6 +9,7 @@ import { MAX_COMPLETED_BACKGROUND_AGENTS, RuntimePool } from "../src/server/runt
 export function makeFakeClient() {
 	const emitter = new EventEmitter();
 	const client = {
+		isConnected: true,
 		start: vi.fn(async () => {}),
 		stop: vi.fn(async () => {}),
 		onEvent: vi.fn((listener: (event: unknown) => void) => {
@@ -252,7 +253,10 @@ describe("RuntimePool", () => {
 				argsOf.push(options.args);
 				const client = makeFakeClient();
 				(client as unknown as Record<string, unknown>).configureAutomation = vi.fn(async () => {});
-				vi.mocked(client.getState).mockResolvedValue({ sessionFile: "/tmp/session.jsonl" } as never);
+				vi.mocked(client.getState).mockResolvedValue({
+					sessionId: "s1",
+					sessionFile: "/tmp/session.jsonl",
+				} as never);
 				return client;
 			},
 		});
@@ -265,6 +269,50 @@ describe("RuntimePool", () => {
 
 		const automationArgs = [...argsOf[0], "--session-dir", sessionDir];
 		expect(argsOf.slice(1)).toEqual([automationArgs, automationArgs, automationArgs]);
+		await pool.stopAll();
+	});
+
+	it("closes a replacement automation runtime if Stop arrives during configuration", async () => {
+		const restoring = Promise.withResolvers<void>();
+		const finishConfiguration = Promise.withResolvers<void>();
+		const file = "/work/guard.jsonl";
+		const clients = [0, 1].map((i) =>
+			Object.assign(makeFakeClient(), {
+				configureAutomation: vi.fn(async () => {
+					if (i === 1) {
+						restoring.resolve();
+						await finishConfiguration.promise;
+					}
+				}),
+				automationTurn: vi.fn(async () => ({})),
+			}),
+		);
+		for (const client of clients) {
+			vi.mocked(client.getState).mockResolvedValue({ sessionId: "guard-id", sessionFile: file } as never);
+		}
+		const factory = vi.fn().mockReturnValueOnce(clients[0]).mockReturnValueOnce(clients[1]);
+		const pool = new RuntimePool({ clientFactory: factory });
+		const spec = { provider: "p", model: "m", tools: ["read"] };
+		const child = await pool.startAutomationChild("/work", "guard", spec, "/sessions", "owner-1");
+		Object.assign(clients[0], { isConnected: false });
+		const turn = expect(child.turn("Resume", undefined, true)).rejects.toThrow(/session is closed/);
+		await restoring.promise;
+		const stopped = child.close();
+		finishConfiguration.resolve();
+		await stopped;
+		await turn;
+		expect(clients[1].configureAutomation).toHaveBeenCalledWith({
+			...spec,
+			role: "guard",
+			resumeSessionId: "guard-id",
+		});
+		expect(factory.mock.calls[1][0]).toMatchObject({
+			cwd: "/work",
+			args: expect.arrayContaining(["--session", file]),
+		});
+		expect(clients[1].automationTurn).not.toHaveBeenCalled();
+		expect(clients[1].stop).toHaveBeenCalledOnce();
+		expect(pool.list()).toEqual([]);
 		await pool.stopAll();
 	});
 

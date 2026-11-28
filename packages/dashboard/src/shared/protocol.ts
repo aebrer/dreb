@@ -338,6 +338,8 @@ export interface AskUiQuestionDto {
 	title?: string;
 	options?: string[];
 	allowFreeText?: boolean;
+	freeTextLabel?: string;
+	required?: boolean;
 	multiSelect?: boolean;
 	multiline?: boolean;
 }

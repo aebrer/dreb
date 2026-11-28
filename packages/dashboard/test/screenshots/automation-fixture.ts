@@ -232,7 +232,15 @@ export class SetupTurns {
 			method: "ask",
 			id: "setup-draft",
 			title: "Automation draft",
-			questions: [{ question, options: ["Approve", "Request changes"], allowFreeText: false }],
+			questions: [
+				{
+					question,
+					options: ["Approve"],
+					freeTextLabel: "Or describe the changes you want",
+					multiline: true,
+					required: true,
+				},
+			],
 		});
 	}
 

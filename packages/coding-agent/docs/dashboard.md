@@ -194,16 +194,19 @@ the setup project or another existing absolute path. Choose an exact
 `provider/model` and tool list for each role: the orchestrator does the work and
 the guard reviews it. Both roles use the normal tool registry in the work
 project, including `bash`, `subagent`, and project extension tools when
-available and selected. Neither role gets extra tools or a preset list. If you
+available and selected. Setup proposes tools for each job from that registry.
+It leaves `suggest_next` out of both role lists unless you ask for it. If you
 explicitly select a tool that needs a live answer, open the waiting role's
 Session view and answer through its usual needs-attention prompt.
 
 Setup checks that the proposed tools cover the work and the agreed review
 checks. If something is missing, revise the job or the lists in chat. The
 inline draft shows the job name, instructions, work directory, both exact models,
-and both exact tool lists. Choose **Request changes** to revise either role's
-choices in chat and review a fresh full draft. Only **Approve** on the current
-complete draft authorizes the run; typing “yes” does not. There are no scheduled
+and both exact project tool lists. Guard-only decision tools are built in and
+are not part of the selectable project grant. To request changes, type them in the draft form and
+submit. Setup uses that text to propose a fresh complete draft. A blank form
+cannot be submitted. To start the run, select **Approve** and submit the current
+complete draft without revision text; typing “yes” does not authorize it. There are no scheduled
 or event triggers and no TUI launch command.
 
 The host validates the approved selections in the actual work project. An
@@ -217,23 +220,34 @@ changing the original draft or decisions.
 
 #### Follow a run
 
-The host owns the loop. It waits for each work turn to settle, including any
-selected background work, before starting a fresh guard review. An unsaved or
-failed reply is not passed to the next role. The guard compares the evidence
-with the approved instructions and gets the previous decisions and the current
-review time in UTC and local time with the timezone. It writes its report in
-plain English and makes its last line just the decision word — `STOP` or
-`CONTINUE` — instead of a JSON payload. If a guard reply omits its report or
-final decision, the same guard is asked once more for both. A bare `CONTINUE`
-never starts more work. A bare `STOP` cannot be reversed by the correction; if
-the explanation is still missing, the run stops and the report says so. When no
-usable decision and report can be recovered, the run fails closed and keeps
-both replies. Deadlines are checked **at review**, not by a timer that
-interrupts work: if a 9:00 deadline has passed by the 9:04 review, the guard
-stops and reports what remains rather than asking for a wrap-up. It also stops
-when the job is done, another stop condition is met, or a decision needs you.
-The host records the accepted decision. On `CONTINUE`, the report goes back to
-the same orchestrator session as visible guard feedback for the next turn.
+The host owns the loop. Whenever the orchestrator stops, even with no text or
+with an error, the guard reviews. A parent pause while subagents are still
+running is not a handoff: Dashboard waits for the results and for the
+orchestrator to stop again. When you choose **Stop**, Dashboard cancels the run
+instead of starting a review.
+
+Each review starts a fresh guard session with the exact saved **Approved
+agreement**, prior decisions, and current review time and time zone. A separate
+work-evidence section contains the turn outcome, any error or output, and the
+orchestrator transcript reference. Evidence does not change the agreement.
+The guard can investigate with its approved project tools and compact as needed.
+Deadlines are checked at review, not by a timer that interrupts the work.
+
+Only `stop_automation(report)` ends the run with the guard's final report. Only
+`continue_automation(feedback)` authorizes another turn in the same orchestrator
+session. The feedback arrives as a user-role message labeled **Instructions
+from the Guard**. It is not a human reply and cannot change the agreement.
+Dashboard never interprets chat text as a decision. If the guard stops without
+a decision, the run stays in review. Dashboard shows the blockage and sends a
+system nudge in the same review, retrying with backoff and no attempt limit.
+
+If the Guard process exits while Dashboard is still running, Dashboard starts a
+replacement process, reopens that review's saved session, and sends the nudge
+there. If the Orchestrator process exits, the Guard reviews the error first.
+Only an explicit `continue_automation` starts more work, and it reopens the
+same saved Orchestrator session. Dashboard never replays the interrupted turn
+on its own. Choosing **Stop** cancels retries and prevents a replacement from
+starting another turn.
 
 Live run cards show the job name, status, elapsed time, compactions, and latest
 guard decision. Choose **Stop** to end a running job. Open the run for its
@@ -244,7 +258,7 @@ Saved transcripts are readable without starting a runtime and use the usual
 image preview and original controls.
 
 Past runs are grouped by work directory. Open the Markdown **Final report**
-from history; a failed run includes the last work evidence in its report.
+from history; a run that could not start shows its configuration error there.
 **Relaunch** starts a fresh attempt from the exact approved draft, with a new
 record link. **Rename** changes the job title, and **Delete** drops the run from
 history without touching the files it produced.

@@ -81,7 +81,7 @@ function buildRunRows(run: AutomationRun, runtime?: RuntimeInfoDto): [SessionInf
 			cwd,
 			createdAt: created,
 			lastActivity: runtime?.lastActivity ?? modified,
-			needsAttention: runtime?.needsAttention ?? false,
+			needsAttention: !!run.reviewIssue || (runtime?.needsAttention ?? false),
 			backgroundAgents: runtime?.backgroundAgents ?? [],
 			state: { ...(runtime?.state ?? fallbackRunState(run)), sessionFile: path, sessionName: name },
 		},
@@ -110,6 +110,9 @@ function RunDetails(props: { run: AutomationRun; now: number; children?: JSX.Ele
 					{props.run.compactions} · Guard decisions: {props.run.decisions.length}
 				</span>
 			</div>
+			<Show when={running(props.run) && props.run.reviewIssue}>
+				{(issue) => <div class="activity">{issue()}</div>}
+			</Show>
 			<Show when={latest()}>
 				{(decision) => (
 					<div class="activity">

@@ -8,6 +8,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import type { AgentMessage, ThinkingLevel } from "@dreb/agent-core";
 import type { ImageContent } from "@dreb/ai";
 import type { ConfigureAutomationOptions, SessionStats } from "../../core/agent-session.js";
+import type { AutomationTurnResult } from "../../core/automation.js";
 import type { BashResult } from "../../core/bash-executor.js";
 import type { CompactionResult } from "../../core/compaction/index.js";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.js";
@@ -158,6 +159,11 @@ export class RpcClient {
 	private spawnError: Error | null = null;
 
 	constructor(private options: RpcClientOptions = {}) {}
+
+	/** Whether this client's child can still accept requests. A model error does not close it. */
+	get isConnected(): boolean {
+		return !this._dead && !!this.process?.stdin?.writable;
+	}
 
 	/**
 	 * Start the RPC agent process.
@@ -360,10 +366,10 @@ export class RpcClient {
 		this.getData(await this.send({ type: "configure_automation", options }));
 	}
 
-	/** Run one automation turn and return the settled assistant text. */
-	async automationTurn(message: string, feedback?: boolean): Promise<string> {
-		const response = await this.send({ type: "automation_turn", message, feedback }, null);
-		return this.getData<{ text: string }>(response).text;
+	/** Run one automation turn and return the settled outcome and any Guard tool decision. */
+	async automationTurn(message: string, feedback?: boolean, nudge?: boolean): Promise<AutomationTurnResult> {
+		const response = await this.send({ type: "automation_turn", message, feedback, nudge }, null);
+		return this.getData<AutomationTurnResult>(response);
 	}
 
 	/**

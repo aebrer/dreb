@@ -68,13 +68,16 @@ Screenshots of each screen are in the [dreb README](https://github.com/aebrer/dr
   setup instructions and draft tools. Closed setups are saved automatically and
   can be resumed from history, even after a restart and even if they never launched
   a run. In chat, choose the exact model and tool list for each role from the
-  job project's normal registry. **Request changes** lets you revise the lists;
-  only **Approve** on the full draft starts the run and closes setup. If an
-  approved tool needs a live answer, use the usual Session attention flow.
+  job project's normal registry. Setup leaves `suggest_next` out of both lists
+  unless you ask for it. Type and submit changes in the draft form to get a
+  revised draft. Submitting **Approve** without revision text on the full draft
+  starts the run and closes setup. If an approved tool needs a live answer, use
+  the usual Session attention flow.
   Stop a live run or open its transcripts and decision history; for saved runs,
-  open the final report, relaunch, rename, or delete. A dashboard restart marks
-  active runs interrupted and reports last-known unfinished work; it does not
-  replay them.
+  open the final report, relaunch, rename, or delete. While Dashboard stays up,
+  a crashed Guard can reopen its review; a crashed Orchestrator is reviewed
+  before it can continue in the same session. A Dashboard restart marks active
+  runs interrupted and does not replay them.
 - **Session view** — full chat parity: markdown streaming transcript, tool
   cards with sanitized inline PNG/JPEG/GIF/WebP result images, thinking blocks,
   inline provider/API failures with partial output preserved, compaction summaries,

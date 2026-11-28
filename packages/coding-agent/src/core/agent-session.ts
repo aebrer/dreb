@@ -40,11 +40,15 @@ import { theme } from "../modes/interactive/theme/theme.js";
 import { sleep } from "../utils/sleep.js";
 import {
 	Automation,
+	type AutomationDecision,
 	type AutomationDraft,
 	type AutomationRoleOptions,
+	type AutomationTurnResult,
+	automationDecisionToolNames,
 	automationSetupToolNames,
 	resolveAutomationModel,
 } from "./automation.js";
+import { guardNudge } from "./automation-prompts.js";
 import { type BashResult, executeBash as executeBashCommand, executeBashWithOperations } from "./bash-executor.js";
 import {
 	type CompactionResult,
@@ -143,7 +147,7 @@ import { expandSkillContent } from "./tools/skill.js";
 import { createToolDefinitionFromAgentTool, wrapToolDefinition } from "./tools/tool-definition-wrapper.js";
 
 /** Only setup may be bound to an existing transcript, identified by the host. */
-export type ConfigureAutomationOptions = AutomationRoleOptions | { role: "setup"; resumeSessionId: string };
+export type ConfigureAutomationOptions = AutomationRoleOptions & { resumeSessionId?: string };
 
 // ============================================================================
 // Constants
@@ -916,7 +920,7 @@ export class AgentSession {
 			return undefined;
 		}
 
-		const settings = this.settingsManager.getCompactionSettings();
+		const settings = { ...this.settingsManager.getCompactionSettings(), enabled: this.autoCompactionEnabled };
 		let contextWindow = this.model?.contextWindow ?? 0;
 		const estimate = estimateContextTokens(messages);
 		let contextTokens = estimate.tokens;
@@ -1133,6 +1137,10 @@ export class AgentSession {
 		// This fires for the CURRENT event's failure; the next event's rejection
 		// handler above silently continues without re-warning.
 		this._agentEventQueue.catch((err) => {
+			// Automation returns transcript write failures to the host as evidence. Do not
+			// steer a running model with a warning that starts another call on a broken transcript.
+			const writeError = this._automationTurn?.writeError;
+			if (writeError && writeError.cause === err) return;
 			this.warnInSession(`Event queue error: ${err instanceof Error ? err.message : String(err)}`);
 		});
 	};
@@ -1730,6 +1738,7 @@ export class AgentSession {
 				if (!names.includes(name)) names.push(name);
 			}
 		}
+		if (this._automation?.role === "guard") names.push(...automationDecisionToolNames);
 		for (const name of names) {
 			if (this._isToolDisabled(name)) continue;
 			const tool = this._toolRegistry.get(name);
@@ -1920,9 +1929,9 @@ export class AgentSession {
 		this._automation?.invalidateDraft();
 	}
 
-	private _assertIdleForAutomation(resumingSetup = false): void {
+	private _assertIdleForAutomation(resuming = false): void {
 		if (
-			(!resumingSetup && this.messages.length) ||
+			(!resuming && this.messages.length) ||
 			this._promptsInFlight ||
 			this.isStreaming ||
 			this.isRetrying ||
@@ -1946,20 +1955,18 @@ export class AgentSession {
 	): Promise<void> {
 		if (this._automation || this._configuringAutomation)
 			throw new Error("Automation already configured or configuring");
-		const resumingSetup = "resumeSessionId" in options;
-		if (
-			resumingSetup &&
-			(options.role !== "setup" || !this.sessionFile || options.resumeSessionId !== this.sessionId)
-		)
-			throw new Error("Automation resume requires the recorded setup session");
-		this._assertIdleForAutomation(resumingSetup);
+		const resuming = options.resumeSessionId !== undefined;
+		if (resuming && (!this.sessionFile || options.resumeSessionId !== this.sessionId)) {
+			throw new Error("Automation resume requires the recorded session");
+		}
+		this._assertIdleForAutomation(resuming);
 		this._configuringAutomation = true;
 		try {
 			const automation = new Automation(options, this._modelRegistry, () => this.sessionId, onApproved);
 			const sessionId = this.sessionId;
 			if (options.role !== "setup") {
 				const model = await resolveAutomationModel(this._modelRegistry, options);
-				this._assertIdleForAutomation();
+				this._assertIdleForAutomation(resuming);
 				if (sessionId !== this.sessionId) throw new Error("Session changed during automation configuration");
 				this._assertAutomationToolsAvailable(automation.toolNames);
 				this._validateModelPromptSettings(model);
@@ -1971,7 +1978,7 @@ export class AgentSession {
 				this.sessionManager.appendThinkingLevelChange(level);
 			}
 			this._automation = automation;
-			if (automation.restrictsTools) {
+			if (automation.role === "orchestrator") {
 				this.setActiveToolsByName([...automation.toolNames]);
 			} else {
 				this._refreshToolRegistry();
@@ -1987,10 +1994,13 @@ export class AgentSession {
 		pendingBackgroundEnds: Set<string>;
 		wake?: () => void;
 		writeError?: Error;
+		decision?: AutomationDecision;
+		nudge?: boolean;
 	};
 
 	/** Run a foreground automation command through the last automatic continuation. */
-	async automationTurn(message: string, feedback = false): Promise<string> {
+	async automationTurn(message: string, feedback = false, nudge = false): Promise<AutomationTurnResult> {
+		if (nudge && this.automationRole !== "guard") throw new Error("Only a guard review can receive a nudge");
 		if (
 			this._automationTurn ||
 			this._configuringAutomation ||
@@ -2010,10 +2020,13 @@ export class AgentSession {
 		let assistant: AssistantMessage | undefined;
 		let failure: string | undefined;
 		const unsubscribe = this.subscribe((event) => {
-			if (event.type === "agent_end") {
-				// This run's messages, not history: compaction may rebuild history, and
-				// an aborted/failed run must never return a previous run's answer.
-				assistant = this._findLastAssistantInMessages(event.messages);
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				assistant = event.message;
+			} else if (event.type === "agent_end") {
+				// Read only this turn's messages, even when persistence fails. Agent_end
+				// can also carry a synthetic error with no matching message_end.
+				const last = this._findLastAssistantInMessages(event.messages);
+				if (last?.stopReason === "error" || last?.stopReason === "aborted") assistant ??= last;
 				// An exception before message_end (e.g. resolving credentials) can
 				// arm the retry promise from agent_end's synthetic error alone. With
 				// no processed assistant, no retry handler will run to release it.
@@ -2035,6 +2048,7 @@ export class AgentSession {
 			abort: new AbortController(),
 			backgroundResults: [],
 			pendingBackgroundEnds: new Set(),
+			nudge,
 		};
 		const signal = turn.abort.signal;
 		const interrupted = new Promise<never>((_resolve, reject) => {
@@ -2042,14 +2056,24 @@ export class AgentSession {
 		});
 		this._automationTurn = turn;
 		const settle = async () => {
-			if (feedback) {
-				await this.sendCustomMessage(
-					{ customType: "automation-guard-feedback", content: message, display: true },
-					{ triggerTurn: true },
-				);
-			} else {
-				await this.prompt(message, { source: "rpc", expandPromptTemplates: false });
-			}
+			const prompt = async (send: () => Promise<void>) => {
+				try {
+					await send();
+				} catch (err) {
+					failure = err instanceof Error ? err.message : String(err);
+				}
+			};
+			const input = feedback
+				? `Instructions from the Guard\n\n${message}`
+				: nudge && this.messages.some((item) => item.role === "user")
+					? "Resume the current Guard review."
+					: message;
+			await prompt(() =>
+				this.prompt(input, {
+					source: "rpc",
+					expandPromptTemplates: false,
+				}),
+			);
 			for (;;) {
 				// Processing agent_end can itself start more work. Drain to a fixed point.
 				await this.agent.waitForIdle();
@@ -2057,13 +2081,13 @@ export class AgentSession {
 				await this._waitForAutomaticFollowUps();
 				signal.throwIfAborted();
 				if (this.isStreaming || this._agentEventsInFlight || this._recoveryPromise || this.isRetrying) continue;
-				if (turn.writeError) throw turn.writeError;
-				if (failure) throw new Error(failure);
+				// The host closes a decided review, including any remaining background work.
+				if (turn.decision) return { decision: turn.decision };
 				this._flushPendingCancellationNotices();
 
 				if (turn.backgroundResults.length) {
 					assistant = undefined;
-					await this.agent.prompt(turn.backgroundResults.splice(0));
+					await prompt(() => this.agent.prompt(turn.backgroundResults.splice(0)));
 					continue;
 				}
 				// Arm the waiter before reading the shared registry. Cancellation changes
@@ -2077,17 +2101,17 @@ export class AgentSession {
 				turn.wake = undefined;
 			}
 
-			if (assistant?.stopReason === "error" || assistant?.stopReason === "aborted") {
-				throw new Error(assistant.errorMessage || `Automation turn ${assistant.stopReason}`);
-			}
-			this._assertNoOutstandingAutomationWork();
 			const text = assistant?.content
 				.filter((block) => block.type === "text")
 				.map((block) => block.text)
 				.join("");
-			if (!text?.trim() || assistant?.stopReason === "toolUse")
-				throw new Error("Automation turn produced no final assistant text");
-			return text;
+			const error =
+				turn.writeError?.message ??
+				failure ??
+				(assistant?.stopReason === "error" || assistant?.stopReason === "aborted"
+					? assistant.errorMessage || `Automation turn ${assistant.stopReason}`
+					: undefined);
+			return { text: text || undefined, error };
 		};
 		try {
 			return await Promise.race([settle(), interrupted]);
@@ -2239,6 +2263,7 @@ export class AgentSession {
 		this._pendingNextTurnMessages = [];
 
 		// Emit before_agent_start extension event
+		let systemPrompt = this._baseSystemPrompt;
 		if (this._extensionRunner) {
 			const result = await this._extensionRunner.emitBeforeAgentStart(
 				expandedText,
@@ -2258,14 +2283,11 @@ export class AgentSession {
 					});
 				}
 			}
-			// Apply extension-modified system prompt, or reset to base
-			if (result?.systemPrompt) {
-				this.agent.setSystemPrompt(result.systemPrompt);
-			} else {
-				// Ensure we're using the base prompt (in case previous turn had modifications)
-				this.agent.setSystemPrompt(this._baseSystemPrompt);
-			}
+			systemPrompt = result?.systemPrompt ?? systemPrompt;
 		}
+		// Keep the nudge in the system instructions, not in the user's agreement or feedback.
+		if (this._automationTurn?.nudge) systemPrompt += `\n\n${guardNudge}`;
+		this.agent.setSystemPrompt(systemPrompt);
 
 		await this.agent.prompt(messages);
 		await this._waitForAutomaticFollowUps();
@@ -3107,7 +3129,7 @@ export class AgentSession {
 		skipAbortedCheck = true,
 		requestWillFollow = false,
 	): Promise<void> {
-		const settings = this.settingsManager.getCompactionSettings();
+		const settings = { ...this.settingsManager.getCompactionSettings(), enabled: this.autoCompactionEnabled };
 
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return;
@@ -3504,7 +3526,8 @@ export class AgentSession {
 
 	/** Whether auto-compaction is enabled */
 	get autoCompactionEnabled(): boolean {
-		return this.settingsManager.getCompactionEnabled();
+		// The unattended roles must be able to keep working in their existing sessions.
+		return this._automation?.restrictsTools === true || this.settingsManager.getCompactionEnabled();
 	}
 
 	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
@@ -3725,14 +3748,21 @@ export class AgentSession {
 				sourceInfo: createSyntheticSourceInfo(`<sdk:${definition.name}>`, { source: "sdk" }),
 			})),
 		];
-		const setupExtras =
+		const automationExtras =
 			this._automation?.role === "setup"
 				? this._automation.createSetupExtras(() =>
 						this.getAllTools()
 							.map(({ name }) => name)
 							.filter((name) => !automationSetupToolNames.includes(name) && !this._isToolDisabled(name)),
 					)
-				: {};
+				: this._automation?.role === "guard"
+					? this._automation.createGuardExtras((decision) => {
+							const turn = this._automationTurn;
+							if (!turn || turn.abort.signal.aborted) throw new Error("Guard review is not active");
+							if (turn.decision) throw new Error("Guard review already has a decision");
+							turn.decision = decision;
+						})
+					: {};
 		const definitionRegistry = new Map<string, ToolDefinitionEntry>(
 			Array.from(this._baseToolDefinitions.entries()).map(([name, definition]) => [
 				name,
@@ -3748,7 +3778,7 @@ export class AgentSession {
 				sourceInfo: tool.sourceInfo,
 			});
 		}
-		for (const [name, definition] of Object.entries(setupExtras)) {
+		for (const [name, definition] of Object.entries(automationExtras)) {
 			definitionRegistry.set(name, {
 				definition,
 				sourceInfo: createSyntheticSourceInfo(`<automation:${name}>`, { source: "builtin" }),
@@ -3790,7 +3820,7 @@ export class AgentSession {
 		for (const tool of wrappedExtensionTools as AgentTool[]) {
 			toolRegistry.set(tool.name, tool);
 		}
-		for (const definition of Object.values(setupExtras)) {
+		for (const definition of Object.values(automationExtras)) {
 			toolRegistry.set(definition.name, wrapToolDefinition(definition, baseToolCtxFactory));
 		}
 		this._toolRegistry = toolRegistry;

@@ -1,3 +1,4 @@
+import type { ChildProcess } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -24,6 +25,8 @@ const toolRequest =
 	"Give the worker bash, ls, inventory_fixture and subagent. Give the guard bash, read and ask_user. Remove web_fetch from both.";
 const guardQuestion = "What should the inventory report list first?";
 const guardAnswer = "File count";
+const firstDelegateTask = "Check the inventory for a manifest.";
+const firstObservation = "The manifest is present.";
 const delegateTask = "Provide the fixture's independent inventory observation.";
 const childObservation = "The background inventory check is complete.";
 const feedback = "The inventory is missing the file count.";
@@ -61,16 +64,22 @@ function stream(delta: ReturnType<typeof toolCall> | { content: string }, respon
 function scriptedModel(draft: AutomationDraft) {
 	const calls = { setup: 0, worker: 0, guard: 0, background: 0 };
 	const errors: Error[] = [];
+	const firstBackgroundTurn = Promise.withResolvers<void>();
 	const backgroundTurn = Promise.withResolvers<void>();
 	const finalTurn = Promise.withResolvers<void>();
 	const finalReview = Promise.withResolvers<void>();
+	const canceledReview = Promise.withResolvers<void>();
 	async function reply(body: ChatRequest) {
 		expect(body).toMatchObject({ model, stream: true });
 		const last = body.messages.at(-1);
 		const content = JSON.stringify(last?.content);
-		if (last?.role === "user" && content.includes(delegateTask)) {
-			expect(++calls.background).toBe(1);
-			return { content: childObservation };
+		if (
+			last?.role === "user" &&
+			!content.includes("<background-agent-complete>") &&
+			(content.includes(firstDelegateTask) || content.includes(delegateTask))
+		) {
+			calls.background++;
+			return { content: content.includes(firstDelegateTask) ? firstObservation : childObservation };
 		}
 		const names = body.tools.map(({ function: fn }) => fn.name).sort();
 		if (names.includes("propose_automation")) {
@@ -92,14 +101,13 @@ function scriptedModel(draft: AutomationDraft) {
 						guard: { ...draft.guard, tools: initialTools.guard },
 					});
 				case 2:
-					expect(last).toMatchObject({ role: "tool", tool_call_id: "proposal1" });
-					expect(content).toContain("Not approved");
-					return { content: "Which tools should each role use?" };
-				case 3:
-					expect(last?.role).toBe("user");
-					expect(content).toContain(toolRequest);
+					expect(last).toEqual({
+						role: "tool",
+						tool_call_id: "proposal1",
+						content: `Not approved. The user requested these changes:\n${toolRequest}`,
+					});
 					return toolCall("proposal2", "propose_automation", draft);
-				case 4: // Launch can close the setup child before this completion is requested.
+				case 3: // Launch can close the setup child before this completion is requested.
 					expect(last).toMatchObject({ role: "tool", tool_call_id: "proposal2" });
 					expect(content).toContain("Approval sent");
 					return { content: "The revised inventory is approved." };
@@ -127,46 +135,60 @@ function scriptedModel(draft: AutomationDraft) {
 					expect(content).toContain("manifest.txt");
 					return calls.worker === 4
 						? { content: inventory }
-						: toolCall("delegate", "subagent", { agent: "Explore", task: delegateTask });
+						: toolCall("delegate", "subagent", {
+								tasks: [firstDelegateTask, delegateTask].map((task) => ({ agent: "Explore", task })),
+							});
 				case 9:
-					// The tool sends its result and a completion notice before review begins.
-					expect(body.messages).toContainEqual(
-						expect.objectContaining({ role: "tool", tool_call_id: "delegate" }),
-					);
-					expect(JSON.stringify(body.messages)).toContain(childObservation);
-					return { content: inventory };
+					expect(last?.role).toBe("user");
+					expect(content).toContain(firstObservation);
+					// One more tool call exhausts the parent turn budget while the second child is running.
+					return toolCall("before-pause", "ls", { path: "." });
 				case 10:
+					// No new model turn until the child result wakes the orchestrator.
+					expect(last?.role).toBe("user");
+					expect(content).toContain(childObservation);
+					expect(body.messages).toContainEqual(
+						expect.objectContaining({ role: "tool", tool_call_id: "before-pause" }),
+					);
+					return { content: inventory };
+				case 11:
 					// A replacement worker with just the guard's findings would not have its first answer.
 					expect(JSON.stringify(body.messages.filter(({ role }) => role === "assistant"))).toContain(inventory);
 					expect(content).toContain(feedback);
-					expect(content).toContain("Task guard feedback (not a user reply):");
+					expect(last?.role).toBe("user");
+					expect(content).toContain("Instructions from the Guard");
 					return { content: finalInventory };
 			}
 		} else {
-			expect(names).toEqual(draft.guard.tools.toSorted());
+			expect(names).toEqual([...draft.guard.tools, "continue_automation", "stop_automation"].sort());
+			const nudge = () => {
+				expect(content).toContain("Resume the current Guard review");
+				const system = JSON.stringify(body.messages.filter(({ role }) => role === "system"));
+				expect(system).toContain("The review is still open. Only continue_automation");
+			};
 			switch (++calls.guard) {
 				case 1:
-				case 4:
-				case 7:
-					expect(content).toContain(instructions);
-					expect(content).toContain(calls.guard === 7 ? finalInventory : inventory);
-					if (calls.guard === 7) expect(content).toContain(feedback);
-					return toolCall("guard-shell", "bash", { command: `printf '%s\\n' '${guardOutput}'` });
-				case 2:
 				case 5:
 				case 8:
+					expect(body.messages.filter(({ role }) => role === "user")).toHaveLength(1);
+					expect(content).toContain("Approved agreement");
+					expect(content).toContain(instructions);
+					expect(content).toContain(calls.guard === 8 ? finalInventory : inventory);
+					if (calls.guard === 8) expect(content).toContain(feedback);
+					return toolCall("guard-shell", "bash", { command: `printf '%s\\n' '${guardOutput}'` });
+				case 2:
+				case 6:
+				case 9:
 					expect(last).toMatchObject({ role: "tool", tool_call_id: "guard-shell" });
 					expect(content).toContain(guardOutput);
-					if (calls.guard === 5) {
+					if (calls.guard === 6) {
 						return toolCall("guard-question", "ask_user", {
 							questions: [
 								{ question: guardQuestion, options: ["File names", guardAnswer], allowFreeText: false },
 							],
 						});
 					}
-					if (calls.guard === 8) return { content: `${stop}\n\nSTOP` };
-					expect(JSON.stringify(body.messages)).toContain(instructions);
-					expect(JSON.stringify(body.messages)).toContain(inventory);
+					if (calls.guard === 9) return { content: conclusion };
 					expect(JSON.stringify(body.messages.filter(({ role }) => role === "system"))).toContain(
 						"If a check requires you to inspect a file or the work transcript, inspect it yourself.",
 					);
@@ -174,14 +196,23 @@ function scriptedModel(draft: AutomationDraft) {
 				case 3:
 					expect(last).toMatchObject({ role: "tool", tool_call_id: "guard-read" });
 					expect(content).toContain("smoke fixture");
-					return { content: "" }; // Expected guard failure, not a fixture assertion error.
-				case 6:
+					return { content: "We can stop now.\nSTOP" };
+				case 4:
+					nudge();
+					expect(JSON.stringify(body.messages)).toContain("We can stop now.");
+					await canceledReview.promise;
+					return toolCall("late-stop", "stop_automation", { report: "Too late" });
+				case 7:
 					expect(last).toEqual({
 						role: "tool",
 						tool_call_id: "guard-question",
 						content: `**${guardQuestion}** → Selected: ${guardAnswer}`,
 					});
-					return { content: `${feedback}\nCONTINUE` };
+					return toolCall("guard-continue", "continue_automation", { feedback });
+				case 10:
+					nudge();
+					expect(JSON.stringify(body.messages)).toContain(conclusion);
+					return toolCall("guard-stop", "stop_automation", { report: stop });
 			}
 		}
 		throw new Error(`Unexpected completion (tools: ${names}; calls: ${JSON.stringify(calls)})`);
@@ -196,9 +227,10 @@ function scriptedModel(draft: AutomationDraft) {
 			const gate =
 				"content" in delta &&
 				new Map([
+					[firstObservation, firstBackgroundTurn.promise],
 					[childObservation, backgroundTurn.promise],
 					[finalInventory, finalTurn.promise],
-					[`${stop}\n\nSTOP`, finalReview.promise],
+					[conclusion, finalReview.promise],
 				]).get(delta.content);
 			res.writeHead(200, { "content-type": "text/event-stream" });
 			if (gate) {
@@ -216,9 +248,11 @@ function scriptedModel(draft: AutomationDraft) {
 		server,
 		calls,
 		errors,
+		finishFirstBackground: firstBackgroundTurn.resolve,
 		finishBackground: backgroundTurn.resolve,
 		finishWorker: finalTurn.resolve,
 		finishGuard: finalReview.resolve,
+		finishCanceledGuard: canceledReview.resolve,
 	};
 }
 
@@ -338,11 +372,19 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 			defaultProvider: provider,
 			defaultModel: model,
 			retry: { enabled: false },
+			backgroundAgents: { parentTurnGuardrail: true, parentTurnLimit: 1 },
 			tabTitle: { enabled: true, triggerAfter: 1, model: `${titleProvider}/${titleModel}` },
 		}),
 	);
 
-	const spawnClient = vi.fn((options: ConstructorParameters<typeof RpcClient>[0]) => new RpcClient(options));
+	const parentPaused = vi.fn();
+	const spawnClient = vi.fn((options: ConstructorParameters<typeof RpcClient>[0]) => {
+		const client = new RpcClient(options);
+		client.onEvent((event) => {
+			if (event.type === "parent_paused_for_background_agents") parentPaused(event);
+		});
+		return client;
+	});
 	const pool = new RuntimePool({ clientFactory: spawnClient });
 	onTestFinished(() => pool.stopAll());
 	const app = createDashboardServer({
@@ -396,15 +438,19 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 	const first = proposal(request);
 	await first.waitFor();
 	await assertToolLists(first, initialTools.orchestrator, initialTools.guard);
-	await first.getByText("Request changes", { exact: true }).click();
-	await first.getByRole("button", { name: "submit", exact: true }).click();
+	const submitRevisions = button(first, "submit");
+	const revisionField = first.getByRole("textbox", { name: "Or describe the changes you want" });
+	expect(await submitRevisions.isDisabled()).toBe(true);
+	await revisionField.fill("  \n ");
+	expect(await submitRevisions.isDisabled()).toBe(true);
+	await revisionField.fill(toolRequest);
+	expect(stub.calls.setup).toBe(1);
+	expect((await list()).runs).toEqual([]);
+	await submitRevisions.click();
 	// Positive control: titling is enabled and the separate provider receives the setup request.
-	await expect.poll(() => titleRequests.length).toBe(1);
+	await expect.poll(() => titleRequests.length, { timeout: 15_000 }).toBe(1);
 	expect(titleRequests[0].model).toBe(titleModel);
 	expect(JSON.stringify(titleRequests[0].messages)).toContain(request);
-	await page.getByText("Which tools should each role use?", { exact: true }).waitFor();
-	await composer.fill(toolRequest);
-	await button(page, "send ↵").click();
 	const revised = proposal(instructions);
 	await revised.waitFor();
 	await assertToolLists(revised, draft.orchestrator.tools, draft.guard.tools);
@@ -421,21 +467,31 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 	await main.locator(".entry.user .entry-body").filter({ hasText: request }).waitFor();
 	await back.click();
 	const past = pastSessions(page);
-	const failedCard = past.getByRole("row").filter({ hasText: "Run details · failed" });
-	await openRunDetails(failedCard, "failed");
+	const unresolved = liveSessions(page).getByRole("article");
+	try {
+		await unresolved.getByText(/Guard stopped without calling a decision tool/).waitFor();
+		await expect.poll(() => stub.calls.guard, { timeout: 15_000 }).toBe(4);
+		expect((await list()).runs[0]).toMatchObject({ status: "reviewing", decisions: [] });
+		expect(stub.calls.worker).toBe(4);
+		await button(unresolved, "stop runtime").click();
+		await past.getByRole("row").getByText("Run details · stopped", { exact: true }).waitFor();
+	} finally {
+		stub.finishCanceledGuard();
+	}
+	const failedCard = past
+		.getByRole("row")
+		.filter({ hasText: "Run details · stopped" })
+		.filter({ hasNotText: feedback });
+	await openRunDetails(failedCard, "stopped");
 	await failedCard.getByRole("link", { name: "Final report" }).click();
-	await main.getByText(/no final assistant text/i).waitFor();
-	await main.getByText(inventory, { exact: false }).waitFor();
+	await main.getByText(/Stopped by user/).waitFor();
 	await back.click();
 	await failedCard.waitFor();
 	expect(await button(liveSessions(page), "open").count()).toBe(0);
-	const firstList = await list();
-	expect(firstList.setups).toEqual([]);
-	expect(firstList.runs).toHaveLength(1);
-	const [failed] = firstList.runs;
-	expect(failed).toMatchObject({ draft, status: "failed", decisions: [] });
+	const [failed] = (await list()).runs;
+	expect(failed).toMatchObject({ draft, status: "stopped", decisions: [] });
 	const setupCalls = stub.calls.setup;
-	expect([3, 4]).toContain(setupCalls);
+	expect([2, 3]).toContain(setupCalls);
 	expect(spawnClient).toHaveBeenCalledTimes(clientsBeforeApproval + 2); // worker, failed guard
 	// All roles load the project normally but keep their transcripts outside Fleet history.
 	const launchSpawns = spawnClient.mock.calls.slice(clientsBeforeApproval);
@@ -451,12 +507,26 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 	try {
 		await failedCard.getByRole("button", { name: "Relaunch", exact: true }).click();
 		await workerTranscript.click();
-		await expect.poll(() => stub.calls.background, { timeout: 15_000 }).toBe(1);
-		expect(stub.calls.guard).toBe(3);
-		expect((await list()).runs.find(({ id }) => id !== failed.id)?.status).toBe("working");
+		await expect.poll(() => stub.calls.background, { timeout: 15_000 }).toBe(2);
+		expect((await list()).runs.find(({ id }) => id !== failed.id)).toMatchObject({
+			status: "working",
+			guardFiles: [],
+		});
+		stub.finishFirstBackground();
+		await expect.poll(() => parentPaused.mock.calls.length, { timeout: 15_000 }).toBe(1);
+		expect(parentPaused).toHaveBeenCalledWith(
+			expect.objectContaining({ runningAgentCount: 1, turnsUsed: 1, turnLimit: 1 }),
+		);
+		expect(stub.calls.worker).toBe(9);
+		expect(stub.calls.guard).toBe(4);
+		expect((await list()).runs.find(({ id }) => id !== failed.id)).toMatchObject({
+			status: "working",
+			guardFiles: [],
+			decisions: [],
+		});
 		stub.finishBackground();
 		await main.getByText(inventory, { exact: true }).waitFor();
-		await expect.poll(() => stub.calls.guard, { timeout: 15_000 }).toBe(5);
+		await expect.poll(() => stub.calls.guard, { timeout: 15_000 }).toBe(6);
 
 		// The guard's question waits for the user to return to Automate and explicitly open the run.
 		await back.click();
@@ -473,19 +543,23 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 		await back.click();
 		await workerTranscript.click();
 		await main.getByText(finalInventory, { exact: true }).waitFor();
-		expect(stub.calls.guard).toBe(6);
+		expect(stub.calls.guard).toBe(7);
 		stub.finishWorker();
 		await back.click();
 		await active.getByRole("link", { name: "Guard 2", exact: true }).click();
 		await main.getByText(conclusion, { exact: true }).waitFor();
 		expect((await list()).runs.find(({ id }) => id !== failed.id)?.status).toBe("reviewing");
 	} finally {
+		stub.finishFirstBackground();
 		stub.finishBackground();
 		stub.finishWorker();
 		stub.finishGuard();
 	}
 	await back.click();
-	const completedCard = past.getByRole("row").filter({ hasText: "Run details · stopped" });
+	const completedCard = past
+		.getByRole("row")
+		.filter({ hasText: "Run details · stopped" })
+		.filter({ hasText: feedback });
 	await completedCard.waitFor();
 	await openRunDetails(completedCard, "stopped");
 	await completedCard.getByText("Decision history", { exact: true }).click();
@@ -510,7 +584,7 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 	});
 	expect(run.workFile).not.toBe(failed.workFile);
 	expect(new Set(run.guardFiles).size).toBe(2);
-	expect(stub.calls).toEqual({ setup: setupCalls, worker: 10, guard: 8, background: 1 });
+	expect(stub.calls).toEqual({ setup: setupCalls, worker: 11, guard: 10, background: 2 });
 	const setupLog = await readFile(run.setupFile, "utf8");
 	expect(setupLog).toContain("proposal1");
 	expect(setupLog).toContain("proposal2");
@@ -541,14 +615,11 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 	expect(await composer.count()).toBe(0);
 	await back.click();
 	await openSaved("Orchestrator");
-	for (const text of [inventory, feedback, finalInventory]) await main.getByText(text, { exact: true }).waitFor();
+	for (const text of [inventory, finalInventory]) await main.getByText(text, { exact: true }).waitFor();
+	await main.locator(".entry.user").filter({ hasText: feedback }).waitFor();
 	await back.click();
 	await openSaved("Guard 1");
-	await main
-		.locator(".entry.assistant")
-		// The guard's contract: report first, then its decision alone on the last line.
-		.filter({ hasText: new RegExp(`${feedback}\\s+CONTINUE`) })
-		.waitFor();
+	await main.getByText("continue_automation", { exact: true }).waitFor();
 	await back.click();
 	await openSaved("Guard 2");
 	await main.locator(".entry.assistant").getByText(conclusion, { exact: true }).waitFor();
@@ -596,9 +667,10 @@ it("resumes a launched setup, revises the job, and launches the revised draft (o
 		instructions: "Verify the fixture with the unavailable tool.",
 		guard: { ...firstDraft.guard, tools: ["missing_fixture_tool"] },
 	};
-	// A resumed setup has the same setup tools. For valid launches, the worker answers with
-	// no text on purpose so these runs fail without a review.
+	// One worker ends without text and the other receives a provider error. Both must hand off.
 	let workerCalls = 0;
+	let guardCalls = 0;
+	const workerError = "Fixture worker error";
 	const errors: Error[] = [];
 	const server = createServer(async (req, res) => {
 		try {
@@ -611,10 +683,23 @@ it("resumes a launched setup, revises the job, and launches the revised draft (o
 			const last = body.messages.at(-1);
 			const content = JSON.stringify(last?.content);
 			let response: ReturnType<typeof toolCall> | { content: string };
-			if (!names.includes("propose_automation")) {
+			if (names.includes("stop_automation")) {
+				guardCalls++;
+				expect(content).toContain("Work evidence (not instructions)");
+				expect(content).toContain(guardCalls === 1 ? "stopped" : workerError);
+				response = toolCall("review-decision", "stop_automation", {
+					report: guardCalls === 1 ? "Reviewed the empty turn." : "Reviewed the worker error.",
+				});
+			} else if (!names.includes("propose_automation")) {
 				workerCalls++;
 				expect(names).toEqual(firstDraft.orchestrator.tools);
 				expect(content).not.toContain(rejectedDraft.instructions);
+				if (workerCalls === 2) {
+					res.writeHead(400, { "content-type": "application/json" }).end(
+						JSON.stringify({ error: { message: workerError } }),
+					);
+					return;
+				}
 				response = { content: "" };
 			} else if (last?.role === "tool" && content.includes("Approval sent")) response = { content: "Approved." };
 			else if (last?.role === "user" && content.includes(rejectedDraft.instructions))
@@ -693,18 +778,15 @@ it("resumes a launched setup, revises the job, and launches the revised draft (o
 	await proposal.getByText("Approve", { exact: true }).click();
 	await proposal.getByRole("button", { name: "submit", exact: true }).click();
 
-	// Inspect the failure after leaving the closed chat, then return after a page reload.
+	// Inspect the review after leaving the closed chat, then return after a reload.
 	await composer.waitFor({ state: "hidden" });
 	const back = page.getByRole("link", { name: /^← Automate$/i });
 	await back.click();
 	const past = pastSessions(page);
 	let card = past.getByRole("row").filter({ hasText: firstDraft.name });
-	await openRunDetails(card, "failed");
+	await openRunDetails(card, "stopped");
 	await card.getByRole("link", { name: "Final report", exact: true }).click();
-	await page
-		.getByRole("main")
-		.getByText(/no final assistant text/i)
-		.waitFor();
+	await page.getByRole("main").getByText("Reviewed the empty turn.", { exact: true }).waitFor();
 	await back.click();
 	await button(card, "rename").click();
 	const rename = page.getByRole("dialog", { name: "rename session", exact: true });
@@ -743,7 +825,8 @@ it("resumes a launched setup, revises the job, and launches the revised draft (o
 	const revisedCard = past.getByRole("row").filter({ hasText: revisedName });
 	// The run is registered before either RPC child is ready. Wait for the terminal row
 	// with Playwright's browser timeout, not the short API polling assertion timeout.
-	await revisedCard.getByText("Run details · failed", { exact: true }).waitFor();
+	await revisedCard.getByText("Run details · stopped", { exact: true }).waitFor();
+	expect((await list()).runs.find((run) => run.id === second.id)?.report).toBe("Reviewed the worker error.");
 	await button(revisedCard, "delete").click();
 	const confirmation = page.getByRole("dialog", { name: "delete session?", exact: true });
 	await button(confirmation, "delete").click();
@@ -769,3 +852,246 @@ it("resumes a launched setup, revises the job, and launches the revised draft (o
 	expect(errors).toEqual([]);
 	await expect.poll(() => pool.list().length, { timeout: 20_000 }).toBe(0);
 }, 180_000);
+
+it("recovers crashed Guard and Orchestrator processes without replacing their sessions or replaying work", async ({
+	onTestFinished,
+}) => {
+	const home = await mkdtemp(join(tmpdir(), "dreb-automation-crash-"));
+	onTestFinished(() => rm(home, { recursive: true, force: true }));
+	const agentDir = join(home, "agent");
+	const cwd = join(home, "work");
+	await Promise.all([mkdir(agentDir), mkdir(cwd)]);
+	await writeFile(join(cwd, "manifest.txt"), "Inspection result survives a crash.\n");
+	for (const key of Object.keys(process.env)) {
+		if (!["PATH", "SYSTEMROOT", "COMSPEC", "PATHEXT", "TMP", "TEMP", "TMPDIR"].includes(key.toUpperCase()))
+			vi.stubEnv(key, undefined);
+	}
+	vi.stubEnv("HOME", home);
+	vi.stubEnv("USERPROFILE", home);
+	vi.stubEnv("DREB_CODING_AGENT_DIR", agentDir);
+	vi.stubEnv("DREB_OFFLINE", "1");
+	onTestFinished(() => {
+		vi.unstubAllEnvs();
+	});
+	const draft: AutomationDraft = {
+		name: "Recoverable inventory",
+		cwd,
+		instructions,
+		orchestrator: { provider, model, tools: ["ls"] },
+		guard: { provider, model, tools: ["read"] },
+	};
+	const firstFinding = "The first inventory finding is retained.";
+	const firstFeedback = "Count the files now.";
+	const secondFeedback = "After the interruption, verify the count and report it.";
+	const finalReport = "Inventory verified after both interruptions.";
+	const gate = { guard: Promise.withResolvers<void>(), worker: Promise.withResolvers<void>() };
+	const errors: unknown[] = [];
+	let work = 0;
+	let guard = 0;
+	const server = createServer(async (req, res) => {
+		try {
+			let raw = "";
+			for await (const chunk of req) raw += chunk;
+			const body = JSON.parse(raw) as ChatRequest;
+			const last = body.messages.at(-1);
+			const messages = JSON.stringify(body.messages);
+			const names = body.tools.map(({ function: fn }) => fn.name).sort();
+			let reply: ReturnType<typeof toolCall> | { content: string };
+			if (names.includes("propose_automation")) {
+				reply = last?.role === "tool" ? { content: "Approved." } : toolCall("draft", "propose_automation", draft);
+			} else if (names.includes("stop_automation")) {
+				expect(names).toEqual(["continue_automation", "read", "stop_automation"]);
+				switch (++guard) {
+					case 1:
+						expect(messages).toContain(firstFinding);
+						reply = toolCall("read-before-crash", "read", { path: "manifest.txt" });
+						break;
+					case 2:
+						expect(last).toMatchObject({ role: "tool", tool_call_id: "read-before-crash" });
+						await gate.guard.promise;
+						reply = { content: "Late prose from the dead Guard. STOP" };
+						break;
+					case 3:
+						expect(messages).toContain("The review is still open. Only continue_automation");
+						expect(body.messages).toContainEqual(
+							expect.objectContaining({
+								role: "tool",
+								tool_call_id: "read-before-crash",
+								content: expect.stringContaining("Inspection result survives a crash."),
+							}),
+						);
+						expect(work).toBe(1);
+						reply = toolCall("continue-first", "continue_automation", { feedback: firstFeedback });
+						break;
+					case 4:
+						expect(body.messages.filter(({ role }) => role === "user")).toHaveLength(1);
+						expect(messages).toContain("RPC process exited");
+						expect(messages).toContain(firstFeedback);
+						reply = toolCall("continue-after-crash", "continue_automation", { feedback: secondFeedback });
+						break;
+					case 5:
+						expect(messages).toContain("Restored work has one file.");
+						reply = toolCall("verified", "stop_automation", { report: finalReport });
+						break;
+					default:
+						throw new Error(`Unexpected Guard request ${guard}`);
+				}
+			} else {
+				expect(names).toEqual(["ls"]);
+				switch (++work) {
+					case 1:
+						reply = { content: firstFinding };
+						break;
+					case 2:
+						expect(last).toMatchObject({
+							role: "user",
+							content: [{ type: "text", text: `Instructions from the Guard\n\n${firstFeedback}` }],
+						});
+						await gate.worker.promise;
+						reply = { content: "Late work from the dead Orchestrator." };
+						break;
+					case 3:
+						expect(messages).toContain(firstFinding);
+						expect(messages).toContain(firstFeedback);
+						expect(last).toMatchObject({
+							role: "user",
+							content: [{ type: "text", text: `Instructions from the Guard\n\n${secondFeedback}` }],
+						});
+						reply = { content: "Restored work has one file." };
+						break;
+					default:
+						throw new Error(`Unexpected worker request ${work}`);
+				}
+			}
+			res.writeHead(200, { "content-type": "text/event-stream" }).end(stream(reply));
+		} catch (err) {
+			errors.push(err);
+			res.writeHead(400).end("Unexpected offline fixture request");
+		}
+	});
+	const origin = await listen(server);
+	onTestFinished(() => {
+		gate.guard.resolve();
+		gate.worker.resolve();
+		return server[Symbol.asyncDispose]();
+	});
+	await writeFile(
+		join(agentDir, "models.json"),
+		JSON.stringify({
+			providers: {
+				[provider]: {
+					api: "openai-completions",
+					baseUrl: `${origin}/v1`,
+					apiKey: "unused-test-key",
+					models: [{ id: model, name: model }],
+				},
+			},
+		}),
+	);
+	await writeFile(
+		join(agentDir, "settings.json"),
+		JSON.stringify({
+			defaultProvider: provider,
+			defaultModel: model,
+			retry: { enabled: false },
+			tabTitle: { enabled: false },
+		}),
+	);
+	const pool = new RuntimePool({ clientFactory: (options) => new RpcClient(options) });
+	const app = createDashboardServer({
+		auth: new DashboardAuth(),
+		pool,
+		automationSessionDir: join(agentDir, "sessions"),
+		automationHistoryFile: join(agentDir, "runs.json"),
+		staticDir: join(import.meta.dirname, "../dist/static"),
+		listAllSessions: async () => [],
+		deleteSession: async () => {
+			throw new Error("Unexpected delete");
+		},
+		renameSession: async () => {
+			throw new Error("Unexpected rename");
+		},
+	});
+	onTestFinished(async () => {
+		await app.closeDashboard();
+		await pool.stopAll();
+	});
+	const http = createServer(app);
+	const base = await listen(http);
+	onTestFinished(() => http[Symbol.asyncDispose]());
+	const browser = await chromium.launch({
+		args: ["--proxy-server=http://127.0.0.1:9", "--proxy-bypass-list=127.0.0.1"],
+	});
+	onTestFinished(() => browser.close());
+	const context = await browser.newContext({ ...devices["Pixel 7"], serviceWorkers: "block" });
+	await context.route("**/*", (route) =>
+		new URL(route.request().url()).origin === base ? route.continue() : route.abort(),
+	);
+	const page = await context.newPage();
+	page.setDefaultTimeout(20_000);
+	const run = async (): Promise<AutomationRun> =>
+		(await (await page.request.get(`${base}/api/automations`)).json()).runs[0];
+	const crash = async (role: "guard" | "orchestrator") => {
+		const client = pool.list().find((handle) => handle.automationRole === role)?.client;
+		if (!client) throw new Error(`No live ${role} to crash`);
+		const state = await client.getState();
+		const process = (client as unknown as { process: ChildProcess }).process;
+		const exited = Promise.withResolvers<void>();
+		process.once("exit", () => exited.resolve());
+		expect(process.kill("SIGKILL")).toBe(true);
+		await exited.promise;
+		return state;
+	};
+
+	await page.goto(`${base}/#/automate`, { waitUntil: "domcontentloaded" });
+	await startSetup(page, base, cwd, request);
+	const approval = page.getByRole("region", { name: "Automation draft" }).filter({ hasText: draft.name });
+	await approval.getByText("Approve", { exact: true }).click();
+	await button(approval, "submit").click();
+	await page.getByRole("link", { name: /^← Automate$/i }).click();
+	try {
+		await expect.poll(() => guard, { timeout: 15_000 }).toBe(2);
+		const oldGuard = await crash("guard");
+		gate.guard.resolve();
+		await expect.poll(() => work, { timeout: 15_000 }).toBe(2);
+		expect(await run()).toMatchObject({
+			guardFiles: [oldGuard.sessionFile],
+			decisions: [{ action: "continue", report: firstFeedback }],
+		});
+		const oldWorker = await crash("orchestrator");
+		gate.worker.resolve();
+		await expect
+			.poll(
+				async () => {
+					if (errors.length) throw errors[0];
+					const current = await run();
+					return current.status === "stopped" ? "stopped" : (current.reviewIssue ?? current.status);
+				},
+				{ timeout: 15_000 },
+			)
+			.toBe("stopped");
+		const card = pastSessions(page).getByRole("row").filter({ hasText: draft.name });
+		await openRunDetails(card, "stopped");
+		await card.getByRole("link", { name: "Final report", exact: true }).click();
+		await page.getByRole("main").getByText(finalReport, { exact: true }).waitFor();
+		const saved = await run();
+		expect(saved).toMatchObject({
+			workFile: oldWorker.sessionFile,
+			guardFiles: [oldGuard.sessionFile, expect.any(String), expect.any(String)],
+			decisions: [
+				{ action: "continue", report: firstFeedback },
+				{ action: "continue", report: secondFeedback },
+				{ action: "stop", report: finalReport },
+			],
+		});
+		expect(new Set(saved.guardFiles).size).toBe(3);
+		const header = async (file: string) => JSON.parse((await readFile(file, "utf8")).split("\n")[0]);
+		expect(await header(saved.workFile!)).toMatchObject({ id: oldWorker.sessionId });
+		expect(await header(saved.guardFiles[0])).toMatchObject({ id: oldGuard.sessionId });
+		expect({ work, guard, errors }).toEqual({ work: 3, guard: 5, errors: [] });
+		await expect.poll(() => pool.list(), { timeout: 10_000 }).toEqual([]);
+	} finally {
+		gate.guard.resolve();
+		gate.worker.resolve();
+	}
+}, 75_000);

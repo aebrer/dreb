@@ -312,7 +312,9 @@ function AskWizard(props: {
 		if (!props.stopping) props.onStop();
 	};
 
+	const canSubmit = () => questions().every((question, index) => !question.required || isAnswered(index));
 	const submit = () => {
+		if (!canSubmit()) return;
 		const answers = drafts().map((draft) => {
 			const selected = draft.selected;
 			const customText = draft.customText.trim() || undefined;
@@ -440,7 +442,7 @@ function AskWizard(props: {
 			<Show when={allowFreeText(index)}>
 				<div class="field ask-custom-field">
 					<label class="ask-custom-label" for={`ask-custom-${props.request.id}-${index}`}>
-						{optionsFor(index).length > 0 ? "Or type your own answer" : "Your answer"}
+						{question.freeTextLabel ?? (optionsFor(index).length > 0 ? "Or type your own answer" : "Your answer")}
 					</label>
 					<Show
 						when={question.multiline}
@@ -468,7 +470,7 @@ function AskWizard(props: {
 					<button type="button" class="btn btn-small btn-danger" disabled={props.stopping} onClick={stop}>
 						{props.stopping ? "stopping…" : "■ stop agent"}
 					</button>
-					<button type="button" class="btn btn-small btn-primary" onClick={submit}>
+					<button type="button" class="btn btn-small btn-primary" disabled={!canSubmit()} onClick={submit}>
 						submit
 					</button>
 				</div>
@@ -548,7 +550,7 @@ function AskWizard(props: {
 							<button type="button" class="btn btn-small btn-danger" disabled={props.stopping} onClick={stop}>
 								{props.stopping ? "stopping…" : "cancel"}
 							</button>
-							<button type="button" class="btn btn-small btn-primary" onClick={submit}>
+							<button type="button" class="btn btn-small btn-primary" disabled={!canSubmit()} onClick={submit}>
 								Submit all
 							</button>
 						</div>

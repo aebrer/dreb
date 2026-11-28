@@ -55,13 +55,11 @@ describe("settled automation turns", () => {
 		expect(finished).toBe(false);
 		await expect(session.automationTurn("concurrent")).rejects.toThrow(/in progress/);
 		releaseRetry.resolve();
-		await expect(turn).resolves.toBe("recovered");
+		await expect(turn).resolves.toMatchObject({ text: "recovered" });
 		expect(harness.eventsOfType("agent_end")).toHaveLength(2);
 		expect(session.messages[0]).toMatchObject({
-			role: "custom",
-			customType: "automation-guard-feedback",
-			content: "Please revise",
-			display: true,
+			role: "user",
+			content: [{ type: "text", text: "Instructions from the Guard\n\nPlease revise" }],
 		});
 	});
 
@@ -85,7 +83,7 @@ describe("settled automation turns", () => {
 				harness.agent.followUp({ role: "user", content: "finish", timestamp: Date.now() });
 			}
 		});
-		await expect(harness.session.automationTurn("start")).resolves.toBe("after compaction");
+		await expect(harness.session.automationTurn("start")).resolves.toMatchObject({ text: "after compaction" });
 		expect(harness.eventsOfType("agent_end")).toHaveLength(2);
 	});
 
@@ -94,11 +92,13 @@ describe("settled automation turns", () => {
 		const { session } = harness;
 		const compacting = deferred();
 		const release = deferred();
-		vi.spyOn(session.modelRegistry, "getApiKey").mockImplementation(async () => {
-			compacting.resolve();
-			await release.promise;
-			throw new Error("compactor failed");
-		});
+		vi.spyOn(session.modelRegistry, "getApiKey")
+			.mockResolvedValueOnce("offline")
+			.mockImplementation(async () => {
+				compacting.resolve();
+				await release.promise;
+				throw new Error("compactor failed");
+			});
 		let finished = false;
 		const turn = session.automationTurn("feedback", true).finally(() => {
 			finished = true;
@@ -108,13 +108,13 @@ describe("settled automation turns", () => {
 		expect(harness.eventsOfType("agent_end")).toHaveLength(1);
 		expect(finished).toBe(false);
 		release.resolve();
-		await expect(turn).rejects.toThrow(/compactor failed/);
+		await expect(turn).resolves.toMatchObject({ error: expect.stringMatching(/compactor failed/) });
 	});
 
-	it("rejects an unsaved final reply after the event queue has recovered", async () => {
+	it("returns unsaved evidence with a write error after the event queue has recovered", async () => {
 		harness = createHarness({ persistSession: true, responses: ["saved answer", "unsaved answer"] });
 		const { session, sessionManager } = harness;
-		await expect(session.automationTurn("start")).resolves.toBe("saved answer");
+		await expect(session.automationTurn("start")).resolves.toMatchObject({ text: "saved answer" });
 		const file = session.sessionFile!;
 		const append = sessionManager.appendMessage.bind(sessionManager);
 		const offline = Object.assign(new Error("No space left"), { code: "ENOSPC" });
@@ -127,36 +127,39 @@ describe("settled automation turns", () => {
 			}
 			return append(message);
 		});
-		await expect(session.automationTurn("review again")).rejects.toThrow(
-			/Could not save the automation transcript: No space left/,
-		);
+		await expect(session.automationTurn("review again")).resolves.toMatchObject({
+			text: "unsaved answer",
+			error: expect.stringContaining("Could not save the automation transcript: No space left"),
+		});
 		expect(harness.eventsOfType("agent_end")).toHaveLength(2);
 		expect(readFileSync(file, "utf8")).toContain("saved answer");
 		expect(readFileSync(file, "utf8")).not.toContain("unsaved answer");
 	});
 
-	it("rejects an agent_end-only exception even when its diagnostic looks retryable", async () => {
+	it("reports an agent_end-only exception even when its diagnostic looks retryable", async () => {
 		harness = createHarness({ settings: { retry: { enabled: true } } });
 		harness.agent.getApiKey = async () => {
 			throw new Error("connection refused resolving credentials");
 		};
-		await expect(harness.session.automationTurn("start")).rejects.toThrow(/connection refused/);
+		await expect(harness.session.automationTurn("start")).resolves.toMatchObject({
+			error: expect.stringContaining("connection refused"),
+		});
 		expect(harness.session.isRetrying).toBe(false);
 	});
 
 	it.each(["error", "aborted"] as const)(
-		"rejects a terminal %s instead of stale or partial text",
+		"reports a terminal %s with optional partial text, never stale text",
 		async (stopReason) => {
 			harness = createHarness({
 				responses: ["old answer", { text: "partial", stopReason, error: "operation stopped" }],
 			});
 			const { session } = harness;
 			const prompt = vi.spyOn(session, "prompt");
-			await expect(session.automationTurn("/example")).resolves.toBe("old answer");
+			await expect(session.automationTurn("/example")).resolves.toMatchObject({ text: "old answer" });
 			expect(prompt).toHaveBeenCalledWith("/example", { source: "rpc", expandPromptTemplates: false });
-			await expect(session.automationTurn("again")).rejects.toThrow("operation stopped");
+			await expect(session.automationTurn("again")).resolves.toMatchObject({ error: "operation stopped" });
 			prompt.mockResolvedValueOnce(undefined);
-			await expect(session.automationTurn("handled without starting")).rejects.toThrow(/no final assistant text/);
+			await expect(session.automationTurn("handled without starting")).resolves.toEqual({});
 		},
 	);
 
@@ -190,24 +193,39 @@ describe("settled automation turns", () => {
 		const gate = deferred();
 		const run = vi.spyOn(harness.session, "automationTurn").mockImplementation(async () => {
 			await gate.promise;
-			return "final answer";
+			return { text: "final answer" };
 		});
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 		try {
 			const answer = client.automationTurn("revise", true);
 			await vi.advanceTimersByTimeAsync(31000);
-			expect(run).toHaveBeenCalledWith("revise", true);
+			expect(run).toHaveBeenCalledWith("revise", true, undefined);
 			gate.resolve();
-			await expect(answer).resolves.toBe("final answer");
+			await expect(answer).resolves.toMatchObject({ text: "final answer" });
 
 			const pending = client.automationTurn("review");
-			expect(run).toHaveBeenCalledWith("review", undefined);
+			expect(run).toHaveBeenCalledWith("review", undefined, undefined);
 			child.emit("exit", 7, null);
 			await expect(pending).rejects.toThrow(/exited with code 7/);
 		} finally {
 			gate.resolve();
 			vi.useRealTimers();
 		}
+	});
+
+	it("settles a tool-only wait with no children, without requiring an answer", async () => {
+		harness = createHarness({ responses: [{ toolCalls: [{ name: "wait", args: {} }] }] });
+		const { session } = harness;
+		vi.spyOn(session.modelRegistry, "find").mockReturnValue(fauxModel);
+		await session.configureAutomation(
+			{ role: "orchestrator", provider: fauxModel.provider, model: fauxModel.id, tools: ["wait"] },
+			() => {},
+		);
+		await expect(session.automationTurn("wait if needed")).resolves.toEqual({});
+		expect(harness.faux.callCount).toBe(1);
+		expect(session.messages).toContainEqual(
+			expect.objectContaining({ role: "toolResult", toolName: "wait", isError: false }),
+		);
 	});
 
 	function backgroundRuns() {
@@ -272,7 +290,7 @@ describe("settled automation turns", () => {
 		});
 		vi.mocked(spawn).mockReturnValueOnce(child);
 		const turn = session.automationTurn("Start the check");
-		const outcome = expect(turn).resolves.toBe("used child result");
+		const outcome = expect(turn).resolves.toMatchObject({ text: "used child result" });
 		try {
 			await nextTick();
 			const [started] = harness.eventsOfType("background_agent_start");
@@ -337,7 +355,7 @@ describe("settled automation turns", () => {
 		expect(harness.eventsOfType("agent_end")).toHaveLength(2);
 		expect(finished).toBe(false);
 		background.complete("second");
-		await expect(turn).resolves.toBe("final evidence");
+		await expect(turn).resolves.toMatchObject({ text: "final evidence" });
 		expect(harness.eventsOfType("background_agent_end").map(({ agentId }) => agentId)).toEqual(["first", "second"]);
 		expect(harness.faux.contexts.at(-1)?.messages).toEqual(
 			expect.arrayContaining([
@@ -360,7 +378,7 @@ describe("settled automation turns", () => {
 		const turn = session.automationTurn("start");
 		const outcome =
 			reason === "child cancellation"
-				? expect(turn).resolves.toBe("waiting")
+				? expect(turn).resolves.toMatchObject({ text: "waiting" })
 				: expect(turn).rejects.toThrow(/aborted/i);
 		await nextTick();
 		expect(session.isStreaming).toBe(false);

@@ -116,8 +116,10 @@ Run one turn on an `orchestrator` or `guard` session after
 [`configure_automation`](#configure_automation) succeeds. Unlike `prompt`, this
 command replies **after** the turn settles, including automatic retry,
 compaction, and background work started by approved tools. Events still
-stream. An `agent_end` event does not mean the work is settled; wait for the
-matching response before starting the review or the next work turn.
+stream. An `agent_end` event does not mean the work is settled. For example,
+the parent turn limit can pause an orchestrator while a subagent is still
+running. Wait for the matching response before starting the review or the next
+work turn.
 
 ```json
 {"id":"turn-1","type":"automation_turn","message":"Summarize the changes."}
@@ -128,18 +130,35 @@ matching response before starting the review or the next work turn.
 ```
 
 The initial message is sent without prompt-template or skill expansion. Set
-`"feedback": true` to start a turn with a visible custom message labeled
-`automation-guard-feedback` instead. A second turn while one is in flight or
-work already outstanding at the start is rejected. Terminal errors, aborts,
-failed transcript appends or compactions, and lack of a fresh assistant answer
-also return `success: false`.
+`"feedback": true` for the next turn of the **same orchestrator session**. Its
+message is a user-role message labeled **Instructions from the Guard**. It is
+not a human reply. An empty or tool-only turn can return `data: {}`. A turn
+error is reported as `data.error` alongside any available `data.text`. A
+rejected command (such as overlapping turns) returns `success: false`.
 
-`await client.automationTurn(message, feedback?)` returns the final assistant
-text. It has no client-side request timeout and rejects if the RPC process
-exits. If an approved tool needs a live answer, handle its
+Start a fresh Guard session for each review. Supply the saved **Approved
+agreement**, review time, and prior decisions, with a separate evidence section
+for the work outcome, error, text, and transcript reference. The only authority
+is `data.decision`, returned when the Guard calls `stop_automation(report)`
+or `continue_automation(feedback)`. Its shape is `{"action":"stop","report":"…"}`
+or `{"action":"continue","report":"…"}` (the latter carries feedback).
+Never infer a decision from `data.text`. If there is no decision, keep the
+review open. Dashboard surfaces the blockage and retries the same Guard session
+with backoff. Set `"nudge": true` on a Guard turn to add the reminder to that
+turn's system prompt. Pass the original review message again as a fallback if
+no user message reached the session on the first attempt.
+
+`await client.automationTurn(message, feedback?, nudge?)` returns the settled
+result. It has no client-side timeout and rejects if the RPC process exits. If
+an approved tool needs a live answer, handle its
 [`extension_ui_request`](#extension-ui-requests-stdout) and send the matching
-[`extension_ui_response`](#extension-ui-responses-stdin) while the turn is in
-flight. Dashboard uses the normal Session attention and response flow for this.
+[`extension_ui_response`](#extension-ui-responses-stdin) during the turn.
+Dashboard uses the normal Session attention and response flow for this.
+
+If the Guard's RPC process exits, reopen its recorded session, configure it
+again, and retry with the system nudge. If the Orchestrator's process exits,
+pass that error to the next review instead of replaying the turn. Reopen the
+same Orchestrator session only after the Guard explicitly authorizes more work.
 
 #### configure_automation
 
@@ -154,23 +173,29 @@ setup instructions and the setup-only `automation_options` and
 {"id":"setup-1","type":"configure_automation","options":{"role":"setup"}}
 ```
 
-To reopen a saved setup, load its transcript and pass its recorded session ID
-as `options.resumeSessionId` with `role: "setup"`. The session must be idle
-and the ID must match the loaded session.
+To reopen a saved session for any role, load its transcript and pass its
+recorded ID as `options.resumeSessionId` with the same role. The session must
+be idle and the ID must match the loaded session. For the Orchestrator or
+Guard, pass the original approved model and tools again. Successful
+configuration saves the session identity even before its first prompt.
 
-Use ordinary [`prompt`](#prompt) turns for setup. The inline proposal shows
-the job and both exact tool lists. **Request changes** returns to chat for a
-revised full draft. Only setup can emit `automation_approved`: selecting
-**Approve** on the current draft emits
+Use ordinary [`prompt`](#prompt) turns for setup. `automation_options` returns
+the available `tools` for each role and a shared `defaultTools` list to choose
+from when drafting. `suggest_next` stays available but is not a default for
+either role. The inline proposal shows the job and both exact tool lists.
+Submitting revision text sends it back to setup for a new draft. An empty
+answer ends the turn without asking the model to guess. Only setup can emit
+`automation_approved`: submitting **Approve** alone on the current draft emits
 `{"type":"automation_approved","draft":...,"setupFile":...}`. The draft contains
 `name` (a short job title), `instructions`, `cwd`, `orchestrator`, and `guard`;
-`setupFile` identifies the setup transcript. **Request changes**, dismissal,
-and chat text do not emit this event.
+`setupFile` identifies the setup transcript. Revision text, dismissal, and
+chat text do not emit this event.
 
 Start both work and review sessions in the approved `cwd` so their tools come
 from that project's normal registry. Copy each role's exact `provider`,
 `model`, and `tools` from the approved draft into `options` alongside `role`.
-Each role gets only its approved tools. Either role can use any normal tool
+Each role gets its exact approved project tools. Guard also gets the two
+built-in decision tools; they are not part of the approved grant. Either role can use any normal tool
 available in that project, including `bash`, `subagent`, and project extension
 tools, if the user selected it. For example, if the guard's approved list is
 `read` and `bash`:

@@ -486,6 +486,10 @@ describe("screenshot harness (offline smoke)", () => {
 			const wizard = page.getByRole("region", { name: "Automation draft" });
 			await wizard.getByText(/END OF DRAFT/).waitFor();
 			expect(await page.getByRole("dialog").count()).toBe(0);
+			const changes = wizard.getByRole("textbox", { name: "Or describe the changes you want" });
+			await changes.scrollIntoViewIfNeeded();
+			expect(await changes.isVisible()).toBe(true);
+			expect(await wizard.getByRole("button", { name: "submit", exact: true }).isDisabled()).toBe(true);
 			await wizard.getByText("Approve", { exact: true }).scrollIntoViewIfNeeded();
 			expect(await wizard.getByText("Approve", { exact: true }).isVisible()).toBe(true);
 			expect(await page.evaluate<boolean>("document.documentElement.scrollWidth <= innerWidth")).toBe(true);
