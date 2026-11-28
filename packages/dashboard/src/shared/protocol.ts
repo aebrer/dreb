@@ -23,7 +23,8 @@ export interface SessionInfoDto {
 	name?: string;
 	created: string;
 	modified: string;
-	messageCount: number;
+	/** Absent for an automation run spanning several transcripts. */
+	messageCount?: number;
 	firstMessage: string;
 }
 
@@ -564,8 +565,6 @@ export interface SettingsDto {
 	agentModels?: Record<string, string[]>;
 	/** Global-only Dispatch Arbiter configuration. */
 	subagentArbiter?: SubagentArbiterSettingsDto | null;
-	/** Global-only path for new automation setup sessions. Absent means the host home directory. */
-	automationSetupDir?: string;
 	/** Effective automatic tab-title configuration. */
 	tabTitle?: TabTitleSettingsDto;
 	/** Raw effective persisted patterns; absent means future-inclusive implicit all. */
@@ -578,7 +577,7 @@ export interface SettingsDto {
 	enabledModelsSource: "default" | "global" | "project";
 }
 
-/** Dashboard settings mutation payload. Null clears enabledModels, automationSetupDir, or the tabTitle.model pin. */
+/** Dashboard settings mutation payload. Null clears enabledModels or the tabTitle.model pin. */
 export type SettingsUpdateDto = Partial<
 	Pick<
 		SettingsDto,
@@ -602,7 +601,7 @@ export type SettingsUpdateDto = Partial<
 		| "agentModels"
 		| "subagentArbiter"
 	>
-> & { enabledModels?: string[] | null; tabTitle?: TabTitleSettingsUpdateDto; automationSetupDir?: string | null };
+> & { enabledModels?: string[] | null; tabTitle?: TabTitleSettingsUpdateDto };
 
 export type SettingsSaveResultDto = SettingsDto & { warnings?: string[] };
 

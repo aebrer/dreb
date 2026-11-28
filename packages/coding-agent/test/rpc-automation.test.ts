@@ -7,7 +7,7 @@ import * as outputGuard from "../src/core/output-guard.js";
 import * as subagents from "../src/core/tools/subagent.js";
 import { RpcClient } from "../src/modes/rpc/rpc-client.js";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.js";
-import { createHarness, createHarnessWithExtensions, type Harness } from "./test-harness.js";
+import { createHarness, createHarnessWithExtensions, fauxModel, type Harness } from "./test-harness.js";
 
 vi.mock("node:child_process", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:child_process")>();
@@ -26,6 +26,7 @@ describe("settled automation turns", () => {
 	let harness: Harness;
 	afterEach(() => {
 		vi.restoreAllMocks();
+		vi.mocked(spawn).mockReset();
 		harness?.cleanup();
 	});
 
@@ -177,8 +178,15 @@ describe("settled automation turns", () => {
 		const client = new RpcClient();
 		await client.start();
 		await expect(client.automationTurn("ordinary session")).rejects.toThrow(/requires an orchestrator or guard/);
-		let role = "orchestrator";
-		Object.defineProperty(harness.session, "automationRole", { get: () => role });
+		vi.spyOn(harness.session.modelRegistry, "find").mockReturnValue(fauxModel);
+		const configure = { role: "orchestrator" as const, provider: fauxModel.provider, model: fauxModel.id };
+		await expect(client.configureAutomation({ ...configure, tools: ["no_such_tool"] })).rejects.toThrow(
+			/Unknown automation tool in target session: no_such_tool/,
+		);
+		expect(harness.faux.callCount).toBe(0);
+		expect(harness.session.automationRole).toBeUndefined();
+		await expect(client.configureAutomation({ ...configure, tools: ["bash"] })).resolves.toBeUndefined();
+		expect(harness.session.automationRole).toBe("orchestrator");
 		const gate = deferred();
 		const run = vi.spyOn(harness.session, "automationTurn").mockImplementation(async () => {
 			await gate.promise;
@@ -192,7 +200,6 @@ describe("settled automation turns", () => {
 			gate.resolve();
 			await expect(answer).resolves.toBe("final answer");
 
-			role = "guard";
 			const pending = client.automationTurn("review");
 			expect(run).toHaveBeenCalledWith("review", undefined);
 			child.emit("exit", 7, null);
@@ -203,15 +210,165 @@ describe("settled automation turns", () => {
 		}
 	});
 
-	it("rejects outstanding background work at settlement", async () => {
-		harness = createHarness();
-		harness.session.subscribe((event) => {
-			if (event.type === "agent_end")
-				vi.spyOn(subagents, "getRunningBackgroundAgents").mockReturnValue([
-					{ agentId: "child", agentType: "Explore", taskSummary: "pending", startedAt: 0, status: "running" },
-				]);
+	function backgroundRuns() {
+		const registry = vi.spyOn(subagents, "getRunningBackgroundAgents").mockReturnValue([]);
+		return {
+			run: (agentId: string) =>
+				registry.mockReturnValue([
+					{ agentId, agentType: "Explore", taskSummary: "pending", startedAt: 0, status: "running" },
+				]),
+			complete: (agentId: string, cancelled = false) => {
+				// Match the dispatch order: update the shared state, then deliver the result and emit the end event.
+				registry.mockReturnValue([]);
+				harness.session._handleBackgroundComplete(
+					agentId,
+					{
+						agent: "Explore",
+						task: "pending",
+						exitCode: 0,
+						output: "child evidence",
+						stderr: "",
+						errorMessage: null,
+					},
+					cancelled,
+				);
+			},
+		};
+	}
+
+	it("settles after a selected subagent's real dispatch and result delivery", async () => {
+		harness = createHarness({
+			settings: { singleModelMode: true },
+			responses: [
+				{ toolCalls: [{ name: "subagent", args: { task: "Report a fixture fact" } }] },
+				"used child result",
+			],
 		});
-		await expect(harness.session.automationTurn("start")).rejects.toThrow(/outstanding background work/);
+		const { session } = harness;
+		vi.spyOn(session.modelRegistry, "find").mockReturnValue(fauxModel);
+		vi.spyOn(session.modelRegistry, "getAll").mockReturnValue([fauxModel]);
+		await session.configureAutomation(
+			{ role: "guard", provider: fauxModel.provider, model: fauxModel.id, tools: ["subagent"] },
+			() => {},
+		);
+		// Use the real subagent tool and shared registry; stub only the spawned child transport.
+		const child = Object.assign(new ChildProcess(), {
+			stdin: new PassThrough(),
+			stdout: new PassThrough(),
+			stderr: new PassThrough(),
+		});
+		child.stdin.on("data", (data) => {
+			const command = JSON.parse(data.toString());
+			queueMicrotask(() =>
+				child.stdout.write(
+					`${JSON.stringify({
+						type: "response",
+						command: command.type,
+						id: command.id,
+						success: true,
+					})}\n`,
+				),
+			);
+		});
+		vi.mocked(spawn).mockReturnValueOnce(child);
+		const turn = session.automationTurn("Start the check");
+		const outcome = expect(turn).resolves.toBe("used child result");
+		try {
+			await nextTick();
+			const [started] = harness.eventsOfType("background_agent_start");
+			expect(started).toBeDefined();
+			expect(subagents.getRunningBackgroundAgents().some(({ agentId }) => agentId === started.agentId)).toBe(true);
+			expect(harness.eventsOfType("agent_end")).toHaveLength(1);
+			expect(harness.faux.callCount).toBe(1);
+			child.stdout.write(
+				`${JSON.stringify({
+					type: "message_end",
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "offline child evidence" }],
+						stopReason: "stop",
+					},
+				})}\n`,
+			);
+			child.emit("close", 0);
+			await outcome;
+			expect(harness.eventsOfType("background_agent_end")).toContainEqual(
+				expect.objectContaining({ agentId: started.agentId, success: true }),
+			);
+			expect(harness.faux.contexts.at(-1)?.messages).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						role: "user",
+						content: [{ type: "text", text: expect.stringContaining("offline child evidence") }],
+					}),
+				]),
+			);
+		} finally {
+			child.emit("close", 1);
+			await turn.catch(() => {});
+			await outcome.catch(() => {});
+		}
+	});
+
+	it("waits for background completion events, then returns the latest wakeup's settled reply", async () => {
+		harness = createHarness({
+			responses: ["waiting", "first evidence", { error: "529 overloaded" }, "final evidence"],
+			settings: { retry: { enabled: true, baseDelayMs: 1, maxRetries: 1 } },
+		});
+		const { session } = harness;
+		const background = backgroundRuns();
+		session.subscribe((event) => {
+			if (event.type !== "agent_end") return;
+			const count = harness.eventsOfType("agent_end").length;
+			if (count === 1) background.run("first");
+			if (count === 2) background.run("second");
+		});
+		let finished = false;
+		const turn = session.automationTurn("start").finally(() => {
+			finished = true;
+		});
+		await nextTick();
+		expect(session.isStreaming).toBe(false);
+		expect(harness.eventsOfType("agent_end")).toHaveLength(1);
+		expect(finished).toBe(false);
+		await expect(session.automationTurn("concurrent")).rejects.toThrow(/in progress/);
+		background.complete("first");
+		await nextTick();
+		expect(harness.eventsOfType("agent_end")).toHaveLength(2);
+		expect(finished).toBe(false);
+		background.complete("second");
+		await expect(turn).resolves.toBe("final evidence");
+		expect(harness.eventsOfType("background_agent_end").map(({ agentId }) => agentId)).toEqual(["first", "second"]);
+		expect(harness.faux.contexts.at(-1)?.messages).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					role: "user",
+					content: [{ type: "text", text: expect.stringContaining("child evidence") }],
+				}),
+			]),
+		);
+		expect(harness.eventsOfType("auto_retry_end")).toContainEqual(expect.objectContaining({ success: true }));
+	});
+
+	it.each(["child cancellation", "parent abort", "dispose"])("unblocks a background wait on %s", async (reason) => {
+		harness = createHarness({ responses: ["waiting"] });
+		const { session } = harness;
+		const background = backgroundRuns();
+		session.subscribe((event) => {
+			if (event.type === "agent_end") background.run("child");
+		});
+		const turn = session.automationTurn("start");
+		const outcome =
+			reason === "child cancellation"
+				? expect(turn).resolves.toBe("waiting")
+				: expect(turn).rejects.toThrow(/aborted/i);
+		await nextTick();
+		expect(session.isStreaming).toBe(false);
+		if (reason === "child cancellation") background.complete("child", true);
+		else if (reason === "parent abort") await session.abort();
+		else session.dispose();
+		await outcome;
+		expect(harness.faux.callCount).toBe(1);
 	});
 
 	it("invalidates a pending setup draft from every command the Dashboard can send, and only those", async () => {

@@ -28,6 +28,7 @@ export interface ReplayDiagnostic {
 
 /** Return false when this connection can no longer accept frames. */
 export interface SseClient {
+	owner?: string;
 	write(chunk: string, metadata?: SseWriteMetadata): boolean | undefined;
 }
 
@@ -52,6 +53,7 @@ interface SerializedEnvelope {
 	envelope: EventEnvelope;
 	frame: string;
 	bytes: number;
+	owner?: string;
 	/** Present only for barriers synthesized by this hub, never runtime data. */
 	resyncReason?: string;
 }
@@ -122,10 +124,11 @@ export class EventHub {
 	}
 
 	/** Publish an event from a runtime; assigns a sequence number and fans out. */
-	publish(key: string, rawEvent: Record<string, unknown>): EventEnvelope {
+	publish(key: string, rawEvent: Record<string, unknown>, owner?: string): EventEnvelope {
 		const baseProjection = projectDashboardEvent(rawEvent);
 		const event = this.eventProjector ? this.eventProjector(key, baseProjection) : baseProjection;
 		const serialized = this.serialize(this.seq + 1, key, event);
+		serialized.owner = owner;
 		if (serialized.bytes > this.options.eventBytes) {
 			return this.publishResync("oversized_event").envelope;
 		}
@@ -246,6 +249,10 @@ export class EventHub {
 	}
 
 	private write(client: SseClient, serialized: SerializedEnvelope, kind: SseWriteKind): boolean {
+		// Preserve the global cursor without exposing another owner's runtime key or payload.
+		if (serialized.owner && serialized.owner !== client.owner) {
+			serialized = this.serialize(serialized.envelope.seq, "", { type: "dashboard_cursor" });
+		}
 		try {
 			return (
 				client.write(serialized.frame, {

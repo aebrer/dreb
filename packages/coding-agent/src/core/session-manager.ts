@@ -1156,15 +1156,20 @@ export class SessionManager {
 		return this.sessionFile;
 	}
 
+	/** Save an explicitly created session even if it has not had a reply yet. */
+	persistNow(): void {
+		if (!this.persist || !this.sessionFile || this.flushed) return;
+		writeFileSync(this.sessionFile, `${this.fileEntries.map((entry) => JSON.stringify(entry)).join("\n")}\n`, {
+			flag: "wx",
+		});
+		this.flushed = true;
+	}
+
 	_persist(entry: SessionEntry): void {
 		if (!this.persist || !this.sessionFile) return;
 
-		const hasAssistant = this.fileEntries.some((e) => e.type === "message" && e.message.role === "assistant");
-		if (!hasAssistant) {
-			// Mark as not flushed so when assistant arrives, all entries get written
-			this.flushed = false;
+		if (!this.flushed && !this.fileEntries.some((e) => e.type === "message" && e.message.role === "assistant"))
 			return;
-		}
 
 		const records = this.flushed ? [entry] : this.fileEntries;
 		// Start on a fresh line if the file's last record is unterminated (see endsWithoutNewline).

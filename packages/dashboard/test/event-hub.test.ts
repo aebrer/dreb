@@ -38,6 +38,24 @@ describe("EventHub", () => {
 		expect(envelopes()[0].event.type).toBe("tasks_update");
 	});
 
+	it("keeps automation frames private during live delivery and replay without cursor gaps", () => {
+		const hub = new EventHub();
+		const own = collectClient();
+		const other = collectClient();
+		hub.attach({ ...own.client, owner: "local" });
+		hub.attach({ ...other.client, owner: "remote:peer" });
+		hub.publish("private-run", { type: "extension_ui_request", prompt: "private text" }, "local");
+		hub.publish("public", { type: "agent_end" });
+		expect(own.envelopes()[0]).toMatchObject({ key: "private-run", seq: 1 });
+		expect(other.envelopes()).toEqual([
+			{ key: "", seq: 1, event: { type: "dashboard_cursor" } },
+			{ key: "public", seq: 2, event: { type: "agent_end" } },
+		]);
+		const replay = collectClient();
+		hub.attach({ ...replay.client, owner: "remote:peer" }, 0);
+		expect(replay.envelopes()).toEqual(other.envelopes());
+	});
+
 	it("replays buffered events after Last-Event-ID", () => {
 		const hub = new EventHub();
 		const e1 = hub.publish("k1", { type: "one" });

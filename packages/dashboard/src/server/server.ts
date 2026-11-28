@@ -7,11 +7,11 @@
  * itself. Remote mode still passes every request through DashboardAuth.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
-import { checkSessionFile } from "@dreb/coding-agent";
+import { checkSessionFile, getAgentDir, SessionManager } from "@dreb/coding-agent";
 import type { NextFunction, Request, Response } from "express";
 import express from "express";
 import type {
@@ -66,7 +66,6 @@ export interface DashboardSessionInfoSource {
 export interface DashboardServerOptions {
 	auth: DashboardAuth;
 	pool: RuntimePool;
-	automationSetupDir?: string | (() => string | undefined);
 	automationHistoryFile?: string;
 	automationSessionDir?: string;
 	/** Directory of built client assets; omit to skip static serving (tests). */
@@ -250,19 +249,26 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 	const runs = new AutomationRuns({
 		historyFile: options.automationHistoryFile,
 		warn: (message) => log(`automation history: ${message}`),
-		start: (cwd, role, spec) => pool.startAutomationChild(cwd, role, spec, options.automationSessionDir),
+		start: (cwd, role, spec, who) =>
+			pool.startAutomationChild(
+				cwd,
+				role,
+				spec,
+				options.automationSessionDir ?? join(getAgentDir(), "automation", "sessions"),
+				who,
+			),
 	});
 	const hub = options.eventHub ?? new EventHub();
 	const images = options.imageService ?? new DashboardImageService(new ImagePreviewWorker());
 	hub.setEventProjector((key, event) => (key ? images.projectEvent(event, { runtimeKey: key }) : event));
-	pool.onEvent((key, event) => {
+	pool.onEvent((key, event, eventOwner) => {
 		if (event.type === "dashboard_snapshot_barrier" && typeof event.snapshotId === "string") {
 			// This RPC marker has no browser frame: its synchronous sequence capture
 			// orders the HTTP snapshot before all later EventHub publications.
 			pool.recordDashboardBarrier(key, event.snapshotId, hub.currentSequence);
 			return;
 		}
-		hub.publish(key, event);
+		hub.publish(key, event, eventOwner);
 		if (event.type === "runtime_removed") images.removeRuntime(key);
 	});
 	pool.onFleetSnapshot((event) => hub.publish("", { ...event }));
@@ -533,6 +539,7 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 		let usable = true;
 		detach = hub.attach(
 			{
+				owner: owner(req),
 				write: (chunk, metadata) => {
 					if (!metadata) return false;
 					usable = guardedWrite(chunk, metadata);
@@ -783,14 +790,37 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 		else if (err instanceof AutomationInput) res.status(400).json({ error: String(err) });
 		else res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
 	};
-	app.get("/api/automations", (req, res) =>
-		res.json({
-			runs: runs.list(owner(req)),
-			setups: pool.automationSetups(owner(req)),
-			historyIssue: runs.historyIssue,
-			saveIssue: runs.saveIssue,
-		}),
-	);
+	const setupDir = (who: string) =>
+		join(
+			options.automationSessionDir ?? join(getAgentDir(), "automation", "sessions"),
+			"setups",
+			createHash("sha256").update(who).digest("hex"),
+		);
+	const savedSetups = (who: string) => SessionManager.listAllMetadataFromDir(setupDir(who));
+	app.get("/api/automations", async (req, res) => {
+		const who = owner(req);
+		try {
+			const [setups, diskSetups] = await Promise.all([
+				Promise.all(
+					pool
+						.list()
+						.filter((h) => h.automationOwner === who && liveSetups.has(h))
+						.map((h) => pool.describe(h)),
+				),
+				savedSetups(who).then((sessions) => Promise.all(sessions.map(projectSessionInfo))),
+			]);
+			res.json({
+				runs: runs.list(who),
+				setups,
+				diskSetups,
+				runSessions: await runs.activeSessions(who),
+				historyIssue: runs.historyIssue,
+				saveIssue: runs.saveIssue,
+			});
+		} catch (err) {
+			automationError(res, err);
+		}
+	});
 	app.post("/api/automations/:id/stop", (req, res) => {
 		try {
 			res.json(runs.stop(owner(req), req.params.id));
@@ -911,7 +941,7 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 				path = check.path;
 			}
 		}
-		const h = await pool.create(cwd, path, { sessionDir: options.automationSessionDir, owner: who });
+		const h = await pool.create(cwd, path, { sessionDir: setupDir(who), owner: who });
 		try {
 			await h.client.configureAutomation(
 				path && source ? { role: "setup", resumeSessionId: source.sessionId } : { role: "setup" },
@@ -942,12 +972,16 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 					runs.launch(who, h.key, setup.file, event.draft, { id: setup.sessionId, cwd: setup.cwd });
 				} catch (err) {
 					const reason = err instanceof Error ? err.message : String(err);
-					hub.publish(h.key, {
-						type: "extension_ui_request",
-						method: "notify",
-						notifyType: "error",
-						message: `The automation did not start: ${reason}. Nothing is running.`,
-					});
+					hub.publish(
+						h.key,
+						{
+							type: "extension_ui_request",
+							method: "notify",
+							notifyType: "error",
+							message: `The automation did not start: ${reason}. Nothing is running.`,
+						},
+						who,
+					);
 					return;
 				}
 				// The approved conversation no longer controls the run, so the host closes it
@@ -969,17 +1003,25 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 			return;
 		}
 		try {
-			const configured =
-				typeof options.automationSetupDir === "function"
-					? options.automationSetupDir()
-					: options.automationSetupDir;
-			const cwd = await resolveExistingDirectory(configured ?? homedir());
-			res.status(201).json(await startSetup(owner(req), cwd));
+			const cwd = await resolveExistingDirectory(typeof req.body?.cwd === "string" ? req.body.cwd : "");
+			const info = await startSetup(owner(req), cwd);
+			if (typeof req.body?.firstPrompt === "string" && req.body.firstPrompt) {
+				try {
+					await pool.get(info.key)?.client.prompt(req.body.firstPrompt);
+				} catch (err) {
+					await pool.stop(info.key);
+					throw err;
+				}
+			}
+			res.status(201).json(info);
 		} catch (err) {
 			handleMemoryError(res, err);
 		}
 	});
-	async function resumeSetup(source: SetupSource, requestedCwd?: string) {
+	async function resumeSetup(source: SetupSource, inputCwd?: unknown) {
+		if (inputCwd !== undefined && typeof inputCwd !== "string")
+			throw Object.assign(new Error("Expected an optional project path"), { status: 400 });
+		const requestedCwd = inputCwd === source.cwd ? undefined : inputCwd;
 		if (resumingSetups.has(source.file))
 			throw Object.assign(new Error("Setup resume already in progress"), { status: 409 });
 		resumingSetups.add(source.file);
@@ -1000,6 +1042,63 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 		}
 	}
 
+	async function inventorySetup(who: string, id: string) {
+		const session = (await savedSetups(who)).find((candidate) => candidate.id === id);
+		if (!session || !lstatSync(session.path, { throwIfNoEntry: false })?.isFile())
+			throw new AutomationNotFound("Unknown saved setup");
+		return session;
+	}
+
+	app.post("/api/automations/setup/:id/open", async (req, res) => {
+		const who = owner(req);
+		try {
+			const session = await inventorySetup(who, req.params.id);
+			res.status(201).json(
+				await resumeSetup(
+					{
+						owner: who,
+						cwd: session.cwd,
+						file: session.path,
+						sessionId: session.id,
+						hadMessages: session.messageCount > 0,
+						requireFile: true,
+					},
+					req.body?.cwd,
+				),
+			);
+		} catch (err) {
+			if (err instanceof AutomationNotFound) automationError(res, err);
+			else handleMemoryError(res, err);
+		}
+	});
+
+	app.patch("/api/automations/setup/:id", async (req, res) => {
+		try {
+			const session = await inventorySetup(owner(req), req.params.id);
+			const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+			if (!name || name.length > 80) throw new AutomationInput("Setup name must be 1-80 characters");
+			if (await pool.findBySessionFile(session.path)) throw new AutomationBusy("Setup is still open");
+			await options.renameSession(session.path, name);
+			res.json({ ok: true });
+		} catch (err) {
+			automationError(res, err);
+		}
+	});
+
+	app.delete("/api/automations/setup/:id", async (req, res) => {
+		const who = owner(req);
+		try {
+			const session = await inventorySetup(who, req.params.id);
+			if (await pool.findBySessionFile(session.path)) throw new AutomationBusy("Setup is still open");
+			if (runs.list(who).some((run) => run.setupFile === session.path))
+				throw new AutomationBusy("A saved run still links to this setup");
+			await options.deleteSession(session.path);
+			res.json({ ok: true });
+		} catch (err) {
+			automationError(res, err);
+		}
+	});
+
 	app.post("/api/automations/:id/resume-setup", async (req, res) => {
 		const who = owner(req);
 		const run = runs.get(who, req.params.id);
@@ -1018,14 +1117,17 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 				return;
 			}
 			res.status(201).json(
-				await resumeSetup({
-					owner: who,
-					cwd: run.setupSession?.cwd ?? check.header.cwd,
-					file: check.path,
-					sessionId: check.header.id,
-					hadMessages: true,
-					requireFile: true,
-				}),
+				await resumeSetup(
+					{
+						owner: who,
+						cwd: run.setupSession?.cwd ?? check.header.cwd,
+						file: check.path,
+						sessionId: check.header.id,
+						hadMessages: true,
+						requireFile: true,
+					},
+					req.body?.cwd,
+				),
 			);
 		} catch (err) {
 			handleMemoryError(res, err);
@@ -1058,8 +1160,16 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 	});
 	app.use("/api/runtimes/:key", (req, res, next) => {
 		const h = pool.get(String(req.params.key));
-		if (h?.automationOwner && (h.automationOwner !== owner(req) || !liveSetups.has(h))) {
-			res.status(404).json({ error: "Unknown setup session" });
+		if (h?.automationOwner && (h.automationOwner !== owner(req) || (!h.automationRole && !liveSetups.has(h)))) {
+			res.status(404).json({ error: "Unknown automation session" });
+			return;
+		}
+		if (
+			h?.automationRole &&
+			req.method !== "GET" &&
+			!(req.method === "POST" && /^\/extension-ui-response\/?$/i.test(req.path))
+		) {
+			res.status(409).json({ error: "This session is managed by the automation. Stop the run from Automate." });
 			return;
 		}
 		if (h?.automationOwner && req.method === "POST" && /^\/(?:new-session|fork|resume|import)\/?$/i.test(req.path)) {

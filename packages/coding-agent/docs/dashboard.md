@@ -146,8 +146,8 @@ networking window above.
 
 | Screen | What it does |
 |---|---|
-| **Fleet** | Home. Live-first: one grid of every live session at the top — status chip (● running / ◆ needs-attention / ○ idle / ✕ error), project path, activity line, live subagent lines, tasks progress, ctx%, model, terminal provider-error reason, last activity. Default keeps live cards in stable effective-project-path/runtime-start order; status changes never determine card order. [Fleet sorting](#fleet-sorting) integrates browser-local sorting buttons into the live section header, with live activity reordering only when Last activity is explicitly selected; needs-attention cards still badge the browser tab. [Fleet search and filters](#fleet-search-and-filters) narrows live and past sessions by displayed name or project path, and the live/needs-attention counts double as a live-only attention filter. Below the grid: one native past-session table with global column headings, grouped by historical project, three compact rows per group with an "all N on disk" expander, and resume, [rename](#renaming-past-sessions) (with an optional auto-generated title), and delete on every row. Sessions remain visible when that historical directory is missing; resume opens an explicit runtime-directory chooser instead of mutating or hiding the session. |
-| **[Automate](#automate)** | Set up an unattended job in chat, approve the draft, follow or stop the run, and read saved reviews. |
+| **Fleet** | Home for regular sessions. Live-first: one grid of live sessions at the top — status chip (● running / ◆ needs-attention / ○ idle / ✕ error), project path, activity line, live subagent lines, tasks progress, ctx%, model, terminal provider-error reason, last activity. Default keeps live cards in stable effective-project-path/runtime-start order; status changes never determine card order. [Fleet sorting](#fleet-sorting) integrates browser-local sorting buttons into the live section header, with live activity reordering only when Last activity is explicitly selected; needs-attention cards still badge the browser tab. [Fleet search and filters](#fleet-search-and-filters) narrows live and past sessions by displayed name or project path, and the live/needs-attention counts double as a live-only attention filter. Below the grid: one native past-session table with global column headings, grouped by historical project, three compact rows per group with an "all N on disk" expander, and resume, [rename](#renaming-past-sessions) (with an optional auto-generated title), and delete on every row. Sessions remain visible when that historical directory is missing; resume opens an explicit runtime-directory chooser instead of mutating or hiding the session. |
+| **[Automate](#automate)** | Fleet's controls and layout for a separate inventory of setup chats and runs. Start or resume setup, approve a draft, follow or stop the run, and read saved reviews. |
 | **Session view** | Full chat drill-in. Markdown streaming transcript (text, thinking blocks with expand preference, inline provider/API failures with partial output preserved, agent-result cards, tool cards with bespoke read/write/edit/bash bodies plus full expandable inputs, markdown-rendered results for markdown-contract tools like subagent/skill/web_fetch/suggest_next, and inline tool-result images, compaction/branch summaries, custom messages), per-message copy, tasks panel, a bounded scrollable subagent panel that lists every retained agent newest-first with full running/done counts, a shared dismissible banner region for model fallback, extension notices, retry/compaction/paused/provider status, and local action results, a controls-only dock line with elapsed time plus ■ stop and explicitly labelled retry/compaction aborts, a persistent session-header live indicator, and an info bar with cwd, original-session provenance when a historical session is resumed in a different runtime directory, branch, session name, token breakdown, cost/(sub)/daily rollup, ctx%, a TUI-parity latest-100 median TPS indicator (`~31 tok/s [100] · 10% ↑ median [10000]`), and a stats popover. A fleet sidebar lists every other live session beside the transcript with the fleet cards' project, status/reasons, activity/latest-assistant preview, running/done subagent summaries, task progress, model, context, cost, message count, last activity, and any original-session provenance, deterministically ordered by effective project path then runtime start time independently of the Fleet page's selected sort, so needs-attention/error entries are emphasized — a filled attention chip or outlined error chip plus an entry border — without moving position; clicking an entry navigates to that session, desktop collapse and pointer/keyboard-resizable width persist browser-locally (default expanded, 260px), the hidden toggle border reflects the highest-priority other-session status, and neither sidebar nor toggle renders when no other live sessions exist. The subagent drill-in shows the same sidebar with its parent session excluded. Closed-session banners offer direct resume when the captured runtime directory still exists and an explicit directory chooser when the historical directory is missing or should be replaced. Composer supports auto-grow, history, `/` autocomplete from `get_commands`, image attach/paste with sent images retained as user-message previews, queued-message chips with restore-all, steer/follow-up modes, and suggest-next. Registered built-in slash commands are discovered generically, deduplicated ahead of colliding resource commands, and intercepted before prompting: dashboard actions cover settings, model, scoped-models, export/import, name/session stats, fork/tree, new/compact/dream, resume/reload, and quit. `/scoped-models` deep-links to the Settings editor with the session's current cwd as project context; login/logout show an explicit not-yet-implemented notice, while copy/hotkeys/buddy give terminal-only guidance. Future built-ins are intercepted automatically. The RPC prompt boundary rejects any built-in that reaches it during command-loading races or failures, so slash text cannot leak to the model. Attachments are retained and the command is visibly rejected rather than silently discarded. The ⋯ menu covers export HTML, compact, rename, fork-from-message, loaded context, and tool expand/collapse. Session names update live from manual rename or auto-naming. Extension UI requests for select/confirm/input/editor render as modals; a rich `ask`/`ask_user` request renders inline as a single wizard that presents all its questions together — each with Markdown-formatted question text, choices, optional free text — plus an in-card Stop agent action, Escape-to-stop, and the authoritative auto-stop countdown, and is answered as one batch submit. Pending questions set needs-attention state and use the existing hidden-page notification path. Extension notifications for the viewed session render in its banner region; other sessions' and app-global notices use the fixed top-center toast stack. |
 | **Subagent view** | Transcript of a background agent: live events via the RPC relay, hydrated from the agent's on-disk session log (`/subagents/:agentId/messages`) so the transcript survives browser reloads. Shows the task, streaming output, tool activity, and any safe Dispatch Arbiter changed/unchanged/failure records with the final agent/model/thinking. No raw arbiter output is displayed or transported. While the child is running, a composer sends the user's text unchanged to that specific child as steering input, displays its pending steering queue, and reports its effective `one-at-a-time` or `all` delivery mode, and the dock shows a **■ stop** (styled like the session view's) that stops only that child — see [Stopping a subagent](#stopping-a-subagent). Completed, failed, cancelled, rehydrated, and unavailable children remain read-only. |
 | **Files** | Host-wide browser with places shortcuts (home, /tmp, project roots), breadcrumbs to `/`, new-folder, download, drop-zone/picker upload with explicit collision prompts, and "new session here" on any directory. It also shows the **effective global nested-context trust** for the displayed canonical directory: untrusted, trusted by that root, inherited from a granting root, or global expert trust-all. You can trust the displayed folder and descendants, or untrust the actual granting root; untrusting an inherited folder removes that root's trust for all descendants. |
@@ -157,23 +157,115 @@ networking window above.
 
 ### Automate
 
-1. Choose **Automate → New automation**. This opens a setup chat in the normal Session view, in the host user's home directory by default. To start setup elsewhere, use **Settings → Dashboard → Automation setup directory** ([`automationSetupDir`](settings.md#automation)). The setting applies to new chats without a restart; clearing it restores the home directory. There is no directory picker when creating the chat. Its model and thinking controls use the setup session's own model scope. If you close the chat, **Resume session** returns to it and **Choose directory…** resumes it elsewhere; either way it remains a setup chat in Automate. The job's work directory is agreed separately in chat and must be an existing absolute path.
-2. Describe the work, what counts as done, when to stop, and which decisions the guard may make without you. Pin an exact provider/model and tool list separately for the orchestrator (worker) and guard (reviewer). You can remove tools from either list. If a model or tool is unavailable, it is not silently replaced.
-3. Review the complete draft: a short job name, the instructions, work directory, both models and both tool lists. Choose **Approve** to start or **Request changes** to keep chatting and review a fresh complete draft. Typing “yes” does not start work. There are no scheduled or event triggers and no TUI launch command.
+Automate reuses Fleet's page controls and responsive layout: counts,
+[search and filters](#fleet-search-and-filters), [sorting](#fleet-sorting)
+with the same stable default ordering, and live cards that show activity and
+needs-attention state. Past sessions are grouped by project with the same
+three-row previews and expand controls. Live cards offer open and stop actions;
+saved setups offer resume, rename, and delete. Setups and runs appear only in
+Automate, not in Fleet.
 
-| Role | Available tools |
-|---|---|
-| Setup | `read`, `grep`, `find`, `ls`, `automation_options`, `propose_automation` |
-| Orchestrator | `read`, `grep`, `find`, `ls`, `web_search`, `web_fetch`, `edit`, `write` |
-| Guard | `read`, `grep`, `find`, `ls`, `web_search`, `web_fetch` |
+#### Start or resume setup
 
-Setup uses the tools of a normal session, including a shell, so it can check facts and feasibility itself. The unattended roles get only their approved tools, not a shell, subagents, or tools that ask a live user for input. Before presenting a draft, setup checks that the proposed grants let the worker do the job and the guard carry out the agreed checks. If not, setup explains what is missing and works with you to revise the job or the tool lists. The unattended roles do not use the automatic title model; the run uses the name from the approved draft.
+Choose **New automation** and use Fleet's new-session picker. Enter a project
+path or select a recent project. A project group's **+ new** opens the same
+picker with that directory prefilled. You can include a first prompt or leave
+it blank. Starting setup leaves you on Automate with a live card for the
+selected project. Open the card when you want to enter the Session view.
 
-When you approve, the host starts the run and closes the setup chat: the approved conversation no longer steers the work, so the live chat becomes a read-only transcript instead of a control that does nothing. The transcript stays open for reading. **Resume session** in the close banner and **Resume setup** on the run card reopen the saved chat for revision. The run-card action also works after reloading Dashboard. Approving a fresh complete draft starts a separate run and leaves the first run's approved draft and decisions untouched. To start from a blank conversation, use **New automation** instead of `/new` inside a setup chat. Every launch needs a fresh approval on a current draft, and no approval takes effect until the host accepts it.
+Setup is a normal dreb session in the selected directory, with the project's
+settings, context, extensions, and tools. Its model and thinking controls use
+that session's model scope. The only additions are setup instructions and
+`automation_options` and `propose_automation`, the tools for drafting and
+requesting approval.
 
-After each settled work turn, a fresh guard compares the work evidence with the approved instructions. It gets the previous decisions and the current review time in UTC and local time with the timezone. It writes its report in plain English and makes its last line just the decision word — `STOP` or `CONTINUE` — instead of a JSON payload. If a guard reply omits its report or final decision, the same guard is asked once more for both. A bare `CONTINUE` never starts more work. A bare `STOP` cannot be reversed by the correction; if the explanation is still missing, the run stops and the report says so. When no usable decision and report can be recovered, the run fails closed and keeps both replies. Deadlines are checked **at review**, not by a timer that interrupts work: if a 9:00 deadline has passed by the 9:04 review, the guard stops and reports what remains rather than asking for a wrap-up. It also stops when the job is done, another stop condition is met, or a decision needs you. Otherwise its report goes back to the same orchestrator session as visible guard feedback for the next turn.
+Each setup has a saved session from the start. Closing it moves it from live
+cards to Automate history automatically, even if it is empty or never launched
+anything. **Resume** opens the same conversation from its project group after
+navigation, refresh, or a Dashboard restart. A closed Session view also offers
+**Resume session** and **Choose directory…**. To start a blank conversation,
+use **New automation** instead of `/new` inside a setup chat.
 
-In **Automate**, running cards show the job name, status, elapsed time, compactions and latest guard decision. Choose **Stop** to end a running job. Past runs use compact rows grouped by work directory. Open **Details** for transcripts, decisions and run actions. **Relaunch** starts a fresh attempt from the exact approved draft, with a new record link. **Rename** changes the job title, and **Delete** drops the run from history without touching the files it produced. The setup, orchestrator and individual guard links open read-only transcripts. The orchestrator and guard views show their current partial reply as it grows, without waiting for the turn to end. Finished transcripts stay readable without starting a runtime, and saved screenshots use the usual image preview and original controls. The final report renders as markdown, like a subagent's report, and a failed run keeps the last work evidence in its report. Open **Decision history** to see the decisions the host accepted, in order, with their times and reports. If Dashboard restarts during work or review, the run is marked **interrupted**. It is not resumed or replayed automatically. Reports for manual Stop and interruptions include the last accepted review or say that remaining work is unknown; a run interrupted during a review says the review was in progress instead of claiming nothing was reviewed. If saving a Stop report fails, Dashboard says that work stopped and the record could not be saved. A run is never canceled by a failed history write: Automate shows a dismissible warning that records may be out of date until a later write or a shutdown flush restores them. Only one Dashboard can write to a history store at a time. A second instance or a startup read failure disables Automate and shows an explanation, without taking Fleet offline or replacing the original history. If readable history is damaged, Dashboard archives the original as `<name>.corrupt-<timestamp>` when it can. If the file still contains valid records, Dashboard keeps the original in place until it can replace it with the repaired history. If the repair cannot be saved, Dashboard still starts with the recovered records in memory and logs the failure. The original is still available for the next startup.
+#### Agree on a draft
+
+Describe the work, what counts as done, when to stop, and which decisions the
+guard may make without you. Agree on the job's work directory in chat; it may be
+the setup project or another existing absolute path. Choose an exact
+`provider/model` and tool list for each role: the orchestrator does the work and
+the guard reviews it. Both roles use the normal tool registry in the work
+project, including `bash`, `subagent`, and project extension tools when
+available and selected. Neither role gets extra tools or a preset list. If you
+explicitly select a tool that needs a live answer, open the waiting role's
+Session view and answer through its usual needs-attention prompt.
+
+Setup checks that the proposed tools cover the work and the agreed review
+checks. If something is missing, revise the job or the lists in chat. The
+inline draft shows the job name, instructions, work directory, both exact models,
+and both exact tool lists. Choose **Request changes** to revise either role's
+choices in chat and review a fresh full draft. Only **Approve** on the current
+complete draft authorizes the run; typing “yes” does not. There are no scheduled
+or event triggers and no TUI launch command.
+
+The host validates the approved selections in the actual work project. An
+unavailable model, missing credentials, or invalid tool selection surfaces as a
+failure before work starts; the host does not drop tools or substitute choices.
+Runs use the name from the approved draft without an automatic title-model
+call. When the host starts the run, it closes setup and leaves the transcript
+open for reading. The setup chat no longer steers that run. Resume setup from
+history to revise it; approving a new draft starts a separate run without
+changing the original draft or decisions.
+
+#### Follow a run
+
+The host owns the loop. It waits for each work turn to settle, including any
+selected background work, before starting a fresh guard review. An unsaved or
+failed reply is not passed to the next role. The guard compares the evidence
+with the approved instructions and gets the previous decisions and the current
+review time in UTC and local time with the timezone. It writes its report in
+plain English and makes its last line just the decision word — `STOP` or
+`CONTINUE` — instead of a JSON payload. If a guard reply omits its report or
+final decision, the same guard is asked once more for both. A bare `CONTINUE`
+never starts more work. A bare `STOP` cannot be reversed by the correction; if
+the explanation is still missing, the run stops and the report says so. When no
+usable decision and report can be recovered, the run fails closed and keeps
+both replies. Deadlines are checked **at review**, not by a timer that
+interrupts work: if a 9:00 deadline has passed by the 9:04 review, the guard
+stops and reports what remains rather than asking for a wrap-up. It also stops
+when the job is done, another stop condition is met, or a decision needs you.
+The host records the accepted decision. On `CONTINUE`, the report goes back to
+the same orchestrator session as visible guard feedback for the next turn.
+
+Live run cards show the job name, status, elapsed time, compactions, and latest
+guard decision. Choose **Stop** to end a running job. Open the run for its
+transcripts and **Decision history**, which lists accepted decisions in order
+with their times and reports. The transcripts use the same views as Session
+and subagent drill-ins. Work and guard replies stream as they are written.
+Saved transcripts are readable without starting a runtime and use the usual
+image preview and original controls.
+
+Past runs are grouped by work directory. Open the Markdown **Final report**
+from history; a failed run includes the last work evidence in its report.
+**Relaunch** starts a fresh attempt from the exact approved draft, with a new
+record link. **Rename** changes the job title, and **Delete** drops the run from
+history without touching the files it produced.
+
+If Dashboard restarts during work or review, the run is marked **interrupted**.
+It is not resumed or replayed automatically. Reports for manual Stop and
+interruptions include the last accepted review or say that remaining work is
+unknown; a run interrupted during a review says the review was in progress
+instead of claiming nothing was reviewed. If saving a Stop report fails,
+Dashboard says that work stopped and the record could not be saved. A run is
+never canceled by a failed history write: Automate shows a dismissible warning
+that records may be out of date until a later write or a shutdown flush restores
+them. Only one Dashboard can write to a history store at a time. A second
+instance or a startup read failure disables Automate and shows an explanation,
+without taking Fleet offline or replacing the original history. If readable
+history is damaged, Dashboard archives the original as
+`<name>.corrupt-<timestamp>` when it can. If the file still contains valid
+records, Dashboard keeps the original in place until it can replace it with the
+repaired history. If the repair cannot be saved, Dashboard still starts with the
+recovered records in memory and logs the failure. The original is still
+available for the next startup.
 
 ### Fleet search and filters
 
@@ -347,14 +439,16 @@ from other sessions use a separate fixed top-center toast stack. Runtime closure
 never creates a redundant Fleet toast.
 
 Creating a session from Fleet or Files leaves you on the current screen; the new
-runtime appears in Fleet. **New automation** opens its setup chat directly; open setup chats are listed in Automate, not Fleet. If the runtime behind an open main-session or
-subagent page closes, that page retains its browser-held transcript as a
-read-only snapshot with **Resume session** (when an exact session path was
-captured) and **Return to fleet** actions. It is not a live runtime: composers,
-steering, model/thinking controls, stop controls, polling, and other runtime
-actions are disabled. Leaving that session's main/subagent route family releases
-the retained snapshot; Fleet shows no live card, and the authoritative on-disk
-session remains in its project group for normal resume. Closed views also offer
+runtime appears in Fleet. **New automation** likewise leaves you on Automate;
+open the new live card there to enter setup. If the runtime behind an open
+main-session or subagent page closes, that page retains its browser-held
+transcript as a read-only snapshot with **Resume session** (when an exact
+session path was captured) and **Return to fleet** (or **Return to Automate**
+for setup). It is not a live runtime: composers, steering, model/thinking
+controls, stop controls, polling, and other runtime actions are disabled.
+Leaving that session's main/subagent route family releases the retained
+snapshot. The live card is gone, but the on-disk session remains in its project
+group in Fleet or Automate for normal resume. Closed views also offer
 **Choose directory…** if their captured runtime path has disappeared.
 
 ### Historical and runtime working directories

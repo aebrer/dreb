@@ -81,15 +81,16 @@ describe("AutomationRuns", () => {
 		expect(work.turn.mock.calls[0][0]).toBe(approved.instructions);
 		now = Date.parse("2026-06-01T09:00:00Z");
 		await settle();
-		expect(start).toHaveBeenCalledTimes(1);
-		expect(runs.get(owner, id)?.status).toBe("working");
+		expect(start).toHaveBeenCalledTimes(2);
+		expect(guard.turn).not.toHaveBeenCalled();
+		expect(runs.get(owner, id)).toMatchObject({ status: "working", guardFiles: [], decisions: [] });
 		now += 4 * 60_000;
 		writeFileSync(work.file, '{"type":"message","note":"compaction"}\n{"type":"compaction"}\n');
 		workDone.resolve("Two queue items remain.");
 		await settle();
 		expect(start.mock.calls).toEqual([
-			[dir, "orchestrator", approved.orchestrator],
-			[dir, "guard", approved.guard],
+			[dir, "orchestrator", approved.orchestrator, owner],
+			[dir, "guard", approved.guard, owner],
 		]);
 		const prompt = guard.turn.mock.calls[0][0];
 		for (const evidence of [
@@ -196,7 +197,8 @@ describe("AutomationRuns", () => {
 		},
 	);
 
-	it.each(["startup", "response", "close"])("ignores late guard %s after stop", async (stage) => {
+	it.each(["preflight startup", "response", "close"])("ignores late guard %s after stop", async (stage) => {
+		const preflight = stage === "preflight startup";
 		const work = child("work"),
 			guard = child("guard");
 		const acquired = Promise.withResolvers<typeof guard>(),
@@ -210,16 +212,22 @@ describe("AutomationRuns", () => {
 		launch(runs);
 		await settle();
 		expect(start).toHaveBeenCalledTimes(2);
-		if (stage !== "startup") acquired.resolve(guard);
+		if (!preflight) acquired.resolve(guard);
 		if (stage === "close") response.resolve("keep going\nCONTINUE");
 		await settle();
-		expect(guard.turn).toHaveBeenCalledTimes(stage === "startup" ? 0 : 1);
+		expect(guard.turn).toHaveBeenCalledTimes(preflight ? 0 : 1);
 		expect(guard.close).toHaveBeenCalledTimes(stage === "close" ? 1 : 0);
+		if (preflight) {
+			expect(work.turn).not.toHaveBeenCalled();
+			expect(history()[0]).toMatchObject({ status: "working", guardFiles: [], decisions: [] });
+		}
 		runs.stop(owner, id);
 		const stopped = history();
 		expect(stopped[0]).toMatchObject({ status: "stopped", report: expect.stringMatching(/user/i) });
-		// The host was inside a review, so the report says that instead of claiming nothing was reviewed.
-		if (stage === "close") {
+		if (preflight) {
+			expect(stopped[0].report).toContain("No guard review was recorded");
+			expect(stopped[0].report).not.toContain("A guard review was in progress");
+		} else if (stage === "close") {
 			// That review's CONTINUE landed and was accepted before Stop, so the report quotes it.
 			expect(stopped[0].report).toContain("Last accepted guard review");
 		} else {
@@ -233,8 +241,8 @@ describe("AutomationRuns", () => {
 		expect(history()).toEqual(stopped);
 		expect(guard.close).toHaveBeenCalledTimes(1);
 		expect(work.close).toHaveBeenCalledTimes(1);
-		expect(guard.turn).toHaveBeenCalledTimes(stage === "startup" ? 0 : 1);
-		expect(work.turn).toHaveBeenCalledTimes(1);
+		expect(guard.turn).toHaveBeenCalledTimes(preflight ? 0 : 1);
+		expect(work.turn).toHaveBeenCalledTimes(preflight ? 0 : 1);
 		expect(start).toHaveBeenCalledTimes(2);
 		await runs.close();
 	});
@@ -263,25 +271,32 @@ describe("AutomationRuns", () => {
 	});
 
 	it("stopping one worker ignores its late evidence without canceling another run", async () => {
-		const a = child("a"),
-			b = child("b"),
-			reviewer = child("reviewer");
+		const a = { orchestrator: child("a"), guard: child("guard-a") };
+		const b = { orchestrator: child("b"), guard: child("guard-b") };
 		const late = Promise.withResolvers<string>(),
 			active = Promise.withResolvers<string>();
-		a.turn.mockReturnValue(late.promise);
-		b.turn.mockReturnValue(active.promise);
-		reviewer.turn.mockResolvedValue("B completed\nSTOP");
-		const start = vi.fn<Start>().mockResolvedValueOnce(a).mockResolvedValueOnce(b).mockResolvedValueOnce(reviewer);
+		a.orchestrator.turn.mockReturnValue(late.promise);
+		b.orchestrator.turn.mockReturnValue(active.promise);
+		b.guard.turn.mockResolvedValue("B completed\nSTOP");
+		const start = vi.fn<Start>(async (_cwd, role, _spec, who) => (who === owner ? a : b)[role]);
 		const runs = new AutomationRuns({ start });
 		launch(runs);
 		runs.launch("bob", "other-setup", "setup-b.jsonl", agreement("Check B"));
 		await settle();
+		expect(start).toHaveBeenCalledTimes(4);
+		expect(a.orchestrator.turn).toHaveBeenCalledOnce();
+		expect(b.orchestrator.turn).toHaveBeenCalledOnce();
+		expect(b.guard.turn).not.toHaveBeenCalled();
 		runs.stop(owner, id);
+		expect(b.orchestrator.close).not.toHaveBeenCalled();
+		expect(b.guard.close).not.toHaveBeenCalled();
 		late.resolve("stale work");
 		active.resolve("evidence from B");
 		await settle();
-		expect(start).toHaveBeenCalledTimes(3);
-		expect(reviewer.turn.mock.calls[0][0]).toContain("evidence from B");
+		expect(start).toHaveBeenCalledTimes(4);
+		expect(a.guard.turn).not.toHaveBeenCalled();
+		expect(b.guard.turn).toHaveBeenCalledOnce();
+		expect(b.guard.turn.mock.calls[0][0]).toContain("evidence from B");
 		expect(runs.get(owner, id)).toMatchObject({ status: "stopped", guardFiles: [], decisions: [] });
 		expect(runs.get("bob", "other-setup")).toMatchObject({ status: "stopped", report: "B completed" });
 		await runs.close();
@@ -746,14 +761,18 @@ describe("AutomationRuns", () => {
 		await reopened.close();
 	});
 
-	it("does not start a guard when the worker cannot save its answer", async () => {
+	it("does not run a guard review when the worker cannot save its answer", async () => {
 		const work = child("work");
-		const start = vi.fn<Start>().mockResolvedValueOnce(work);
+		const guard = child("guard");
+		const start = vi.fn<Start>().mockResolvedValueOnce(work).mockResolvedValueOnce(guard);
 		work.turn.mockRejectedValue(new Error("Could not save the automation transcript: No space left"));
 		const runs = new AutomationRuns({ start, historyFile });
 		launch(runs);
 		await settle();
-		expect(start).toHaveBeenCalledOnce();
+		expect(start).toHaveBeenCalledTimes(2);
+		expect(work.turn).toHaveBeenCalledOnce();
+		expect(guard.turn).not.toHaveBeenCalled();
+		expect(guard.close).toHaveBeenCalledOnce();
 		expect(history()[0]).toMatchObject({ status: "failed", guardFiles: [], decisions: [] });
 		expect(history()[0].report).toContain("Could not save the automation transcript");
 		await runs.close();

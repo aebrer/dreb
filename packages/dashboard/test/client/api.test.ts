@@ -118,20 +118,47 @@ describe("dashboardImageUrl", () => {
 });
 
 describe("automation transport", () => {
-	it("reads saved records by encoded id/ref, and POSTs empty objects for setup and stop", async () => {
+	it("reads inventory and saved transcripts, and POSTs an empty object to stop a run", async () => {
 		const fetchMock = vi.fn(async () => Response.json({}));
 		vi.stubGlobal("fetch", fetchMock);
 		const signal = new AbortController().signal;
 		await api.automations(signal);
 		await api.automationTranscript("run/one", "guard-0", signal);
-		await api.setupAutomation();
 		await api.stopAutomation("run/one");
-		const post = { method: "POST", headers: { "content-type": "application/json" }, body: "{}" };
 		expect(fetchMock.mock.calls).toEqual([
 			["/api/automations", { signal }],
 			["/api/automations/run%2Fone/transcripts/guard-0", { signal }],
-			["/api/automations/setup", post],
-			["/api/automations/run%2Fone/stop", post],
+			[
+				"/api/automations/run%2Fone/stop",
+				{ method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+			],
+		]);
+	});
+
+	it("creates setups with a project path and optional prompt, and manages saved setups by encoded id", async () => {
+		const fetchMock = vi.fn(async () => Response.json({}));
+		vi.stubGlobal("fetch", fetchMock);
+		const cwd = "/projects/one space";
+		const firstPrompt = "Draft a release plan";
+		const name = "Release setup";
+		const json = (method: string, body: object) => ({
+			method,
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(body),
+		});
+
+		await api.setupAutomation(cwd, firstPrompt);
+		await api.setupAutomation(cwd);
+		await api.resumeInventorySetup("setup/one", cwd);
+		await api.renameInventorySetup("setup/one", name);
+		await api.deleteInventorySetup("setup/one");
+
+		expect(fetchMock.mock.calls).toEqual([
+			["/api/automations/setup", json("POST", { cwd, firstPrompt })],
+			["/api/automations/setup", json("POST", { cwd })],
+			["/api/automations/setup/setup%2Fone/open", json("POST", { cwd })],
+			["/api/automations/setup/setup%2Fone", json("PATCH", { name })],
+			["/api/automations/setup/setup%2Fone", { method: "DELETE" }],
 		]);
 	});
 });

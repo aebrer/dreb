@@ -20,18 +20,25 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_OUT_DIR, parseCaptureArgs } from "./capture-args.js";
 import { createFixtureFileApi, createFixtureMemoryApi } from "./fixture-host-apis.js";
 import { createFixtureRpcClient, FixtureFailures, fixtureControls } from "./fixture-rpc-client.js";
-import { buildDashboardClient, runScreenshotHarness, runSetupWalkthrough, ScreenshotHarnessError } from "./harness.js";
+import {
+	buildDashboardClient,
+	captureViewport,
+	runScreenshotHarness,
+	runSetupWalkthrough,
+	ScreenshotHarnessError,
+} from "./harness.js";
 import { findLeaks, leakNeedles } from "./leak-guard.js";
 import {
 	buildScenario,
 	emptySetupScenario,
 	FIXTURE_DIRECTORIES,
 	FIXTURE_HOME,
+	FIXTURE_PROJECTS,
 	liveScenario,
 	memoryEntryContent,
 } from "./scenario.js";
 import { type SessionFixture, toJsonl } from "./session-builder.js";
-import { SHOTS, selectShots, shotViewport } from "./shots.js";
+import { SHOTS, selectShots } from "./shots.js";
 
 const REPO_ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
 const DASHBOARD_ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -57,7 +64,7 @@ async function pngSize(path: string): Promise<{ width: number; height: number }>
 function expectedPixels(name: string): { width: number; height: number } {
 	const shot = SHOTS.find((candidate) => candidate.name === name);
 	if (!shot) throw new Error(`unknown shot ${name}`);
-	const viewport = shotViewport(shot);
+	const viewport = captureViewport(shot);
 	return { width: viewport.width * viewport.deviceScaleFactor, height: viewport.height * viewport.deviceScaleFactor };
 }
 
@@ -135,6 +142,10 @@ describe("shot list", () => {
 	it("covers desktop and mobile, mostly dark with one light shot", () => {
 		expect(SHOTS.filter((shot) => shot.colorMode === "light")).toHaveLength(1);
 		expect(new Set(SHOTS.map((shot) => shot.viewport))).toEqual(new Set(["desktop", "mobile"]));
+	});
+
+	it.each(["desktop", "mobile"])("frames the %s Fleet and Automate pair at the same viewport", (viewport) => {
+		expect(expectedPixels(`automate-${viewport}-dark`)).toEqual(expectedPixels(`fleet-${viewport}-dark`));
 	});
 
 	it("rejects unknown shot names loudly", () => {
@@ -391,18 +402,37 @@ describe("screenshot harness (offline smoke)", () => {
 			const inventory = await clickRequest("GET", "/api/automations", () =>
 				page.getByRole("link", { name: "automate", exact: true }).click(),
 			);
-			expect(await inventory.json()).toMatchObject({ runs: [] });
-			await page.getByText("No past automations.", { exact: true }).waitFor();
-			const setup = await clickRequest("POST", "/api/automations/setup", () =>
-				page.getByRole("button", { name: "New automation" }).click(),
-			);
+			expect(await inventory.json()).toMatchObject({ runs: [], setups: [], diskSetups: [] });
+			await page.getByRole("heading", { name: "automate", exact: true }).waitFor();
+			await page.getByText("No sessions yet.", { exact: true }).waitFor();
+			await page.getByRole("button", { name: "+ new automation", exact: true }).click();
+			const dialog = page.getByRole("dialog", { name: "new automation", exact: true });
+			const cwd = dialog.getByLabel("project path", { exact: true });
+			const start = dialog.getByRole("button", { name: "start automation", exact: true });
+			expect(await start.isDisabled()).toBe(true);
+			await dialog.getByText("recent projects", { exact: true }).waitFor();
+			await dialog.getByRole("button", { name: "~/code/tidewatch", exact: true }).click();
+			expect(await cwd.inputValue()).toBe(FIXTURE_PROJECTS.tidewatch);
+			await cwd.fill(dashboard.setupCwd);
+			const firstPrompt = "Help me check the station cache.";
+			await dialog.getByLabel("first prompt (optional)", { exact: true }).fill(firstPrompt);
+			const setup = await clickRequest("POST", "/api/automations/setup", () => start.click());
+			expect(setup.request().postDataJSON()).toMatchObject({ cwd: dashboard.setupCwd, firstPrompt });
 			const { key } = await setup.json();
 			expect(typeof key).toBe("string");
-			await page.waitForURL(`${dashboard.baseUrl}/#/automate/setup/${key}`);
-			await page.getByRole("link", { name: "← automate" }).click();
-			await page.getByRole("heading", { name: "Setup chats" }).waitFor();
-			await page.getByRole("link", { name: "Open setup chat" }).click();
-			await page.waitForURL(`${dashboard.baseUrl}/#/automate/setup/${key}`);
+			await dialog.waitFor({ state: "hidden" });
+			await page.waitForURL(`${dashboard.baseUrl}/#/automate`);
+			const open = page
+				.getByRole("region", { name: "live sessions", exact: true })
+				.getByRole("article")
+				.filter({ hasText: "Automation setup" })
+				.getByRole("button", { name: "open", exact: true });
+			const setupUrl = `${dashboard.baseUrl}/#/automate/setup/${key}`;
+			await open.click();
+			await page.waitForURL(setupUrl);
+			await page.getByRole("link", { name: "← automate", exact: true }).click();
+			await open.click();
+			await page.waitForURL(setupUrl);
 			const turns = dashboard.setupTurns(key);
 			const composer = page.locator(".composer textarea");
 			const working = page.locator(".working");
@@ -419,7 +449,8 @@ describe("screenshot harness (offline smoke)", () => {
 				expect(await composer.isEditable()).toBe(true);
 			};
 
-			await send("Help me check the station cache.");
+			await page.locator(".entry.user").getByText(firstPrompt, { exact: true }).waitFor();
+			await working.waitFor();
 			expect(await page.locator(".entry.assistant").count()).toBe(0);
 			turns.delta("Which stations");
 			const assistant = page.locator(".entry.assistant");

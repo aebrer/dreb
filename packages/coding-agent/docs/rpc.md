@@ -112,7 +112,12 @@ The `images` field is optional. Each image uses `ImageContent` format: `{"type":
 
 #### automation_turn
 
-Run one turn on an `orchestrator` or `guard` automation session. Unlike `prompt`, this command replies **after** the turn settles. Events still stream; an `agent_end` event can precede automatic retry or compaction, so wait for the matching response instead.
+Run one turn on an `orchestrator` or `guard` session after
+[`configure_automation`](#configure_automation) succeeds. Unlike `prompt`, this
+command replies **after** the turn settles, including automatic retry,
+compaction, and background work started by approved tools. Events still
+stream. An `agent_end` event does not mean the work is settled; wait for the
+matching response before starting the review or the next work turn.
 
 ```json
 {"id":"turn-1","type":"automation_turn","message":"Summarize the changes."}
@@ -122,25 +127,65 @@ Run one turn on an `orchestrator` or `guard` automation session. Unlike `prompt`
 {"id":"turn-1","type":"response","command":"automation_turn","success":true,"data":{"text":"The changes are ready for review."}}
 ```
 
-The initial message is sent without prompt-template or skill expansion. Set `"feedback": true` to start a turn with a visible custom message labeled `automation-guard-feedback` instead. A second in-flight automation turn, outstanding background work, terminal error, abort, failed transcript append or compaction, or lack of a fresh assistant answer returns `success: false`. The unattended automation sessions use only their approved foreground tools, not `subagent` or `wait`; the setup session keeps a normal session's tools.
+The initial message is sent without prompt-template or skill expansion. Set
+`"feedback": true` to start a turn with a visible custom message labeled
+`automation-guard-feedback` instead. A second turn while one is in flight or
+work already outstanding at the start is rejected. Terminal errors, aborts,
+failed transcript appends or compactions, and lack of a fresh assistant answer
+also return `success: false`.
 
-`await client.automationTurn(message, feedback?)` returns the final assistant text. It has no client-side request timeout and rejects if the RPC process exits.
+`await client.automationTurn(message, feedback?)` returns the final assistant
+text. It has no client-side request timeout and rejects if the RPC process
+exits. If an approved tool needs a live answer, handle its
+[`extension_ui_request`](#extension-ui-requests-stdout) and send the matching
+[`extension_ui_response`](#extension-ui-responses-stdin) while the turn is in
+flight. Dashboard uses the normal Session attention and response flow for this.
 
-Before the first prompt, send `configure_automation` once on a fresh, idle session (`await client.configureAutomation(options)`). Use a separate session for each role. A setup session keeps the tools of a normal session plus the setup-only tools; the unattended roles below are restricted to their approved tool list. For example, configure the interactive setup session with:
+#### configure_automation
+
+Configure each role in a separate RPC session before its first prompt. Start
+setup in the selected project directory. Send `configure_automation` once on
+a fresh, idle session (`await client.configureAutomation(options)`). Setup
+retains that project's normal settings, context, extensions, and tools, plus
+setup instructions and the setup-only `automation_options` and
+`propose_automation` tools:
 
 ```json
 {"id":"setup-1","type":"configure_automation","options":{"role":"setup"}}
 ```
 
-Use ordinary `prompt` turns for setup. Only setup can emit `automation_approved`: selecting **Approve** on the full proposal emits `{"type":"automation_approved","draft":...,"setupFile":...}`. The draft contains `name` (a short job title), `instructions`, `cwd`, `orchestrator` and `guard`; `setupFile` identifies the setup transcript. **Request changes**, dismissal and chat text do not emit this event.
+To reopen a saved setup, load its transcript and pass its recorded session ID
+as `options.resumeSessionId` with `role: "setup"`. The session must be idle
+and the ID must match the loaded session.
 
-For each unattended session, copy the role's exact `provider`, `model` and `tools` from the approved draft into `options` alongside `role`. For example:
+Use ordinary [`prompt`](#prompt) turns for setup. The inline proposal shows
+the job and both exact tool lists. **Request changes** returns to chat for a
+revised full draft. Only setup can emit `automation_approved`: selecting
+**Approve** on the current draft emits
+`{"type":"automation_approved","draft":...,"setupFile":...}`. The draft contains
+`name` (a short job title), `instructions`, `cwd`, `orchestrator`, and `guard`;
+`setupFile` identifies the setup transcript. **Request changes**, dismissal,
+and chat text do not emit this event.
+
+Start both work and review sessions in the approved `cwd` so their tools come
+from that project's normal registry. Copy each role's exact `provider`,
+`model`, and `tools` from the approved draft into `options` alongside `role`.
+Each role gets only its approved tools. Either role can use any normal tool
+available in that project, including `bash`, `subagent`, and project extension
+tools, if the user selected it. For example, if the guard's approved list is
+`read` and `bash`:
 
 ```json
-{"id":"guard-1","type":"configure_automation","options":{"role":"guard","provider":"anthropic","model":"claude-opus-5-5","tools":["read","grep"]}}
+{"id":"guard-1","type":"configure_automation","options":{"role":"guard","provider":"anthropic","model":"claude-opus-5-5","tools":["read","bash"]}}
 ```
 
-An unknown model, missing credentials or invalid tool list fails configuration; nothing is silently substituted. Once configured, use `automation_turn` for work or review. See [Automate](dashboard.md#automate) for the role catalogs and review loop.
+Wait for a `success: true` response. Unavailable models, missing credentials,
+and invalid tool selections return `success: false` with an error.
+`client.configureAutomation(options)` rejects on failure. The host must surface
+the error before sending work, without dropping or substituting tools. Once
+configured, use [`automation_turn`](#automation_turn) for work or review. See
+[Automate](dashboard.md#automate) for approval and the host-controlled review
+loop.
 
 #### steer
 
@@ -1499,7 +1544,6 @@ Response:
       "thinking": "medium",
       "guidePath": "~/.dreb/agent/model-routing-guide.md"
     },
-    "automationSetupDir": "~/dreb/automation-setups",
     "tabTitle": {
       "enabled": true,
       "model": "anthropic/claude-haiku-4-5",
@@ -1690,7 +1734,6 @@ Valid keys and values:
 | `enabledModels` | Non-empty ordered array of available exact `provider/model` references, or explicit `null` to remove the global filter and restore implicit all. Duplicate, glob, fuzzy, and thinking-suffix entries are rejected. |
 | `subagentArbiter` | Complete global-only object or `null`. Keys: `enabled` boolean, exact available `model`, optional valid/capability-supported `thinking`, non-empty `guidePath`. Enabling requires `model`. Unknown nested keys are rejected. |
 | `tabTitle` | Partial object. Keys: `enabled` boolean, exact available `model` (`null` removes the pin: parent directly in single-model mode, otherwise Explore-agent routing), positive whole-number `triggerAfter`, positive whole-number `maxTitleLength`. Unknown nested keys and an empty object are rejected. |
-| `automationSetupDir` | Path string or `null`; global-only, so a project `settings.json` cannot redirect setup chats. Starting directory for **new** Dashboard automation setup conversations: absolute paths stay absolute, `~` and `~/...` expand from the user home directory, and relative paths resolve against the Dashboard's startup directory. The directory must already exist. `null` clears it and falls back to the host home directory. It is read for each new setup, so no restart is needed, and it never changes where an approved job runs. Dashboard Settings exposes the same value. See [Settings](settings.md#automation). |
 
 Errors are explicit `success: false` responses (nothing is applied on any of them):
 

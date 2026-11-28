@@ -26,7 +26,7 @@ import type {
 	BeforeLlmCallResult,
 	ThinkingLevel,
 } from "@dreb/agent-core";
-import type { AssistantMessage, ImageContent, Message, Model, TextContent } from "@dreb/ai";
+import type { AssistantMessage, ImageContent, Message, Model, TextContent, UserMessage } from "@dreb/ai";
 import {
 	clampThinkingLevel,
 	getAvailableThinkingLevels,
@@ -38,7 +38,13 @@ import {
 import { getDocsPath, getSubagentSessionsDir } from "../config.js";
 import { theme } from "../modes/interactive/theme/theme.js";
 import { sleep } from "../utils/sleep.js";
-import { Automation, type AutomationDraft, type AutomationRoleOptions, resolveAutomationModel } from "./automation.js";
+import {
+	Automation,
+	type AutomationDraft,
+	type AutomationRoleOptions,
+	automationSetupToolNames,
+	resolveAutomationModel,
+} from "./automation.js";
 import { type BashResult, executeBash as executeBashCommand, executeBashWithOperations } from "./bash-executor.js";
 import {
 	type CompactionResult,
@@ -58,7 +64,6 @@ import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.js";
 import {
 	type ContextUsage,
-	createExtensionRuntime,
 	type ExtensionCommandContextActions,
 	type ExtensionErrorListener,
 	ExtensionRunner,
@@ -972,6 +977,7 @@ export class AgentSession {
 	 * Extracted from `_buildRuntime` for testability.
 	 */
 	_handleBackgroundComplete(agentId: string, result: SubagentResult, cancelled: boolean): void {
+		const automationTurn = this._automationTurn;
 		const parts: string[] = [];
 		if (result.model || result.thinking) {
 			const metadata = [
@@ -1042,7 +1048,11 @@ export class AgentSession {
 			// Normal completion — deliver and trigger a response
 			// If the agent is already streaming, steer (injects after current tool calls)
 			// instead of followUp (waits until agent would fully stop)
-			if (this.agent.state.isStreaming) {
+			if (automationTurn) {
+				// Deliver at the settled boundary. A steer can miss the final queue poll,
+				// and a prompt during retry/compaction can race the automatic continuation.
+				if (!automationTurn.abort.signal.aborted) automationTurn.backgroundResults.push(message);
+			} else if (this.agent.state.isStreaming) {
 				this.agent.steer(message);
 			} else {
 				// Earlier deferred cancellation notices precede this completion in context.
@@ -1079,6 +1089,9 @@ export class AgentSession {
 			log.warn(
 				`[subagent] background_agent_end emit failed: ${emitErr instanceof Error ? emitErr.message : String(emitErr)}`,
 			);
+		} finally {
+			automationTurn?.pendingBackgroundEnds.delete(agentId);
+			automationTurn?.wake?.();
 		}
 	}
 
@@ -1605,6 +1618,7 @@ export class AgentSession {
 	 */
 	dispose(): void {
 		this.invalidateAutomationDraft();
+		this._automationTurn?.abort.abort();
 		this._disconnectFromAgent();
 		if (this._ownsPerformanceTracker) {
 			this.performanceTracker.dispose();
@@ -1680,9 +1694,20 @@ export class AgentSession {
 		return this._toolDefinitions.get(name)?.definition;
 	}
 
+	private _isToolDisabled(name: string): boolean {
+		return this._subagentsDisabledBySetting && name === "subagent";
+	}
+
+	private _assertAutomationToolsAvailable(names: readonly string[]): void {
+		for (const name of names) {
+			if (!this._toolRegistry.has(name)) throw new Error(`Unknown automation tool in target session: ${name}`);
+			if (this._isToolDisabled(name)) throw new Error(`Automation tool is disabled in target session: ${name}`);
+		}
+	}
+
 	/**
 	 * Set active tools by name.
-	 * Only tools in the registry can be enabled. Unknown tool names are ignored.
+	 * Ordinary sessions ignore unknown names; unattended automation requires its exact grant.
 	 * Also rebuilds the system prompt to reflect the new tool set.
 	 * Changes take effect on the next agent turn.
 	 */
@@ -1690,14 +1715,23 @@ export class AgentSession {
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
 		const names = this._automation?.restrictsTools ? [...this._automation.toolNames] : [...toolNames];
+		if (this._automation?.restrictsTools) {
+			try {
+				this._assertAutomationToolsAvailable(names);
+			} catch (error) {
+				// A refresh can remove a grant. Do not retain stale callable tools or apply a partial grant.
+				this.agent.setTools([]);
+				throw error;
+			}
+		}
 		// A setup chat never loses the setup-only tools; every other tool stays selectable.
 		if (this._automation?.role === "setup") {
-			for (const name of Object.keys(this._automation.createSetupExtras())) {
+			for (const name of automationSetupToolNames) {
 				if (!names.includes(name)) names.push(name);
 			}
 		}
 		for (const name of names) {
-			if (this._subagentsDisabledBySetting && name === "subagent") continue;
+			if (this._isToolDisabled(name)) continue;
 			const tool = this._toolRegistry.get(name);
 			if (tool) {
 				tools.push(tool);
@@ -1927,6 +1961,7 @@ export class AgentSession {
 				const model = await resolveAutomationModel(this._modelRegistry, options);
 				this._assertIdleForAutomation();
 				if (sessionId !== this.sessionId) throw new Error("Session changed during automation configuration");
+				this._assertAutomationToolsAvailable(automation.toolNames);
 				this._validateModelPromptSettings(model);
 				const level = clampThinkingLevel(model, this._getThinkingLevelForModelSwitch());
 				this.agent.setModel(this._applyContextTier(model));
@@ -1936,27 +1971,41 @@ export class AgentSession {
 				this.sessionManager.appendThinkingLevelChange(level);
 			}
 			this._automation = automation;
-			this._buildRuntime({});
+			if (automation.restrictsTools) {
+				this.setActiveToolsByName([...automation.toolNames]);
+			} else {
+				this._refreshToolRegistry();
+			}
 		} finally {
 			this._configuringAutomation = false;
 		}
 	}
 
-	private _automationTurn: { writeError?: Error } | undefined;
+	private _automationTurn?: {
+		abort: AbortController;
+		backgroundResults: UserMessage[];
+		pendingBackgroundEnds: Set<string>;
+		wake?: () => void;
+		writeError?: Error;
+	};
 
 	/** Run a foreground automation command through the last automatic continuation. */
 	async automationTurn(message: string, feedback = false): Promise<string> {
 		if (
 			this._automationTurn ||
+			this._configuringAutomation ||
+			this._promptsInFlight ||
 			this.isStreaming ||
 			this.isCompacting ||
 			this.isRetrying ||
+			this.isBashRunning ||
 			this._recoveryPromise ||
 			this._agentEventsInFlight
 		) {
 			throw new Error("Cannot start automation turn while a turn is in progress");
 		}
 		this._assertNoOutstandingAutomationWork();
+		if (this._automation?.restrictsTools) this._assertAutomationToolsAvailable(this._automation.toolNames);
 
 		let assistant: AssistantMessage | undefined;
 		let failure: string | undefined;
@@ -1982,9 +2031,17 @@ export class AgentSession {
 				if (event.willRetry) assistant = undefined;
 			}
 		});
-		const turn: { writeError?: Error } = {};
+		const turn: NonNullable<AgentSession["_automationTurn"]> = {
+			abort: new AbortController(),
+			backgroundResults: [],
+			pendingBackgroundEnds: new Set(),
+		};
+		const signal = turn.abort.signal;
+		const interrupted = new Promise<never>((_resolve, reject) => {
+			signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+		});
 		this._automationTurn = turn;
-		try {
+		const settle = async () => {
 			if (feedback) {
 				await this.sendCustomMessage(
 					{ customType: "automation-guard-feedback", content: message, display: true },
@@ -1993,16 +2050,33 @@ export class AgentSession {
 			} else {
 				await this.prompt(message, { source: "rpc", expandPromptTemplates: false });
 			}
-			// Processing agent_end can itself start more work. Drain to a fixed
-			// point, including a wakeup that began while draining the previous run.
-			do {
+			for (;;) {
+				// Processing agent_end can itself start more work. Drain to a fixed point.
 				await this.agent.waitForIdle();
 				await this._agentEventQueue;
 				await this._waitForAutomaticFollowUps();
-			} while (this.isStreaming || this._agentEventsInFlight || this._recoveryPromise || this.isRetrying);
+				signal.throwIfAborted();
+				if (this.isStreaming || this._agentEventsInFlight || this._recoveryPromise || this.isRetrying) continue;
+				if (turn.writeError) throw turn.writeError;
+				if (failure) throw new Error(failure);
+				this._flushPendingCancellationNotices();
 
-			if (turn.writeError) throw turn.writeError;
-			if (failure) throw new Error(failure);
+				if (turn.backgroundResults.length) {
+					assistant = undefined;
+					await this.agent.prompt(turn.backgroundResults.splice(0));
+					continue;
+				}
+				// Arm the waiter before reading the shared registry. Cancellation changes
+				// the registry before delivery, so also wait for this turn's pending end events.
+				const next = Promise.withResolvers<void>();
+				turn.wake = next.resolve;
+				const running = getRunningBackgroundAgents().length || turn.pendingBackgroundEnds.size;
+				if (turn.backgroundResults.length) continue;
+				if (!running) break;
+				await next.promise;
+				turn.wake = undefined;
+			}
+
 			if (assistant?.stopReason === "error" || assistant?.stopReason === "aborted") {
 				throw new Error(assistant.errorMessage || `Automation turn ${assistant.stopReason}`);
 			}
@@ -2014,10 +2088,14 @@ export class AgentSession {
 			if (!text?.trim() || assistant?.stopReason === "toolUse")
 				throw new Error("Automation turn produced no final assistant text");
 			return text;
+		};
+		try {
+			return await Promise.race([settle(), interrupted]);
 		} catch (error) {
 			throw turn.writeError ?? error;
 		} finally {
 			unsubscribe();
+			turn.wake?.();
 			this._automationTurn = undefined;
 		}
 	}
@@ -2497,6 +2575,7 @@ export class AgentSession {
 	 */
 	async abort(): Promise<void> {
 		this.invalidateAutomationDraft();
+		this._automationTurn?.abort.abort();
 		this.abortRetry();
 		// Like abortRetry(), release prompt() callers waiting for automatic context recovery.
 		this._resolveRecovery();
@@ -3639,16 +3718,21 @@ export class AgentSession {
 		const previousActiveToolNames = this.getActiveToolNames();
 
 		const registeredTools = this._extensionRunner?.getAllRegisteredTools() ?? [];
-		// Unattended roles run no extension and SDK tools; setup keeps a normal session's set.
-		const allCustomTools = this._automation?.restrictsTools
-			? []
-			: [
-					...registeredTools,
-					...this._customTools.map((definition) => ({
-						definition,
-						sourceInfo: createSyntheticSourceInfo(`<sdk:${definition.name}>`, { source: "sdk" }),
-					})),
-				];
+		const allCustomTools = [
+			...registeredTools,
+			...this._customTools.map((definition) => ({
+				definition,
+				sourceInfo: createSyntheticSourceInfo(`<sdk:${definition.name}>`, { source: "sdk" }),
+			})),
+		];
+		const setupExtras =
+			this._automation?.role === "setup"
+				? this._automation.createSetupExtras(() =>
+						this.getAllTools()
+							.map(({ name }) => name)
+							.filter((name) => !automationSetupToolNames.includes(name) && !this._isToolDisabled(name)),
+					)
+				: {};
 		const definitionRegistry = new Map<string, ToolDefinitionEntry>(
 			Array.from(this._baseToolDefinitions.entries()).map(([name, definition]) => [
 				name,
@@ -3664,13 +3748,11 @@ export class AgentSession {
 				sourceInfo: tool.sourceInfo,
 			});
 		}
-		if (this._automation?.role === "setup") {
-			for (const [name, definition] of Object.entries(this._automation.createSetupExtras())) {
-				definitionRegistry.set(name, {
-					definition,
-					sourceInfo: createSyntheticSourceInfo(`<automation:${name}>`, { source: "builtin" }),
-				});
-			}
+		for (const [name, definition] of Object.entries(setupExtras)) {
+			definitionRegistry.set(name, {
+				definition,
+				sourceInfo: createSyntheticSourceInfo(`<automation:${name}>`, { source: "builtin" }),
+			});
 		}
 		this._toolDefinitions = definitionRegistry;
 		this._toolPromptSnippets = new Map(
@@ -3708,12 +3790,8 @@ export class AgentSession {
 		for (const tool of wrappedExtensionTools as AgentTool[]) {
 			toolRegistry.set(tool.name, tool);
 		}
-		if (this._automation?.role === "setup") {
-			// Setup-only tools execute on their own (they carry their own ctx); parity
-			// for everything else comes from the normal base/extension paths above.
-			for (const definition of Object.values(this._automation.createSetupExtras())) {
-				toolRegistry.set(definition.name, wrapToolDefinition(definition, baseToolCtxFactory));
-			}
+		for (const definition of Object.values(setupExtras)) {
+			toolRegistry.set(definition.name, wrapToolDefinition(definition, baseToolCtxFactory));
 		}
 		this._toolRegistry = toolRegistry;
 
@@ -3733,20 +3811,11 @@ export class AgentSession {
 			}
 		}
 
-		const uniqueActiveToolNames = [...new Set(nextActiveToolNames)];
-		this.setActiveToolsByName(
-			this._subagentsDisabledBySetting
-				? uniqueActiveToolNames.filter((name) => name !== "subagent")
-				: uniqueActiveToolNames,
-		);
+		this.setActiveToolsByName([...new Set(nextActiveToolNames)]);
 	}
 
 	private _getBaseToolDefinitions() {
 		const autoResizeImages = this.settingsManager.getImageAutoResize();
-		if (this._automation?.restrictsTools) return this._automation.createToolDefinitions(this._cwd, autoResizeImages);
-		// Setup role: falls through to the ordinary session path below, so setup's base
-		// tools are the tools of a normal session; the automation extras are merged in
-		// _refreshToolRegistry.
 		const shellCommandPrefix = this.settingsManager.getShellCommandPrefix();
 		return this._baseToolsOverride
 			? Object.fromEntries(
@@ -3809,6 +3878,7 @@ export class AgentSession {
 							this._emit(event);
 						},
 						onBackgroundStart: (agentId, agentType, taskSummary, sessionDir) => {
+							this._automationTurn?.pendingBackgroundEnds.add(agentId);
 							this._emit({ type: "background_agent_start", agentId, agentType, taskSummary, sessionDir });
 						},
 						onBackgroundComplete: (agentId, result, cancelled) => {
@@ -3830,11 +3900,7 @@ export class AgentSession {
 			Object.entries(this._getBaseToolDefinitions()).map(([name, tool]) => [name, tool as ToolDefinition]),
 		);
 
-		// Unattended roles need ctx.ui (via the empty runner) but must never execute
-		// extension tools, commands or event handlers; setup loads extensions normally.
-		const extensionsResult = this._automation?.restrictsTools
-			? { extensions: [], runtime: createExtensionRuntime() }
-			: this._resourceLoader.getExtensions();
+		const extensionsResult = this._resourceLoader.getExtensions();
 		if (options.flagValues) {
 			for (const [name, value] of options.flagValues) {
 				extensionsResult.runtime.flagValues.set(name, value);
@@ -3902,15 +3968,11 @@ export class AgentSession {
 		}
 
 		if (this._automation) {
-			// The general resource reload imports extensions. Refresh model metadata and the
-			// restricted runtime only; keep the approved tool list and one-shot callback.
 			this.invalidateAutomationDraft();
-			if (this.model && this.automationRole !== "setup") {
+			if (this.model && this._automation.restrictsTools) {
 				await resolveAutomationModel(this._modelRegistry, { provider: this.model.provider, model: this.model.id });
 			}
 			this._refreshCurrentModelFromRegistry();
-			this._buildRuntime({});
-			return;
 		}
 
 		const previousFlagValues = this._extensionRunner?.getFlagValues();
@@ -4101,7 +4163,6 @@ export class AgentSession {
 		onChunk?: (chunk: string) => void,
 		options?: { excludeFromContext?: boolean; operations?: BashOperations },
 	): Promise<BashResult> {
-		if (this._automation?.restrictsTools) throw new Error("Bash is unavailable in unattended automation sessions");
 		this._bashAbortController = new AbortController();
 
 		// Apply command prefix if configured (e.g., "shopt -s expand_aliases" for alias support)

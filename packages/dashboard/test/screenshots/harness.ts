@@ -33,7 +33,7 @@ import solid from "vite-plugin-solid";
 import { DashboardAuth } from "../../src/server/auth.js";
 import { RuntimePool } from "../../src/server/runtime-pool.js";
 import { createDashboardServer, type DashboardServerApp } from "../../src/server/server.js";
-import { automationHistory, type SetupTurns } from "./automation-fixture.js";
+import { automationHistory, automationShowcase, type SetupTurns } from "./automation-fixture.js";
 import { createFixtureFileApi, createFixtureMemoryApi } from "./fixture-host-apis.js";
 import { createFixtureRpcClient, FixtureFailures, fixtureControls } from "./fixture-rpc-client.js";
 import { captureHostIdentity, findLeaks, type HostIdentity, type LeakNeedle, leakNeedles } from "./leak-guard.js";
@@ -194,6 +194,8 @@ function isolateEnvironment(sandbox: Sandbox): () => void {
 interface RunningDashboard {
 	baseUrl: string;
 	runtimeKeys: Map<string, string>;
+	setupCwd: string;
+	automationInventory?: ReturnType<typeof automationShowcase>;
 	setupTurns(key: string): SetupTurns;
 	/** Stream every runtime's scenario live events to connected browsers. */
 	emitLiveEvents(): void;
@@ -218,10 +220,12 @@ async function startDashboard(
 		return path;
 	};
 	const runtimesBySessionFile = new Map(scenario.live.map((runtime) => [sessionFile(runtime.session.id), runtime]));
-	const automationSetupDir = join(sandbox.root, "automation-setup");
-	await mkdir(automationSetupDir);
-	const setup = emptySetupScenario(automationSetupDir);
-	const setupPath = join(automationSetupDir, setup.session.fileName);
+	// Unlike display-only fixture projects, the setup walkthrough submits a real,
+	// sandboxed rather than host project directory to the create endpoint.
+	const setupCwd = join(sandbox.root, "automation-setup");
+	await mkdir(setupCwd);
+	const setup = emptySetupScenario(setupCwd);
+	const setupPath = join(sandbox.agentDir, setup.session.fileName);
 	await writeFile(setupPath, toJsonl(setup.session));
 	const automationHistoryFile = join(sandbox.agentDir, "automation-history.json");
 	await writeFile(automationHistoryFile, JSON.stringify(seedInventory ? automationHistory(setupPath) : []));
@@ -233,7 +237,7 @@ async function startDashboard(
 		logger: (line) => serverErrors.push(`runtime pool: ${line}`),
 		clientFactory: ({ cwd, args }): RpcClient => {
 			const sessionIndex = args.indexOf("--session");
-			if (cwd === automationSetupDir && sessionIndex === -1) {
+			if (cwd === setupCwd && sessionIndex === -1) {
 				return createFixtureRpcClient({
 					scenario,
 					version,
@@ -263,13 +267,24 @@ async function startDashboard(
 	}
 	poolNow = NOW_MS;
 
-	const available = new Set([...FIXTURE_DIRECTORIES, automationSetupDir]);
+	const describe = async (slug: string) => {
+		const key = runtimeKeys.get(slug);
+		const handle = key && pool.get(key);
+		if (!handle) throw failures.record(`No runtime projection for ${slug}`);
+		return pool.describe(handle);
+	};
+	const automationInventory = seedInventory
+		? automationShowcase(
+				setupPath,
+				...(await Promise.all([describe("tidewatch"), describe("pantry"), describe("kiln")])),
+			)
+		: undefined;
+	const available = new Set([...FIXTURE_DIRECTORIES, setupCwd]);
 	const app: DashboardServerApp = createDashboardServer({
 		auth: new DashboardAuth(),
 		pool,
 		staticDir: clientDir,
 		automationHistoryFile,
-		automationSetupDir,
 		listAllSessions: () => SessionManager.listAllMetadataFromDir(sandbox.sessionsDir),
 		deleteSession: async () => {
 			throw failures.record("Screenshot harness never deletes sessions");
@@ -298,6 +313,8 @@ async function startDashboard(
 	return {
 		baseUrl: `http://127.0.0.1:${address.port}`,
 		runtimeKeys,
+		setupCwd,
+		automationInventory,
 		setupTurns(key) {
 			const handle = pool.get(key);
 			const turns = handle && fixtureControls(handle.client).setup;
@@ -316,6 +333,50 @@ async function startDashboard(
 			await pool.stopAll();
 		},
 	};
+}
+
+/** Automate uses the same viewport and framing as its dark Fleet counterpart. */
+function pairedFleetShot(shot: ShotDefinition): ShotDefinition | undefined {
+	return shot.route.screen === "automate" ? selectShots([`fleet-${shot.viewport}-dark`])[0] : undefined;
+}
+
+export function captureViewport(shot: ShotDefinition): ReturnType<typeof shotViewport> {
+	return shotViewport(pairedFleetShot(shot) ?? shot);
+}
+
+const AUTOMATE_READY = [
+	".connection-indicator .chip-idle",
+	'#live-sessions-heading:text-is("live sessions")',
+	'#past-sessions-heading:text-is("past sessions")',
+	'article.session-card:has-text("Refresh the offline station cache") .chip-running:text-is("working")',
+	'article.session-card:has-text("Audit the recipe import"):has(.chip-attention) .chip-running:text-is("reviewing")',
+	'article.session-card:has-text("Plan a firing log export") .chip-idle',
+	'.disk-row:has-text("Station cache review")',
+	'.disk-row:has-text("Firing log inventory")',
+	'.disk-row:has-text("Plan offline tide alerts")',
+];
+
+async function addAutomationShowcase(page: Page, dashboard: RunningDashboard): Promise<void> {
+	const showcase = dashboard.automationInventory;
+	if (!showcase) return;
+	// Keep the real inventory route, including its history reads and error handling.
+	// Add only scenery for states that would otherwise require live automation children.
+	await page.route(`${dashboard.baseUrl}/api/automations`, async (route) => {
+		if (route.request().method() !== "GET") return route.fallback();
+		const response = await route.fetch({ maxRedirects: 0 });
+		if (!response.ok()) return route.fulfill({ response });
+		const inventory = (await response.json()) as Partial<typeof showcase>;
+		await route.fulfill({
+			response,
+			json: {
+				...inventory,
+				runs: [...(inventory.runs ?? []), ...showcase.runs],
+				runSessions: { ...inventory.runSessions, ...showcase.runSessions },
+				setups: [...(inventory.setups ?? []), ...showcase.setups],
+				diskSetups: [...(inventory.diskSetups ?? []), ...showcase.diskSetups],
+			},
+		});
+	});
 }
 
 function routeHash(shot: ShotDefinition, runtimeKeys: Map<string, string>): string {
@@ -393,7 +454,7 @@ async function newShotContext(
 	options: Pick<HarnessOptions, "fonts" | "googleFontsRoute">,
 	blocked: string[],
 ): Promise<BrowserContext> {
-	const viewport = shotViewport(shot);
+	const viewport = captureViewport(shot);
 	const context = await browser.newContext({
 		viewport: { width: viewport.width, height: viewport.height },
 		deviceScaleFactor: viewport.deviceScaleFactor,
@@ -449,6 +510,8 @@ async function captureShot(
 	const context = await newShotContext(browser, shot, dashboard.baseUrl, options, blocked);
 	try {
 		const page = await context.newPage();
+		const inventoryShot = shot.route.screen === "fleet" || shot.route.screen === "automate";
+		if (shot.route.screen === "automate") await addAutomationShowcase(page, dashboard);
 		await page.clock.setFixedTime(NOW_MS);
 		const problems = new PageProblems(page, dashboard.baseUrl);
 		await page.goto(`${dashboard.baseUrl}/${routeHash(shot, dashboard.runtimeKeys)}`, { waitUntil: "load" });
@@ -465,17 +528,22 @@ async function captureShot(
 				);
 			}
 		};
-		await waitForAll("ready", shot.ready);
+		await waitForAll("ready", shot.route.screen === "automate" ? AUTOMATE_READY : shot.ready);
 		await problems.waitForQuiet();
 		if (shot.live) {
 			dashboard.emitLiveEvents();
 			await waitForAll("live", shot.live);
 			await problems.waitForQuiet();
 		}
-		await shot.prepare?.(page);
+		if (!inventoryShot) await shot.prepare?.(page);
 		if (options.fonts === "network") await assertDefaultFontLoaded(page);
 		else await page.evaluate(fontsReady);
 		await problems.waitForQuiet();
+		if (inventoryShot) {
+			// Frame both inventory screens after fonts settle. The shared phone crop
+			// starts at the live heading, while desktop starts at the page top.
+			await (shot.prepare ?? pairedFleetShot(shot)?.prepare)?.(page);
+		}
 		// Two frames so layout from the final scroll/state settles before capture.
 		await page.evaluate(twoFrames);
 
@@ -496,7 +564,7 @@ async function captureShot(
 		}
 		const path = join(options.outDir, `${shot.name}.png`);
 		await page.screenshot({ path, animations: "disabled", caret: "hide", scale: "device" });
-		const viewport = shotViewport(shot);
+		const viewport = captureViewport(shot);
 		return {
 			shot,
 			path,
@@ -531,7 +599,7 @@ export async function runScreenshotHarness(options: HarnessOptions): Promise<Cap
 /** Exercise the same HTTP/SSE server in offline Chromium without publishing a frame of the setup cwd. */
 export async function runSetupWalkthrough(
 	clientDir: string,
-	walk: (page: Page, dashboard: Pick<RunningDashboard, "baseUrl" | "setupTurns">) => Promise<void>,
+	walk: (page: Page, dashboard: Pick<RunningDashboard, "baseUrl" | "setupCwd" | "setupTurns">) => Promise<void>,
 ): Promise<void> {
 	await withFixtureBrowser({ clientDir }, false, async (browser, dashboard) => {
 		const blocked: string[] = [];

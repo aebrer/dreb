@@ -5,7 +5,7 @@ import { Value } from "@sinclair/typebox/value";
 import { guardPrompt, orchestratorPrompt, setupPrompt } from "./automation-prompts.js";
 import type { ToolDefinition } from "./extensions/types.js";
 import type { ModelRegistry } from "./model-registry.js";
-import { createAllToolDefinitions, type ToolDef } from "./tools/index.js";
+import type { ToolDef } from "./tools/index.js";
 
 const roleSpec = Type.Object(
 	{ provider: Type.String(), model: Type.String(), tools: Type.Array(Type.String()) },
@@ -25,17 +25,17 @@ const draftSchema = Type.Object(
 export type AutomationDraft = Static<typeof draftSchema>;
 export type AutomationRoleOptions = { role: "setup" } | ({ role: "orchestrator" | "guard" } & RoleSpec);
 
-const localRead = ["read", "grep", "find", "ls"] as const;
-const guard = [...localRead, "web_search", "web_fetch"] as const;
-const catalog = { guard, orchestrator: [...guard, "edit", "write"] } as const;
+export const automationSetupToolNames: readonly string[] = ["automation_options", "propose_automation"];
 const prompts = { setup: setupPrompt, orchestrator: orchestratorPrompt, guard: guardPrompt };
 
-function validateTools(role: keyof typeof catalog, tools: string[]) {
-	const allowed: readonly string[] = catalog[role];
-	if (!Array.isArray(allowed) || !Array.isArray(tools) || !tools.every((name) => allowed.includes(name))) {
+function validateTools(role: "orchestrator" | "guard", tools: string[]) {
+	if (!Array.isArray(tools) || !tools.every((name) => typeof name === "string")) {
 		throw new Error(`Invalid tool list for ${role}`);
 	}
 	if (new Set(tools).size !== tools.length) throw new Error(`Duplicate tools for ${role}`);
+	for (const name of tools) {
+		if (automationSetupToolNames.includes(name)) throw new Error(`Setup-only tool ${name} cannot be used by ${role}`);
+	}
 }
 
 export async function resolveAutomationModel(registry: ModelRegistry, spec: Pick<RoleSpec, "provider" | "model">) {
@@ -84,28 +84,25 @@ export class Automation {
 		this.generation++;
 	}
 
-	createToolDefinitions(cwd: string, autoResizeImages: boolean): Record<string, ToolDef> {
-		// Unattended roles only: the registry is exactly the approved grant.
-		const builtins: Record<string, ToolDef> = createAllToolDefinitions(cwd, { read: { autoResizeImages } });
-		return Object.fromEntries(this.toolNames.map((name) => [name, builtins[name]]));
-	}
-
-	/** Setup-only tools, merged into the session's normal tool set. A setup chat keeps full tool parity. */
-	createSetupExtras(): Record<string, ToolDef> {
+	/** Setup-only tools, merged into the session's normal tool set. */
+	createSetupExtras(getToolNames: () => string[]): Record<string, ToolDef> {
 		const extras: Record<string, ToolDef> = {};
 		extras.automation_options = {
 			name: "automation_options",
 			label: "Automation options",
-			promptSnippet: "List available models and allowed automation tools",
-			description: "List exact available provider/model IDs and allowed tool names for each unattended role.",
+			promptSnippet: "List available models and normal project tools",
+			description:
+				"List exact provider/model IDs and normal tool names in this project. Both roles have the same options.",
 			parameters: Type.Object({}),
-			execute: async () =>
-				textResult(
+			execute: async () => {
+				const names = getToolNames();
+				return textResult(
 					JSON.stringify({
 						models: this.registry.getAvailable().map(({ provider, id }) => ({ provider, model: id })),
-						tools: catalog,
+						tools: { orchestrator: names, guard: names },
 					}),
-				),
+				);
+			},
 		};
 		extras.propose_automation = this.proposalTool();
 		return extras;

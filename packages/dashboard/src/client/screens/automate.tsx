@@ -1,14 +1,16 @@
-import { createMemo, createSignal, For, type JSX, onCleanup, onMount, Show } from "solid-js";
+import { batch, createMemo, createSignal, Index, type JSX, onCleanup, onMount, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type { AutomationRun } from "../../shared/automation.js";
-import type { FleetRuntimeSnapshotDto } from "../../shared/protocol.js";
+import type { FleetDto, RuntimeInfoDto, SessionInfoDto, SessionStateDto } from "../../shared/protocol.js";
 import { api } from "../api.js";
-import { BannerRegion, FleetCard, Modal, StatusChip, Topbar } from "../components/common.js";
+import { BannerRegion, StatusChip, Topbar } from "../components/common.js";
 import { MarkdownBody, Transcript } from "../components/transcript.js";
 import { type MessageLike, messagesToEntries, type TranscriptEntry } from "../state/reducer.js";
 import { type AppStore, routeToHash } from "../state/store.js";
+import { type FleetInventory, FleetScreen } from "./fleet.js";
 
 const POLL_MS = 3000;
+const RUN_PREFIX = "run:";
 
 function ErrorBanner(props: { message: string; dismiss: () => void; warning?: boolean }): JSX.Element {
 	return (
@@ -33,8 +35,57 @@ function running(run: AutomationRun): boolean {
 	return run.status === "working" || run.status === "reviewing";
 }
 
-function compareText(a: string, b: string): number {
-	return a < b ? -1 : a > b ? 1 : 0;
+function runId(key: string): string | undefined {
+	return key.startsWith(RUN_PREFIX) ? key.slice(RUN_PREFIX.length) : undefined;
+}
+
+function runName(run: AutomationRun): string {
+	return run.name ?? run.draft.name;
+}
+
+function runRecord(run: AutomationRun, ref: string) {
+	return { screen: "automation", runId: run.id, ref } as const;
+}
+
+function fallbackRunState(run: AutomationRun): SessionStateDto {
+	return {
+		sessionId: run.id,
+		tasks: [],
+		thinkingLevel: "off",
+		availableThinkingLevels: [],
+		isStreaming: true,
+		isCompacting: false,
+		steeringMode: "all",
+		followUpMode: "all",
+		autoCompactionEnabled: false,
+		messageCount: 0,
+		pendingMessageCount: 0,
+	};
+}
+
+function buildRunRows(run: AutomationRun, runtime?: RuntimeInfoDto): [SessionInfoDto, RuntimeInfoDto?] {
+	const path = `${RUN_PREFIX}${run.id}`;
+	const created = new Date(run.startedAt).toISOString();
+	const modified = new Date(run.endedAt ?? run.decisions.at(-1)?.at ?? run.startedAt).toISOString();
+	const name = runName(run);
+	const cwd = run.draft.cwd;
+	// A run has multiple transcripts, not a single session message count. Keep a disk row
+	// even while live so Fleet can resolve creation by sessionFile and hide it from history.
+	const saved: SessionInfoDto = { path, id: run.id, cwd, name, created, modified, firstMessage: "" };
+	if (!running(run)) return [saved];
+	return [
+		saved,
+		{
+			...runtime,
+			key: path,
+			cwd,
+			createdAt: created,
+			lastActivity: runtime?.lastActivity ?? modified,
+			needsAttention: runtime?.needsAttention ?? false,
+			backgroundAgents: runtime?.backgroundAgents ?? [],
+			state: { ...(runtime?.state ?? fallbackRunState(run)), sessionFile: path, sessionName: name },
+		},
+	];
 }
 
 function elapsed(ms: number): string {
@@ -44,110 +95,20 @@ function elapsed(ms: number): string {
 	return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
 }
 
-function RunCard(props: {
-	run: AutomationRun;
-	now: number;
-	store: AppStore;
-	past?: boolean;
-	onError: (message: string) => void;
-	onWarning: (message: string) => void;
-}): JSX.Element {
-	const [resuming, setResuming] = createSignal(false);
-	let disposed = false;
-	onCleanup(() => {
-		disposed = true;
-	});
-	const [stopping, setStopping] = createSignal(false);
-	const [relaunching, setRelaunching] = createSignal(false);
-	const [renaming, setRenaming] = createSignal(false);
-	const [nameDraft, setNameDraft] = createSignal(props.run.name ?? props.run.draft.name);
-	const [savingName, setSavingName] = createSignal(false);
-	const [confirmingDelete, setConfirmingDelete] = createSignal(false);
-	const [deleting, setDeleting] = createSignal(false);
-	const title = () => props.run.name ?? props.run.draft.name;
-	const tone = () => (running(props.run) ? "running" : props.run.status === "stopped" ? "idle" : "error");
+function RunDetails(props: { run: AutomationRun; now: number; children?: JSX.Element }): JSX.Element {
+	const href = (ref: string) => routeToHash(runRecord(props.run, ref));
 	const latest = () => props.run.decisions.at(-1);
-	const href = (ref: string) => routeToHash({ screen: "automation", runId: props.run.id, ref });
-	async function resumeSetup() {
-		if (resuming()) return;
-		setResuming(true);
-		try {
-			const runtime = await api.resumeSavedAutomationSetup(props.run.id);
-			if (disposed) return;
-			props.store.rememberSetupRuntime(runtime);
-			props.store.navigate({ screen: "session", key: runtime.key, automationSetup: true });
-		} catch (err) {
-			if (!disposed) props.onError(err instanceof Error ? err.message : String(err));
-		} finally {
-			setResuming(false);
-		}
-	}
-	async function stop() {
-		if (stopping()) return;
-		setStopping(true);
-		try {
-			const result = await api.stopAutomation(props.run.id);
-			if (result.warning) props.onWarning(result.warning);
-			// The inventory poll will move the card to history when the host stops it.
-		} catch (err) {
-			props.onError(err instanceof Error ? err.message : String(err));
-			setStopping(false);
-		}
-	}
-	async function relaunch() {
-		if (relaunching()) return;
-		setRelaunching(true);
-		try {
-			await api.relaunchAutomation(props.run.id);
-			// The poll surfaces the new attempt; a failure keeps the button available.
-		} catch (err) {
-			props.onError(err instanceof Error ? err.message : String(err));
-		} finally {
-			setRelaunching(false);
-		}
-	}
-	async function saveName() {
-		if (savingName()) return;
-		const next = nameDraft().trim();
-		if (!next) return;
-		setSavingName(true);
-		try {
-			await api.renameAutomation(props.run.id, next);
-			setRenaming(false);
-		} catch (err) {
-			props.onError(err instanceof Error ? err.message : String(err));
-		} finally {
-			setSavingName(false);
-		}
-	}
-	async function remove() {
-		if (deleting()) return;
-		setDeleting(true);
-		try {
-			await api.deleteAutomation(props.run.id);
-			// The poll drops the record; the card unmounts before this signal resets.
-		} catch (err) {
-			props.onError(err instanceof Error ? err.message : String(err));
-			setDeleting(false);
-			setConfirmingDelete(false);
-		}
-	}
-	const content = (
+	return (
 		<>
-			<Show when={!props.past}>
-				<div class="session-title">
-					<span class="name" title={title()}>
-						{title()}
-					</span>
-					<StatusChip status={tone()} label={props.run.status} />
-				</div>
-				<span class="session-project" title={props.run.draft.cwd}>
-					{props.run.draft.cwd}
-				</span>
-			</Show>
 			<div class="session-meta">
-				Elapsed: {elapsed((props.run.endedAt ?? props.now) - props.run.startedAt)} · Compactions:{" "}
-				{props.run.compactions} · Guard decisions: {props.run.decisions.length}
+				<StatusChip
+					status={running(props.run) ? "running" : props.run.status === "stopped" ? "idle" : "error"}
+					label={props.run.status}
+				/>
+				<span>
+					Elapsed: {elapsed((props.run.endedAt ?? props.now) - props.run.startedAt)} · Compactions:{" "}
+					{props.run.compactions} · Guard decisions: {props.run.decisions.length}
+				</span>
 			</div>
 			<Show when={latest()}>
 				{(decision) => (
@@ -157,360 +118,273 @@ function RunCard(props: {
 				)}
 			</Show>
 			<div class="session-actions">
-				<a class="btn btn-small" href={href("setup")}>
-					Setup transcript
-				</a>
-				<button type="button" class="btn btn-small" disabled={resuming()} onClick={resumeSetup}>
-					{resuming() ? "Opening setup…" : "Resume setup"}
-				</button>
-				<Show when={props.run.workFile}>
-					<a class="btn btn-small" href={href("work")}>
-						Orchestrator
-					</a>
-				</Show>
-				<For each={props.run.guardFiles}>
-					{(_, index) => (
-						<a class="btn btn-small" href={href(`guard-${index()}`)}>
-							Guard {index() + 1}
-						</a>
-					)}
-				</For>
-				<Show when={!props.past && props.run.report !== undefined}>
-					<a class="btn btn-small" href={href("report")}>
-						Final report
-					</a>
-				</Show>
-				<Show when={running(props.run)}>
-					<button type="button" class="btn btn-small btn-danger" disabled={stopping()} onClick={stop}>
-						{stopping() ? "Stopping…" : "Stop"}
-					</button>
-				</Show>
-				<Show when={!running(props.run)}>
-					<button type="button" class="btn btn-small btn-primary" disabled={relaunching()} onClick={relaunch}>
-						{relaunching() ? "Relaunching…" : "Relaunch"}
-					</button>
-					<button type="button" class="btn btn-small" onClick={() => setRenaming(true)}>
-						Rename
-					</button>
-					<button
-						type="button"
-						class="btn btn-small btn-danger"
-						disabled={deleting()}
-						onClick={() => setConfirmingDelete(true)}
-					>
-						Delete
-					</button>
-				</Show>
-			</div>
-			<Show when={props.run.decisions.length > 0}>
-				<details class="automation-decisions">
-					<summary>Decision history</summary>
-					<ol>
-						<For each={props.run.decisions}>
-							{(decision) => (
-								<li>
-									<strong>{decision.action === "stop" ? "Stop" : "Continue"}</strong> ·{" "}
-									<time dateTime={new Date(decision.at).toISOString()}>
-										{new Date(decision.at).toLocaleString()}
-									</time>
-									<MarkdownBody text={decision.report} />
-								</li>
-							)}
-						</For>
-					</ol>
-				</details>
-			</Show>
-			<Show when={renaming()}>
-				<Modal
-					title="Rename automation"
-					onDismiss={() => !savingName() && setRenaming(false)}
-					actions={
-						<>
-							<button
-								type="button"
-								class="btn btn-small"
-								disabled={savingName()}
-								onClick={() => setRenaming(false)}
-							>
-								Cancel
-							</button>
-							<button type="button" class="btn btn-small btn-primary" disabled={savingName()} onClick={saveName}>
-								{savingName() ? "Saving…" : "Save"}
-							</button>
-						</>
-					}
-				>
-					<label class="field">
-						Name
-						<input
-							type="text"
-							maxlength={80}
-							value={nameDraft()}
-							onInput={(e) => setNameDraft(e.currentTarget.value)}
-						/>
-					</label>
-				</Modal>
-			</Show>
-			<Show when={confirmingDelete()}>
-				<Modal
-					title="Delete automation"
-					onDismiss={() => !deleting() && setConfirmingDelete(false)}
-					actions={
-						<>
-							<button
-								type="button"
-								class="btn btn-small"
-								disabled={deleting()}
-								onClick={() => setConfirmingDelete(false)}
-							>
-								Cancel
-							</button>
-							<button type="button" class="btn btn-small btn-danger" disabled={deleting()} onClick={remove}>
-								{deleting() ? "Deleting…" : "Delete"}
-							</button>
-						</>
-					}
-				>
-					<p>Delete “{title()}” and its saved history? The work it produced is not changed.</p>
-				</Modal>
-			</Show>
-		</>
-	);
-	if (!props.past) return <FleetCard status={tone()}>{content}</FleetCard>;
-	return (
-		<tr class="disk-row automation-history-row">
-			<td class="fleet-name-cell">
-				<span class="name">{title()}</span>
-			</td>
-			<td data-label="Status">
-				<StatusChip status={tone()} label={props.run.status} />
-			</td>
-			<td class="automation-history-actions">
 				<Show when={props.run.report !== undefined}>
 					<a class="btn btn-small" href={href("report")}>
 						Final report
 					</a>
 				</Show>
-				<details class="automation-history-details">
-					<summary class="btn btn-small">Details</summary>
-					{content}
+				<Show when={props.run.workFile}>
+					<a class="btn btn-small" href={href("work")}>
+						Orchestrator
+					</a>
+				</Show>
+				<Index each={props.run.guardFiles}>
+					{(_, index) => (
+						<a class="btn btn-small" href={href(`guard-${index}`)}>
+							Guard {index + 1}
+						</a>
+					)}
+				</Index>
+				<a class="btn btn-small" href={href("setup")}>
+					Setup transcript
+				</a>
+				{props.children}
+			</div>
+			<Show when={props.run.decisions.length > 0}>
+				<details class="automation-decisions">
+					<summary>Decision history</summary>
+					<ol>
+						<Index each={props.run.decisions}>
+							{(decision) => (
+								<li>
+									<strong>{decision().action === "stop" ? "Stop" : "Continue"}</strong> ·{" "}
+									<time dateTime={new Date(decision().at).toISOString()}>
+										{new Date(decision().at).toLocaleString()}
+									</time>
+									<MarkdownBody text={decision().report} />
+								</li>
+							)}
+						</Index>
+					</ol>
 				</details>
-			</td>
-		</tr>
+			</Show>
+		</>
+	);
+}
+
+function RunAction(props: {
+	label: string;
+	busyLabel: string;
+	primary?: boolean;
+	action: () => Promise<void>;
+	onError: (message: string) => void;
+}): JSX.Element {
+	const [busy, setBusy] = createSignal(false);
+	async function act() {
+		if (busy()) return;
+		setBusy(true);
+		props.onError("");
+		try {
+			await props.action();
+		} catch (err) {
+			props.onError(err instanceof Error ? err.message : String(err));
+		} finally {
+			setBusy(false);
+		}
+	}
+	return (
+		<button
+			type="button"
+			class="btn btn-small"
+			classList={{ "btn-primary": props.primary }}
+			disabled={busy()}
+			onClick={act}
+		>
+			{busy() ? props.busyLabel : props.label}
+		</button>
 	);
 }
 
 export function AutomateScreen(props: { store: AppStore }): JSX.Element {
-	const [creating, setCreating] = createSignal(false);
+	const [fleet, setFleet] = createStore<FleetDto>({ runtimes: [], diskSessions: [] });
+	const [runs, setRuns] = createSignal(new Map<string, AutomationRun>());
+	const [runSessions, setRunSessions] = createSignal<Record<string, RuntimeInfoDto>>({});
+	const [now, setNow] = createSignal(Date.now());
+	const [inventoryError, setInventoryError] = createSignal<string>();
+	const [historyIssue, setHistoryIssue] = createSignal<string>();
 	const [actionError, setActionError] = createSignal("");
 	const [actionWarning, setActionWarning] = createSignal("");
-	const [historyIssue, setHistoryIssue] = createSignal<string>();
 	const [saveIssue, setSaveIssue] = createSignal("");
-	// A dismissed storage warning stays dismissed while the message is unchanged, so the poll does
-	// not reopen a banner the owner already acknowledged.
+	// Do not reopen a warning the owner has already acknowledged while its text is unchanged.
 	let dismissedSaveIssue: string | undefined;
-	const [inventoryError, setInventoryError] = createSignal("");
-	const [loaded, setLoaded] = createSignal(false);
-	const [runs, setRuns] = createStore<AutomationRun[]>([]);
-	const [setups, setSetups] = createStore<FleetRuntimeSnapshotDto[]>([]);
-	const [now, setNow] = createSignal(Date.now());
 	const controller = new AbortController();
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	let pending: Promise<void> | undefined;
+	let queued: Promise<void> | undefined;
 	onCleanup(() => {
 		controller.abort();
 		clearTimeout(timer);
 	});
 
-	async function poll() {
+	async function load() {
 		try {
 			const result = await api.automations(controller.signal);
 			if (controller.signal.aborted) return;
-			// Preserve card identity (including focus and pending Stop) across fresh JSON snapshots.
-			setRuns(
-				reconcile(
-					result.runs.toSorted(
-						(a, b) =>
-							compareText(a.draft.cwd, b.draft.cwd) || a.startedAt - b.startedAt || compareText(a.id, b.id),
-					),
-				),
-			);
-			setSetups(
-				reconcile(
-					(result.setups ?? []).toSorted(
-						(a, b) =>
-							compareText(a.cwd, b.cwd) || compareText(a.createdAt, b.createdAt) || compareText(a.key, b.key),
-					),
-					{ key: "key" },
-				),
-			);
-			setNow(Date.now());
-			setLoaded(true);
-			setHistoryIssue(result.historyIssue);
-			setSaveIssue(result.saveIssue === dismissedSaveIssue ? "" : (result.saveIssue ?? ""));
-			setInventoryError("");
+			const runtimes = [...(result.setups ?? [])];
+			const diskSessions = [...(result.diskSetups ?? [])];
+			for (const run of result.runs) {
+				const [saved, live] = buildRunRows(run, result.runSessions?.[run.id]);
+				diskSessions.push(saved);
+				if (live) runtimes.push(live);
+			}
+			batch(() => {
+				setFleet("runtimes", reconcile(runtimes, { key: "key" }));
+				setFleet("diskSessions", reconcile(diskSessions, { key: "path" }));
+				setRuns(new Map(result.runs.map((run) => [run.id, run])));
+				setRunSessions(result.runSessions ?? {});
+				setNow(Date.now());
+				setHistoryIssue(result.historyIssue);
+				setSaveIssue(result.saveIssue === dismissedSaveIssue ? "" : (result.saveIssue ?? ""));
+				setInventoryError(undefined);
+			});
 		} catch (err) {
 			if (!controller.signal.aborted) setInventoryError(err instanceof Error ? err.message : String(err));
-		} finally {
-			if (!controller.signal.aborted) timer = setTimeout(poll, POLL_MS);
-		}
-	}
-	onMount(() => void poll());
-	const live = createMemo(() => runs.filter(running));
-	const past = createMemo(() =>
-		Map.groupBy(
-			runs.filter((run) => !running(run)),
-			(run) => run.draft.cwd,
-		),
-	);
-
-	async function newAutomation() {
-		if (creating()) return;
-		setCreating(true);
-		setActionError("");
-		try {
-			const runtime = await api.setupAutomation();
-			if (controller.signal.aborted) return;
-			props.store.rememberSetupRuntime(runtime);
-			props.store.navigate({ screen: "session", key: runtime.key, automationSetup: true });
-		} catch (err) {
-			setActionError(err instanceof Error ? err.message : String(err));
-		} finally {
-			setCreating(false);
 		}
 	}
 
-	const entry = (run: AutomationRun, inHistory = false) => (
-		<RunCard
-			run={run}
-			now={now()}
-			store={props.store}
-			past={inHistory}
-			onError={setActionError}
-			onWarning={setActionWarning}
-		/>
-	);
-	return (
-		<div class="screen-fill">
-			<Topbar store={props.store} active="automate" />
-			<ErrorBanner message={actionError()} dismiss={() => setActionError("")} />
-			<ErrorBanner message={actionWarning()} dismiss={() => setActionWarning("")} warning />
-			<ErrorBanner
-				message={saveIssue()}
-				dismiss={() => {
-					dismissedSaveIssue = saveIssue();
-					setSaveIssue("");
-				}}
-				warning
-			/>
-			<ErrorBanner message={inventoryError()} dismiss={() => setInventoryError("")} />
-			<main class="container">
-				<div class="fleet-head">
-					<h1>automate</h1>
-					<button
-						type="button"
-						class="btn btn-primary"
-						disabled={creating() || !!historyIssue()}
-						onClick={newAutomation}
-					>
-						{creating() ? "Opening setup…" : "New automation"}
-					</button>
-				</div>
-				<Show when={historyIssue()}>
-					<p class="pair-error" role="alert">
-						{historyIssue()}
-					</p>
+	function refresh(): Promise<void> {
+		clearTimeout(timer);
+		if (controller.signal.aborted) return Promise.resolve();
+		if (queued) return queued;
+		// A poll that started before a mutation may still return the old inventory.
+		// Serialize requests, but follow it immediately with a fresh read.
+		if (pending) {
+			queued = pending.then(() => {
+				queued = undefined;
+				return refresh();
+			});
+			return queued;
+		}
+		pending = load().finally(() => {
+			pending = undefined;
+			if (!queued && !controller.signal.aborted) timer = setTimeout(() => void refresh(), POLL_MS);
+		});
+		return pending;
+	}
+	onMount(() => void refresh());
+
+	function openRuntime(runtime: RuntimeInfoDto): void {
+		if (controller.signal.aborted) return;
+		props.store.rememberSetupRuntime(runtime);
+		props.store.navigate({ screen: "session", key: runtime.key, automationSetup: true });
+	}
+
+	const inventory: FleetInventory = {
+		state: () => fleet,
+		refresh,
+		error: () => inventoryError() ?? historyIssue(),
+		get banner() {
+			return (
+				<>
+					<ErrorBanner message={actionError()} dismiss={() => setActionError("")} />
+					<ErrorBanner message={actionWarning()} dismiss={() => setActionWarning("")} warning />
+					<ErrorBanner
+						message={saveIssue()}
+						dismiss={() => {
+							dismissedSaveIssue = saveIssue();
+							setSaveIssue("");
+						}}
+						warning
+					/>
+				</>
+			);
+		},
+		async create(cwd, firstPrompt) {
+			const issue = historyIssue();
+			if (issue) throw new Error(issue);
+			await api.setupAutomation(cwd, firstPrompt);
+		},
+		open(runtime) {
+			const id = runId(runtime.key);
+			if (id === undefined) return openRuntime(runtime);
+			const run = runs().get(id);
+			if (!run) return;
+			const linked = runSessions()[id];
+			if (linked?.needsAttention) return openRuntime(linked);
+			props.store.navigate(runRecord(run, run.workFile ? "work" : run.report !== undefined ? "report" : "setup"));
+		},
+		async stop(runtime) {
+			const id = runId(runtime.key);
+			if (id === undefined) {
+				await api.stopRuntime(runtime.key);
+			} else {
+				const { warning } = await api.stopAutomation(id);
+				if (warning) setActionWarning(warning);
+			}
+		},
+		async resume(session, cwd) {
+			const id = runId(session.path);
+			openRuntime(
+				id === undefined
+					? await api.resumeInventorySetup(session.id, cwd)
+					: await api.resumeSavedAutomationSetup(id, cwd),
+			);
+		},
+		async remove(session) {
+			const id = runId(session.path);
+			if (id === undefined) await api.deleteInventorySetup(session.id);
+			else await api.deleteAutomation(id);
+		},
+		async rename(session, name) {
+			const id = runId(session.path);
+			if (id === undefined) await api.renameInventorySetup(session.id, name);
+			else await api.renameAutomation(id, name);
+		},
+		resumeLabel: () => "resume setup",
+		deleteText: (session) =>
+			runId(session.path) === undefined
+				? "Delete this saved setup conversation?"
+				: `Delete “${session.name}” and its saved history? The work it produced is not changed.`,
+		liveDetails(runtime) {
+			const id = runId(runtime.key);
+			if (id === undefined) return;
+			return (
+				<Show when={runs().get(id)}>
+					{(run) => (
+						<RunDetails run={run()} now={now()}>
+							<RunAction
+								label="Resume setup"
+								busyLabel="Opening setup…"
+								action={async () => openRuntime(await api.resumeSavedAutomationSetup(id))}
+								onError={setActionError}
+							/>
+						</RunDetails>
+					)}
 				</Show>
-				<Show
-					when={loaded()}
-					fallback={<p class="muted">{inventoryError() ? "Inventory unavailable." : "Loading automations…"}</p>}
-				>
-					<Show when={setups.length > 0}>
-						<section class="live-sessions" aria-label="Setup chats">
-							<h2>Setup chats</h2>
-							<div class="session-grid">
-								<For each={setups}>
-									{(setup) => {
-										const tone = () =>
-											setup.error
-												? "error"
-												: setup.needsAttention
-													? "attention"
-													: setup.state.isStreaming || setup.state.isRetrying || setup.state.isCompacting
-														? "running"
-														: "idle";
-										return (
-											<FleetCard status={tone()}>
-												<div class="session-title">
-													<span class="name">{setup.state.sessionName ?? "Automation setup"}</span>
-													<StatusChip status={tone()} />
-												</div>
-												<span class="session-project" title={setup.cwd}>
-													{setup.cwd}
-												</span>
-												<div class="session-actions">
-													<a
-														class="btn btn-small"
-														href={routeToHash({
-															screen: "session",
-															key: setup.key,
-															automationSetup: true,
-														})}
-													>
-														Open setup chat
-													</a>
-												</div>
-											</FleetCard>
-										);
-									}}
-								</For>
-							</div>
-						</section>
-					</Show>
-					<section class="live-sessions" aria-label="Running automations">
-						<h2>Running automations</h2>
-						<div class="session-grid">
-							<For each={live()} fallback={<p class="muted">No running automations.</p>}>
-								{(run) => entry(run)}
-							</For>
-						</div>
-					</section>
-					<section class="past-sessions" aria-label="Past automations">
-						<h2>Past automations</h2>
-						<Show when={past().size} fallback={<p class="muted">No past automations.</p>}>
-							<table class="fleet-session-table automation-history">
-								<caption class="fleet-visually-hidden">Past automations grouped by project</caption>
-								<thead>
-									<tr>
-										<th scope="col">Job</th>
-										<th scope="col" class="fleet-static-heading">
-											Status
-										</th>
-										<th scope="col" class="fleet-static-heading">
-											Actions
-										</th>
-									</tr>
-								</thead>
-								<For each={[...past().keys()]}>
-									{(cwd) => (
-										<tbody class="project-group">
-											<tr class="fleet-project-row">
-												<th scope="rowgroup" colSpan={3}>
-													<div class="group-head">
-														<h3>{cwd}</h3>
-													</div>
-												</th>
-											</tr>
-											<For each={past().get(cwd)}>{(run) => entry(run, true)}</For>
-										</tbody>
-									)}
-								</For>
-							</table>
-						</Show>
-					</section>
+			);
+		},
+		savedDetails(session) {
+			const id = runId(session.path);
+			if (id === undefined) return;
+			return (
+				<Show when={runs().get(id)}>
+					{(run) => (
+						<details>
+							<summary class="btn btn-small">Run details · {run().status}</summary>
+							<RunDetails run={run()} now={now()} />
+						</details>
+					)}
 				</Show>
-			</main>
-		</div>
-	);
+			);
+		},
+		savedActions(session) {
+			const id = runId(session.path);
+			if (id === undefined) return;
+			return (
+				<RunAction
+					label="Relaunch"
+					busyLabel="Relaunching…"
+					primary
+					action={async () => {
+						await api.relaunchAutomation(id);
+						await refresh();
+					}}
+					onError={setActionError}
+				/>
+			);
+		},
+	};
+	return <FleetScreen store={props.store} inventory={inventory} />;
 }
 
 /** A saved record never attaches to a runtime, even when its run is still active. */

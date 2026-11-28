@@ -1,11 +1,13 @@
 import type { RpcEvent } from "@dreb/coding-agent/rpc";
 import type { AutomationRun } from "../../src/shared/automation.js";
+import type { RuntimeInfoDto, SessionInfoDto } from "../../src/shared/protocol.js";
 import { FIXTURE_PROJECTS, type LiveRuntimeScenario, NOW_MS } from "./scenario.js";
 import type { AssistantMessage } from "./session-builder.js";
 
-/** Persist finished runs only: no running orchestrator, discovery or host session files. */
+const model = { provider: "fixture", model: "offline", tools: [] };
+
+/** Persist finished runs only; the server intentionally interrupts active history on startup. */
 export function automationHistory(setupFile: string): Array<AutomationRun & { owner: "local" }> {
-	const model = { provider: "fixture", model: "offline", tools: [] };
 	return [
 		{
 			owner: "local",
@@ -65,6 +67,103 @@ export function automationHistory(setupFile: string): Array<AutomationRun & { ow
 			report: "Interrupted by dashboard restart. Remaining work is unknown.",
 		},
 	];
+}
+
+const LIVE_SETUP: SessionInfoDto = {
+	path: "/screenshot-fixture/automations/firing-log-setup.jsonl",
+	id: "firing-log-setup",
+	cwd: FIXTURE_PROJECTS.kiln,
+	name: "Plan a firing log export",
+	created: new Date(NOW_MS - 300_000).toISOString(),
+	modified: new Date(NOW_MS - 55_000).toISOString(),
+	firstMessage: "Help me plan a weekly firing log export.",
+	messageCount: 2,
+};
+
+const CLOSED_SETUP: SessionInfoDto = {
+	path: "/screenshot-fixture/automations/tide-alert-setup.jsonl",
+	id: "tide-alert-setup",
+	cwd: FIXTURE_PROJECTS.tidewatch,
+	name: "Plan offline tide alerts",
+	created: new Date(NOW_MS - 840_000).toISOString(),
+	modified: new Date(NOW_MS - 90_000).toISOString(),
+	firstMessage: "Plan tide alerts that work without a network connection.",
+	messageCount: 4,
+};
+
+/** Display-only additions to the real inventory response, backed by the Fleet runtime projections. */
+export function automationShowcase(
+	setupFile: string,
+	working: RuntimeInfoDto,
+	reviewing: RuntimeInfoDto,
+	idle: RuntimeInfoDto,
+) {
+	const activeRuns: AutomationRun[] = [
+		{
+			id: "refresh-station-cache",
+			draft: {
+				name: "Refresh the offline station cache",
+				cwd: working.cwd,
+				instructions: "Refresh and verify the cached station data",
+				orchestrator: model,
+				guard: model,
+			},
+			status: "working",
+			startedAt: Date.parse(working.createdAt),
+			compactions: 0,
+			decisions: [],
+			setupFile,
+			workFile: working.state.sessionFile,
+			guardFiles: [],
+		},
+		{
+			id: "review-recipe-import",
+			draft: {
+				name: "Audit the recipe import",
+				cwd: reviewing.cwd,
+				instructions: "Check imported recipes for duplicates and missing ingredients",
+				orchestrator: model,
+				guard: model,
+			},
+			status: "reviewing",
+			startedAt: Date.parse(reviewing.createdAt),
+			compactions: 1,
+			decisions: [],
+			setupFile,
+			guardFiles: reviewing.state.sessionFile ? [reviewing.state.sessionFile] : [],
+		},
+	];
+	const setup: RuntimeInfoDto = {
+		key: LIVE_SETUP.id,
+		cwd: LIVE_SETUP.cwd,
+		createdAt: LIVE_SETUP.created,
+		lastActivity: LIVE_SETUP.modified,
+		needsAttention: false,
+		backgroundAgents: [],
+		lastAssistantText: "Which fields should the weekly export include?",
+		state: {
+			...idle.state,
+			isStreaming: false,
+			tasks: [],
+			sessionFile: LIVE_SETUP.path,
+			sessionId: LIVE_SETUP.id,
+			sessionName: LIVE_SETUP.name,
+			messageCount: LIVE_SETUP.messageCount ?? 0,
+		},
+	};
+	return {
+		runs: activeRuns,
+		runSessions: {
+			"refresh-station-cache": { ...working, lastAssistantText: "Verifying the cache against the station index." },
+			"review-recipe-import": {
+				...reviewing,
+				lastAssistantText: "One duplicate needs a decision before review can finish.",
+			},
+		} satisfies Record<string, RuntimeInfoDto>,
+		setups: [setup],
+		// The live setup is also on disk, but must only appear once in the grid.
+		diskSetups: [LIVE_SETUP, CLOSED_SETUP],
+	};
 }
 
 /** The browser test releases each SSE update only after observing the preceding frame. */

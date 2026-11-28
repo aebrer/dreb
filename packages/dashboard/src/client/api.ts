@@ -133,15 +133,24 @@ export const api = {
 	automations: (signal?: AbortSignal) =>
 		request<{
 			runs: AutomationRun[];
-			setups?: import("../shared/protocol.js").FleetRuntimeSnapshotDto[];
+			setups?: RuntimeInfoDto[];
+			diskSetups?: import("../shared/protocol.js").SessionInfoDto[];
+			runSessions?: Record<string, RuntimeInfoDto>;
 			historyIssue?: string;
 			saveIssue?: string;
 		}>("/api/automations", { signal }),
 	resumeAutomationSetup: (key: string, cwd?: string) =>
 		request<RuntimeInfoDto>(`/api/automations/setup/${encodeURIComponent(key)}/resume`, json({ cwd })),
-	setupAutomation: () => request<RuntimeInfoDto>("/api/automations/setup", json({})),
-	resumeSavedAutomationSetup: (id: string) =>
-		request<RuntimeInfoDto>(`/api/automations/${encodeURIComponent(id)}/resume-setup`, json({})),
+	setupAutomation: (cwd: string, firstPrompt?: string) =>
+		request<RuntimeInfoDto>("/api/automations/setup", json({ cwd, firstPrompt })),
+	resumeInventorySetup: (id: string, cwd: string) =>
+		request<RuntimeInfoDto>(`/api/automations/setup/${encodeURIComponent(id)}/open`, json({ cwd })),
+	renameInventorySetup: (id: string, name: string) =>
+		request<{ ok: true }>(`/api/automations/setup/${encodeURIComponent(id)}`, jsonWithMethod("PATCH", { name })),
+	deleteInventorySetup: (id: string) =>
+		request<{ ok: true }>(`/api/automations/setup/${encodeURIComponent(id)}`, { method: "DELETE" }),
+	resumeSavedAutomationSetup: (id: string, cwd?: string) =>
+		request<RuntimeInfoDto>(`/api/automations/${encodeURIComponent(id)}/resume-setup`, json({ cwd })),
 	stopAutomation: (id: string) =>
 		request<{ ok: true; warning?: string }>(`/api/automations/${encodeURIComponent(id)}/stop`, json({})),
 	relaunchAutomation: (id: string) =>

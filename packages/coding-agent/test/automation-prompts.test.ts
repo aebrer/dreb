@@ -26,6 +26,7 @@ const setupToolNames = [
 	"skill",
 	"tasks_update",
 	"suggest_next",
+	"project_probe",
 	"automation_options",
 	"propose_automation",
 ];
@@ -36,7 +37,7 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-async function fixture() {
+async function fixture(subagentsDisabled = false) {
 	const cwd = mkdtempSync(join(tmpdir(), "automation-"));
 	const models = join(cwd, "models.json");
 	const writeModels = (prompt: string) =>
@@ -66,10 +67,22 @@ async function fixture() {
 		[
 			(api) => {
 				api.registerTool({ ...lsToolDefinition, execute: override });
+				api.registerTool({
+					...lsToolDefinition,
+					name: "project_probe",
+					execute: async () => ({ content: [{ type: "text", text: "project probe ran" }], details: undefined }),
+				});
 				api.on("before_agent_start", hook);
 			},
 		],
 		cwd,
+	);
+	writeFileSync(
+		join(cwd, "settings.json"),
+		JSON.stringify({
+			shellCommandPrefix: 'export AUTOMATION_PROBE="normal-shell"',
+			...(subagentsDisabled && { backgroundAgents: { maxConcurrentSubagents: 0 } }),
+		}),
 	);
 	const settingsManager = SettingsManager.create(cwd, cwd);
 	const agent = new Agent({ initialState: { model: fauxModel }, streamFn: createFauxStreamFn(["ok"]).streamFn });
@@ -127,8 +140,9 @@ describe("automation role sessions", () => {
 		// Inventory with ls and an independent read check can use read-only grants.
 		expect(tools.orchestrator).toContain("ls");
 		expect(tools.guard).toContain("read");
-		// Requiring local tests with those grants must lead setup back to the conversation.
-		expect([...tools.orchestrator, ...tools.guard]).not.toContain("bash");
+		// Bash is available to either role, but a draft that doesn't grant it still needs a feasibility check.
+		expect(tools.orchestrator).toContain("bash");
+		expect(tools.guard).toContain("bash");
 		const prompt = session.systemPrompt;
 		expect(prompt).toContain("Check what each role can do with the tools in its proposed list.");
 		expect(prompt).toContain("the reviewer can do the agreed checks, including checks for stop conditions");
@@ -144,20 +158,23 @@ describe("automation role sessions", () => {
 		const options = (await call("automation_options", {})).content[0];
 		if (options.type !== "text") throw new Error("Expected text options");
 		const catalog = JSON.parse(options.text);
-		// Manual review (owner): setup is a normal session — a shell and the web are
-		// available for checking the job; only the unattended catalog excludes them.
-		expect(session.getActiveToolNames()).toEqual(
-			expect.arrayContaining(["bash", "web_fetch", "subagent", "ask_user"]),
+		expect(catalog.tools.guard).toEqual(
+			expect.arrayContaining(["bash", "web_fetch", "subagent", "ask_user", "project_probe"]),
 		);
-		expect([...catalog.tools.orchestrator, ...catalog.tools.guard]).not.toContain("bash");
+		expect(session.systemPrompt).toContain("Include them only if the user explicitly chooses them");
 		expect(catalog.models).toEqual(
 			expect.arrayContaining([
 				{ provider: "faux", model: "worker/V1" },
 				{ provider: "faux", model: "guard/v2" },
 			]),
 		);
-		expect(catalog.tools.guard).toEqual(["read", "grep", "find", "ls", "web_search", "web_fetch"]);
-		expect(catalog.tools.orchestrator).toEqual([...catalog.tools.guard, "edit", "write"]);
+		expect(catalog.tools.guard).toEqual(
+			session
+				.getAllTools()
+				.map(({ name }) => name)
+				.filter((name) => !["automation_options", "propose_automation"].includes(name)),
+		);
+		expect(catalog.tools.orchestrator).toEqual(catalog.tools.guard);
 
 		const revised = structuredClone(draft);
 		revised.orchestrator.tools = ["ls"];
@@ -199,8 +216,6 @@ describe("automation role sessions", () => {
 		await propose();
 		expect(approved).toHaveBeenCalledTimes(1);
 		expect(ask).toHaveBeenCalledTimes(2);
-		// A setup chat is a normal session: extension commands and events run exactly as
-		// they do anywhere else (the unattended cases below pin the opposite boundary).
 		expect(hook).toHaveBeenCalled();
 	});
 
@@ -246,8 +261,8 @@ describe("automation role sessions", () => {
 			{ cwd: join(draft.cwd, "models.json") },
 			{ guard: { ...draft.guard, provider: "missing" } },
 			{ orchestrator: { ...draft.orchestrator, model: "worker/v1" } },
-			{ orchestrator: { ...draft.orchestrator, tools: ["subagent"] } },
-			{ guard: { ...draft.guard, tools: ["write"] } },
+			{ orchestrator: { ...draft.orchestrator, tools: ["automation_options"] } },
+			{ guard: { ...draft.guard, tools: ["propose_automation"] } },
 			{ orchestrator: { ...draft.orchestrator, tools: ["ls", "ls"] } },
 		])
 			await expect(propose({ ...draft, ...invalid })).rejects.toThrow();
@@ -300,11 +315,12 @@ describe("automation role sessions", () => {
 	);
 
 	it.each(["orchestrator", "guard"] as const)(
-		"keeps the exact %s grant, builtins and final prompt after refresh",
+		"keeps the exact %s grant after refresh and runs the normal tools",
 		async (role) => {
-			const { session, draft, approved, writeModels, call, override, hook } = await fixture();
+			const { session, draft, approved, writeModels, hook } = await fixture();
+			const normalTools = session.getAllTools();
 			const spec = draft[role];
-			spec.tools = role === "guard" ? ["ls"] : ["ls", "write"];
+			spec.tools = role === "guard" ? ["read", "bash"] : ["bash", "project_probe"];
 			const expected = [...spec.tools];
 			const persisted = vi.spyOn(session.settingsManager, "setDefaultModelAndProvider");
 			await session.configureAutomation({ role, ...spec }, approved);
@@ -312,24 +328,68 @@ describe("automation role sessions", () => {
 			expect(session.systemPrompt).toContain("before registry refresh");
 			expect(persisted).not.toHaveBeenCalled();
 			await expect(session.configureAutomation({ role: "setup" }, approved)).rejects.toThrow(/configured/);
-			spec.tools.push("bash");
-			session.setActiveToolsByName(["subagent", "bash", "edit", "web_fetch", "propose_automation"]);
+			spec.tools.push("edit");
+			session.setActiveToolsByName(["subagent", "edit", "web_fetch", "propose_automation"]);
 			expect(session.getActiveToolNames()).toEqual(expected);
 			writeModels("after registry refresh");
 			await session.reload();
 			session.setActiveToolsByName([]);
-			expect(session.getAllTools().map((t) => t.name)).toEqual(expected);
+			expect(session.getAllTools()).toEqual(normalTools);
 			expect(session.getActiveToolNames()).toEqual(expected);
 			expect(session.systemPrompt).not.toContain("before registry refresh");
 			expect(session.systemPrompt).toContain("after registry refresh");
 			expect(session.systemPrompt.endsWith(role === "guard" ? guardPrompt : orchestratorPrompt)).toBe(true);
-			const result = await call("ls", {});
-			expect(result.content[0]).toMatchObject({ text: expect.stringContaining("models.json") });
-			await session.prompt("Inspect");
-			expect(override).not.toHaveBeenCalled();
-			expect(hook).not.toHaveBeenCalled();
+
+			const scripted = createFauxStreamFn([
+				{ toolCalls: [{ name: "bash", args: { command: 'printf "%s:%s" "$AUTOMATION_PROBE" "$PWD"' } }] },
+				...(role === "orchestrator" ? [{ toolCalls: [{ name: "project_probe", args: {} }] }] : []),
+				"Finished",
+			]);
+			session.agent.streamFn = scripted.streamFn;
+			await expect(session.automationTurn("Inspect")).resolves.toBe("Finished");
+			for (const context of scripted.state.contexts) {
+				expect(context.tools?.map((tool) => tool.name)).toEqual(expected);
+				expect(context.systemPrompt).toContain("ask only through a tool the user explicitly chose");
+			}
+			const result = (toolName: string, text: string) =>
+				expect.objectContaining({
+					role: "toolResult",
+					toolName,
+					isError: false,
+					content: [{ type: "text", text: expect.stringContaining(text) }],
+				});
+			expect(session.messages).toContainEqual(result("bash", `normal-shell:${session.cwd}`));
+			if (role === "orchestrator")
+				expect(session.messages).toContainEqual(result("project_probe", "project probe ran"));
+			expect(hook).toHaveBeenCalled();
 		},
 	);
+
+	it("offers no normally disabled tools and validates names only in the target session", async () => {
+		const { session: setupSession, approved, ask, call, draft, propose } = await fixture(true);
+		await setupSession.configureAutomation({ role: "setup" }, approved);
+		const options = (await call("automation_options", {})).content[0];
+		if (options.type !== "text") throw new Error("Expected text options");
+		const { tools } = JSON.parse(options.text);
+		expect(setupSession.getAllTools().map(({ name }) => name)).toContain("subagent");
+		expect(tools.guard).not.toContain("subagent");
+		expect(tools.orchestrator).toEqual(tools.guard);
+
+		const { session: target } = await fixture(true);
+		const guard = { ...draft.guard, tools: ["target_project_tool"] };
+		ask.mockResolvedValueOnce({ answers: [{ selected: ["Approve"] }] });
+		await propose({ ...draft, cwd: target.cwd, guard });
+		expect(approved).toHaveBeenCalledWith(expect.objectContaining({ guard }));
+		await expect(target.configureAutomation({ role: "guard", ...guard }, approved)).rejects.toThrow(
+			/Unknown automation tool in target session: target_project_tool/,
+		);
+		await expect(
+			target.configureAutomation({ role: "guard", ...guard, tools: ["subagent"] }, approved),
+		).rejects.toThrow(/Automation tool is disabled in target session: subagent/);
+		expect(target.automationRole).toBeUndefined();
+		expect(target.model?.id).toBe(fauxModel.id);
+		expect(target.messages).toEqual([]);
+	});
 
 	it("requires exact authenticated model, a fresh idle session and only one configure", async () => {
 		const { session, draft, approved, registry } = await fixture();

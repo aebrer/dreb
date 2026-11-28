@@ -244,7 +244,7 @@ describe("RuntimePool", () => {
 		expect(pool.list()).toHaveLength(2);
 	});
 
-	it("gives setup runtimes normal session args and keeps unattended children extension-free", async () => {
+	it("gives setup, worker, and guard runtimes normal session args with isolated transcripts", async () => {
 		const argsOf: string[][] = [];
 		const pool = new RuntimePool({
 			cliPath: "/fake/cli.js",
@@ -256,23 +256,15 @@ describe("RuntimePool", () => {
 				return client;
 			},
 		});
-		await pool.create("/tmp/setup", undefined, {
-			sessionDir: "/tmp/automation-sessions",
-			owner: "owner-1",
-		});
-		await pool.startAutomationChild(
-			"/tmp/work",
-			"orchestrator",
-			{ provider: "p", model: "m", tools: ["ls"] },
-			"/tmp/automation-sessions",
-		);
+		const sessionDir = "/tmp/automation-sessions";
+		await pool.create("/tmp");
+		await pool.create("/tmp/setup", undefined, { sessionDir, owner: "owner-1" });
+		const spec = { provider: "p", model: "m", tools: ["ls"] };
+		await pool.startAutomationChild("/tmp/work", "orchestrator", spec, sessionDir);
+		await pool.startAutomationChild("/tmp/work", "guard", spec, sessionDir);
 
-		// Setup is a normal session: no extension flag, transcript isolated by --session-dir.
-		expect(argsOf[0]).toContain("--session-dir");
-		expect(argsOf[0]).not.toContain("--no-extensions");
-		// Unattended children stay extension-free and transcript-isolated.
-		expect(argsOf[1]).toContain("--no-extensions");
-		expect(argsOf[1]).toContain("--session-dir");
+		const automationArgs = [...argsOf[0], "--session-dir", sessionDir];
+		expect(argsOf.slice(1)).toEqual([automationArgs, automationArgs, automationArgs]);
 		await pool.stopAll();
 	});
 

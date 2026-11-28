@@ -58,7 +58,23 @@ Screenshots of each screen are in the [dreb README](https://github.com/aebrer/dr
   activity/subagent text, and past-session labels wrap within cards or rows
   rather than spilling off-screen. Accessible table headings, keyboard sorting
   buttons, and 44px touch targets are preserved. `+ new session` anywhere.
-- **[Automate](../coding-agent/docs/dashboard.md#automate)** — choose **New automation** to open a setup chat in the usual Session view. It starts in the host user's home directory (or global [`automationSetupDir`](../coding-agent/docs/settings.md#automation)), without a folder picker. Agree on the job's name, work directory, instructions, and separate models and tools for the orchestrator and guard. Choose **Approve** on the full draft to run it (which closes the setup chat) or **Request changes** to revise it. Running jobs have cards and can be stopped or read while replies are still arriving. Past runs use compact rows grouped by project. Open the final report directly or choose **Details** to read transcripts or relaunch, rename, or delete a run. A dashboard restart marks active runs interrupted and reports last-known unfinished work; it does not replay them.
+- **[Automate](../coding-agent/docs/dashboard.md#automate)** — reuses Fleet's
+  counts, search, filters, sorting, live cards, and expandable project groups
+  with familiar actions, but keeps setups and runs out of Fleet. **New automation**
+  uses Fleet's new-session picker: enter a project path, select a recent project,
+  or use the group's **+ new** to prefill the path. The first prompt is optional.
+  Starting setup leaves you on Automate; open its live card to chat. It uses the
+  selected project's normal settings, context, extensions, and tools, plus the
+  setup instructions and draft tools. Closed setups are saved automatically and
+  can be resumed from history, even after a restart and even if they never launched
+  a run. In chat, choose the exact model and tool list for each role from the
+  job project's normal registry. **Request changes** lets you revise the lists;
+  only **Approve** on the full draft starts the run and closes setup. If an
+  approved tool needs a live answer, use the usual Session attention flow.
+  Stop a live run or open its transcripts and decision history; for saved runs,
+  open the final report, relaunch, rename, or delete. A dashboard restart marks
+  active runs interrupted and reports last-known unfinished work; it does not
+  replay them.
 - **Session view** — full chat parity: markdown streaming transcript, tool
   cards with sanitized inline PNG/JPEG/GIF/WebP result images, thinking blocks,
   inline provider/API failures with partial output preserved, compaction summaries,

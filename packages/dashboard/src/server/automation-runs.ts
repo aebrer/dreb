@@ -13,11 +13,13 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { RpcSessionState } from "@dreb/coding-agent/rpc";
 import type { AutomationDraft, AutomationRun } from "../shared/automation.js";
+import type { RuntimeInfoDto } from "../shared/protocol.js";
 
 type StoredRun = AutomationRun & { owner: string };
 type Role = "orchestrator" | "guard";
 interface Child {
 	file: string;
+	describe?(): Promise<RuntimeInfoDto>;
 	streamMessage?(): Promise<RpcSessionState["streamMessage"]>;
 	turn(message: string, feedback?: boolean): Promise<string>;
 	close(): Promise<void>;
@@ -27,7 +29,7 @@ interface Options {
 	now?: () => number;
 	/** Routes operator-visible warnings through the caller's logger; defaults to console.warn. */
 	warn?(message: string): void;
-	start(cwd: string, role: Role, spec: AutomationDraft["guard"]): Promise<Child>;
+	start(cwd: string, role: Role, spec: AutomationDraft["guard"], owner: string): Promise<Child>;
 }
 interface LiveRun {
 	run: StoredRun;
@@ -358,6 +360,30 @@ export class AutomationRuns {
 		return run?.owner === owner ? snapshot(run) : undefined;
 	}
 
+	async activeSessions(owner: string): Promise<Record<string, RuntimeInfoDto>> {
+		const rows = await Promise.all(
+			[...this.live.values()]
+				.filter(({ run }) => run.owner === owner)
+				.map(async (live) => {
+					const children = [...live.children];
+					if (live.run.status === "reviewing") children.reverse();
+					const states = await Promise.all(
+						children.map(async (child) => {
+							try {
+								return await child.describe?.();
+							} catch (err) {
+								if (this.current(live) && live.children.has(child)) throw err;
+								return undefined;
+							}
+						}),
+					);
+					const state = states.find((item) => item?.needsAttention) ?? states.find(Boolean);
+					return this.current(live) && state ? [[live.run.id, state] as const] : [];
+				}),
+		);
+		return Object.fromEntries(rows.flat());
+	}
+
 	async streamMessage(owner: string, id: string, file: string): Promise<RpcSessionState["streamMessage"]> {
 		const live = this.live.get(id);
 		if (!live || live.run.owner !== owner) return undefined;
@@ -474,7 +500,7 @@ export class AutomationRuns {
 	private acquire(live: LiveRun, role: Role): Promise<Child | undefined> {
 		const { draft } = live.run;
 		return this.track(
-			this.options.start(draft.cwd, role, structuredClone(draft[role])).then(async (child) => {
+			this.options.start(draft.cwd, role, structuredClone(draft[role]), live.run.owner).then(async (child) => {
 				if (!this.current(live)) {
 					await child.close();
 					return undefined;
@@ -519,6 +545,9 @@ export class AutomationRuns {
 		this.persist("the work transcript reference");
 		let feedback: string | undefined;
 		const counts = new Map<string, number>();
+		// Validate both project registries before the first worker turn can make changes.
+		let firstGuard = await this.acquire(live, "guard");
+		if (!firstGuard) return;
 		while (this.current(live)) {
 			const evidence = await this.turn(
 				live,
@@ -531,7 +560,8 @@ export class AutomationRuns {
 			live.lastEvidence = evidence;
 			run.status = "reviewing";
 			this.persist("the start of a guard review");
-			const guard = await this.acquire(live, "guard");
+			const guard = firstGuard ?? (await this.acquire(live, "guard"));
+			firstGuard = undefined;
 			if (!this.current(live) || !guard) return;
 			run.guardFiles.push(guard.file);
 			this.persist("a guard transcript reference");

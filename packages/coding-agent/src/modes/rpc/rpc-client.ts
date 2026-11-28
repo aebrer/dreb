@@ -357,7 +357,7 @@ export class RpcClient {
 	}
 
 	async configureAutomation(options: ConfigureAutomationOptions): Promise<void> {
-		await this.send({ type: "configure_automation", options });
+		this.getData(await this.send({ type: "configure_automation", options }));
 	}
 
 	/** Run one automation turn and return the settled assistant text. */

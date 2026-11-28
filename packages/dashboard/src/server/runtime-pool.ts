@@ -41,7 +41,7 @@ function formatRpcExit(info: RpcExitInfo): string {
 		: `RPC process exited (code ${info.code}, signal ${info.signal})`;
 }
 
-export type RuntimeEventListener = (key: string, event: Record<string, unknown>) => void;
+export type RuntimeEventListener = (key: string, event: Record<string, unknown>, owner?: string) => void;
 
 /** Listener for coalesced, synchronous fleet runtime snapshots. */
 export type FleetSnapshotListener = (event: FleetSnapshotEventDto) => void;
@@ -60,6 +60,7 @@ export interface RuntimeHandle {
 	key: string;
 	/** Interactive setup belongs to Automate, not the ordinary Fleet inventory. */
 	automationOwner?: string;
+	automationRole?: "orchestrator" | "guard";
 	cwd: string;
 	client: RpcClient;
 	/** Session start time (ms epoch) — stable tiebreak for deterministic fleet ordering. */
@@ -381,30 +382,31 @@ export class RuntimePool {
 		this.fleetSnapshotTimer.unref?.();
 	}
 
-	/** Unattended children are owned by the review loop, never Fleet-editable runtimes. */
+	/** Use the same runtime and event path as Fleet, scoped to the automation owner. */
 	async startAutomationChild(
 		cwd: string,
 		role: "orchestrator" | "guard",
 		spec: import("@dreb/coding-agent/rpc").AutomationDraft["guard"],
 		sessionDir?: string,
+		owner = "local",
 	) {
-		if (this.closing) throw new Error("Runtime pool is closing");
-		const args = ["--ui", "dashboard", ...this.baseArgs, "--no-extensions"];
-		if (sessionDir) args.push("--session-dir", sessionDir);
-		const client = this.clientFactory({ cliPath: this.cliPath, cwd, args });
+		const handle = await this.create(cwd, undefined, { sessionDir, owner, role });
+		const { client, key } = handle;
 		try {
-			await client.start();
 			await client.configureAutomation({ ...spec, role });
 			const { sessionFile: file } = await client.getState();
 			if (!file) throw new Error("Automation requires a saved session");
 			return {
 				file,
+				describe: () => this.describe(handle),
 				streamMessage: async () => (await client.getState(true)).streamMessage,
 				turn: (message: string, feedback?: boolean) => client.automationTurn(message, feedback),
-				close: () => client.stop(),
+				close: async () => {
+					await this.stop(key);
+				},
 			};
 		} catch (err) {
-			await client.stop();
+			await this.stop(key);
 			throw err;
 		}
 	}
@@ -413,16 +415,13 @@ export class RuntimePool {
 	async create(
 		cwd: string,
 		sessionPath?: string,
-		automation?: { sessionDir?: string; owner: string },
+		automation?: { sessionDir?: string; owner: string; role?: "orchestrator" | "guard" },
 	): Promise<RuntimeHandle> {
 		if (this.closing) throw new Error("Runtime pool is closing");
 		const key = randomBytes(6).toString("hex");
 		const args = ["--ui", "dashboard", ...this.baseArgs];
 		if (automation) {
-			// Setup sessions keep the same tools as any other session (extensions
-			// included); the flag isolates only their saved transcripts from the normal
-			// session inventory. Unattended children stay extension-free in
-			// startAutomationChild.
+			// Automation keeps ordinary runtime settings and tools. Only transcript storage differs.
 			if (automation.sessionDir) args.push("--session-dir", automation.sessionDir);
 		}
 		if (sessionPath) args.push("--session", sessionPath);
@@ -436,6 +435,7 @@ export class RuntimePool {
 			attention: new Map(),
 			settingsRevision: 0,
 			automationOwner: automation?.owner,
+			automationRole: automation?.role,
 			sessionFileFallback: sessionPath,
 			backgroundAgents: new Map(),
 		};
@@ -687,7 +687,8 @@ export class RuntimePool {
 
 		for (const listener of this.listeners) {
 			try {
-				listener(handle.key, event);
+				if (handle.automationOwner) listener(handle.key, event, handle.automationOwner);
+				else listener(handle.key, event);
 			} catch {
 				// A broken SSE subscriber must not break event distribution.
 			}

@@ -226,15 +226,17 @@ describe("SessionManager.renameSession", () => {
 		expect(readFileSync(textPath, "utf8")).toBe("keep\n");
 	});
 
-	it("fails loudly when the name cannot be persisted (no assistant reply)", async () => {
+	it("renames an already saved session that has no assistant reply yet", async () => {
 		const { path } = await writeSession("header-only.jsonl", [header()]);
-		const before = readFileSync(path, "utf8");
 
-		const result = SessionManager.renameSession(path, "Unsaved");
-
-		expect(result.ok).toBe(false);
-		if (!result.ok) expect(result.error).toContain("Session name was not saved");
-		expect(readFileSync(path, "utf8")).toBe(before);
+		expect(SessionManager.renameSession(path, "Saved setup").ok).toBe(true);
+		const entries = readFileSync(path, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		expect(entries).toHaveLength(2);
+		expect(entries[0]).toMatchObject({ type: "session" });
+		expect(entries[1]).toMatchObject({ type: "session_info", name: "Saved setup" });
 	});
 
 	it("keeps an unterminated last record intact and readable", async () => {

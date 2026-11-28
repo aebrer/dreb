@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { type IncomingMessage, request, type Server, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
@@ -36,6 +37,7 @@ afterEach(async () => {
 interface TestServerOptions {
 	auth?: DashboardAuth;
 	automationHistoryFile?: string;
+	automationSessionDir?: string;
 	listAllSessions?: () => Promise<DashboardSessionInfoSource[]>;
 	deleteSession?: (path: string) => Promise<unknown>;
 	renameSession?: (path: string, name: string) => Promise<unknown>;
@@ -139,6 +141,7 @@ async function startServer(options: TestServerOptions = {}) {
 	const app = createDashboardServer({
 		auth: options.auth ?? new DashboardAuth(),
 		automationHistoryFile: options.automationHistoryFile,
+		automationSessionDir: options.automationSessionDir,
 		pool,
 		listAllSessions: options.listAllSessions ?? (async () => []),
 		deleteSession: options.deleteSession ?? (async () => ({ method: "trash" })),
@@ -388,7 +391,12 @@ describe("closed automation setup resume", () => {
 	async function fixture() {
 		const dir = await createTempProject();
 		const auth = new DashboardAuth();
-		const { base, pool, clients } = await startServer({ auth });
+		const automationSessionDir = join(dir, "automation-sessions");
+		const { base, pool, clients } = await startServer({ auth, automationSessionDir });
+		const setupOptions = {
+			owner: "local",
+			sessionDir: join(automationSessionDir, "setups", createHash("sha256").update("local").digest("hex")),
+		};
 		const create = pool.create.bind(pool);
 		const spawn = vi.spyOn(pool, "create").mockImplementation(async (cwd, path, automation) => {
 			const handle = await create(cwd, path, automation);
@@ -414,14 +422,14 @@ describe("closed automation setup resume", () => {
 		const resume = (key: string, body = {}) => post(`/api/automations/setup/${key}/resume`, body);
 		const stop = async (key: string) =>
 			expect((await fetch(`${base}/api/runtimes/${key}`, { method: "DELETE" })).status).toBe(200);
-		const created = await post("/api/automations/setup", {});
+		const created = await post("/api/automations/setup", { cwd: dir });
 		expect(created.status).toBe(201);
 		const {
 			key,
 			state: { sessionFile: file },
 		} = (await created.json()) as RuntimeInfoDto;
 		if (!file) throw new Error("Missing setup path");
-		return { dir, auth, base, pool, spawn, clients, resume, stop, key, file };
+		return { dir, auth, base, pool, spawn, clients, resume, stop, key, file, setupOptions };
 	}
 
 	it("only accepts a stopped setup from its owner, with no client-selected source file", async () => {
@@ -442,7 +450,7 @@ describe("closed automation setup resume", () => {
 	});
 
 	it("serializes resume, cleans up a failed configuration and allows retry of an unwritten setup", async () => {
-		const { dir, pool, clients, spawn, resume, stop, key } = await fixture();
+		const { dir, pool, clients, spawn, resume, stop, key, setupOptions } = await fixture();
 		await stop(key);
 		const realCreate = spawn.getMockImplementation()!;
 		const gate = Promise.withResolvers<void>();
@@ -461,7 +469,7 @@ describe("closed automation setup resume", () => {
 		const retry = await resume(key, { cwd: dir });
 		expect(retry.status).toBe(201);
 		const reopened = (await retry.json()) as RuntimeInfoDto;
-		expect(spawn).toHaveBeenLastCalledWith(dir, undefined, { owner: "local", sessionDir: undefined });
+		expect(spawn).toHaveBeenLastCalledWith(dir, undefined, setupOptions);
 		expect(clients[2].configureAutomation).toHaveBeenCalledWith({ role: "setup" });
 		expect((await resume(key)).status).toBe(404);
 		// The new file, not the abandoned empty path, is the only valid approval source.
@@ -474,7 +482,7 @@ describe("closed automation setup resume", () => {
 	});
 
 	it("requires a genuine saved transcript and lets a resumed setup launch a fresh run", async () => {
-		const { base, dir, pool, key, file, clients, spawn, resume } = await fixture();
+		const { base, dir, pool, key, file, clients, spawn, resume, setupOptions } = await fixture();
 		const child = vi.spyOn(pool, "startAutomationChild").mockRejectedValue(new Error("offline fixture"));
 		const approval = {
 			type: "automation_approved",
@@ -494,7 +502,7 @@ describe("closed automation setup resume", () => {
 			type: "session",
 			version: 3,
 			id: "setup-1",
-			cwd: homedir(),
+			cwd: dir,
 			timestamp: new Date().toISOString(),
 		};
 		await writeFile(file, JSON.stringify(header));
@@ -509,10 +517,10 @@ describe("closed automation setup resume", () => {
 		const reopened = await resume(key);
 		expect(reopened.status).toBe(201);
 		expect(await reopened.json()).toMatchObject({
-			cwd: homedir(),
+			cwd: dir,
 			state: { sessionFile: file, sessionId: "setup-1", messageCount: 1 },
 		});
-		expect(spawn).toHaveBeenLastCalledWith(homedir(), file, { owner: "local", sessionDir: undefined });
+		expect(spawn).toHaveBeenLastCalledWith(dir, file, setupOptions);
 		expect(clients[2].configureAutomation).toHaveBeenCalledWith({ role: "setup", resumeSessionId: "setup-1" });
 		// A resumed setup is a new generation. Approving a revised draft there must launch a new
 		// run carrying that revision, not collide with the run the first generation launched.
@@ -534,16 +542,21 @@ describe("closed automation setup resume", () => {
 		const close = vi.fn(async () => {});
 		const pending = Promise.withResolvers<string>();
 		const work = vi.fn().mockResolvedValueOnce("I wrote the index.").mockReturnValue(pending.promise);
+		const describeChild = vi.fn(async () => {
+			throw new Error("This fixture does not describe live children");
+		});
 		const child = vi
 			.spyOn(pool, "startAutomationChild")
 			.mockResolvedValueOnce({
 				file: join(dir, "work.jsonl"),
+				describe: describeChild,
 				turn: work,
 				streamMessage: async () => undefined,
 				close,
 			})
 			.mockResolvedValueOnce({
 				file: join(dir, "guard.jsonl"),
+				describe: describeChild,
 				turn: async () => "Verify the index.\nCONTINUE",
 				streamMessage: async () => undefined,
 				close: async () => {},

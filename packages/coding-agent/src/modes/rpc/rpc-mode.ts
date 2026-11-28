@@ -475,7 +475,6 @@ type SettingsReader = Pick<
 	| "getSingleModelMode"
 	| "getAgentModels"
 	| "getGlobalSubagentArbiterSettings"
-	| "getGlobalAutomationSetupDir"
 	| "getTabTitleSettings"
 	| "getEnabledModels"
 	| "hasProjectEnabledModelsOverride"
@@ -513,7 +512,6 @@ type SettingsWriter = SettingsRefresher &
 		| "removeAgentModelsForAgent"
 		| "hasProjectAgentModelOverride"
 		| "setGlobalSubagentArbiterSettings"
-		| "setGlobalAutomationSetupDir"
 		| "setGlobalTabTitleSettings"
 		| "setEnabledModels"
 	>;
@@ -521,8 +519,8 @@ type SettingsWriter = SettingsRefresher &
 /**
  * Handle the `get_settings` RPC command: snapshot the persistent default settings.
  *
- * Most fields read the SettingsManager's merged (global + project) view. Context trust,
- * Dispatch Arbiter, and the Dashboard automation setup directory read global settings only.
+ * Most fields read the SettingsManager's merged (global + project) view. Context trust
+ * and Dispatch Arbiter read global settings only.
  * These seed fresh runtimes, NOT the live session state (`get_state` reports that). Extracted
  * (like {@link deleteSessionForRpc}) so it is unit-testable without a live RPC session.
  */
@@ -556,7 +554,6 @@ export function getSettingsForRpc(
 		singleModelMode: settingsManager.getSingleModelMode(),
 		agentModels: settingsManager.getAgentModels(),
 		subagentArbiter: settingsManager.getGlobalSubagentArbiterSettings(),
-		automationSetupDir: settingsManager.getGlobalAutomationSetupDir(),
 		tabTitle: settingsManager.getTabTitleSettings(),
 		enabledModels,
 		resolvedScopedModels: scopeResolution.models.map(({ model, thinkingLevel }) => ({
@@ -681,7 +678,6 @@ const SETTINGS_UPDATE_KEYS = [
 	"agentModels",
 	"enabledModels",
 	"subagentArbiter",
-	"automationSetupDir",
 	"tabTitle",
 ] as const;
 
@@ -976,11 +972,6 @@ export async function setSettingsForRpc(
 	const hasAnySetting = SETTINGS_UPDATE_KEYS.some((key) => update[key] !== undefined);
 	if (!hasAnySetting) {
 		return { ok: false, error: "set_settings requires at least one setting to change" };
-	}
-
-	const automationSetupDir = update.automationSetupDir;
-	if (automationSetupDir !== undefined && automationSetupDir !== null && typeof automationSetupDir !== "string") {
-		return { ok: false, error: "Invalid automationSetupDir: must be a string or null" };
 	}
 
 	if (update.defaultThinkingLevel !== undefined) {
@@ -1310,9 +1301,6 @@ export async function setSettingsForRpc(
 			}
 			if (update.subagentArbiter !== undefined) {
 				settingsManager.setGlobalSubagentArbiterSettings(subagentArbiter);
-			}
-			if (automationSetupDir !== undefined) {
-				settingsManager.setGlobalAutomationSetupDir(automationSetupDir ?? undefined);
 			}
 			if (tabTitle !== undefined) {
 				settingsManager.setGlobalTabTitleSettings(tabTitle);
@@ -2087,6 +2075,7 @@ export async function runRpcMode(
 				await session.configureAutomation(command.options, (draft) =>
 					output({ type: "automation_approved", draft, setupFile: session.sessionFile }),
 				);
+				if (command.options.role === "setup") session.sessionManager.persistNow();
 				return success(id, command.type);
 			}
 			case "automation_turn": {

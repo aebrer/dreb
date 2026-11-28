@@ -783,7 +783,7 @@ describe("automation inventory and saved records", () => {
 		};
 	}
 
-	it("serializes inventory polls, keeps cwd/start/id order, and groups past runs by cwd", async () => {
+	it("serializes inventory polls and keeps the shared Fleet default order", async () => {
 		vi.useFakeTimers();
 		const live = [
 			run("z", "/z", 0, "working"),
@@ -792,13 +792,16 @@ describe("automation inventory and saved records", () => {
 			run("a", "/a", 1, "working"),
 		];
 		const past = [
-			run("old-z", "/z", 0, "failed"),
-			run("old-a", "/a", 0, "interrupted"),
-			run("old-b", "/a", 1, "stopped"),
+			{ ...run("old-z", "/z", 0, "failed"), endedAt: 4 },
+			{ ...run("old-a", "/a", 1, "interrupted"), endedAt: 2 },
+			{ ...run("old-b", "/a", 0, "stopped"), endedAt: 3 },
 		];
 		const first = Promise.withResolvers<{ runs: AutomationRun[] }>();
-		const inventory = vi.mocked(api.automations).mockClear().mockReturnValueOnce(first.promise);
-		inventory.mockResolvedValueOnce({ runs: [...past, ...live].reverse().map((r) => ({ ...r, compactions: 4 })) });
+		const inventory = vi.mocked(api.automations).mockClear();
+		inventory.mockReturnValueOnce(first.promise).mockResolvedValue({
+			runs: [...past, ...live].reverse().map((r) => ({ ...r, compactions: 4 })),
+		});
+		const stop = vi.mocked(api.stopAutomation).mockClear().mockResolvedValueOnce({ ok: true });
 		const store = makeStore();
 		const { container: el, dispose } = mountDisposable(() => <AutomateScreen store={store} />);
 		try {
@@ -808,36 +811,43 @@ describe("automation inventory and saved records", () => {
 			await vi.advanceTimersByTimeAsync(0);
 			const names = (parent: ParentNode) =>
 				Array.from(parent.querySelectorAll(".session-title .name"), (e) => e.textContent);
-			const active = el.querySelector(".live-sessions")!;
-			expect(names(active)).toEqual(["a", "b", "c", "z"]);
-			expect(el.querySelector(".past-sessions article")).toBeNull();
-			expect(
+			const history = () =>
 				Array.from(el.querySelectorAll(".past-sessions tbody"), (group) => [
 					group.querySelector("h3")?.textContent,
-					Array.from(group.querySelectorAll(".automation-history-row .name"), (name) => name.textContent),
-				]),
-			).toEqual([
-				["/a", ["old-a", "old-b"]],
+					Array.from(group.querySelectorAll(".disk-row .name"), (name) => name.textContent),
+				]);
+			const active = el.querySelector(".live-sessions")!;
+			const liveOrder = ["a", "b", "c", "z"];
+			// Live cards stay in cwd/start/id order; history rows and groups are newest activity first.
+			const pastOrder = [
 				["/z", ["old-z"]],
-			]);
+				["/a", ["old-b", "old-a"]],
+			];
+			expect(names(active)).toEqual(liveOrder);
+			expect(el.querySelector(".past-sessions article")).toBeNull();
+			expect(history()).toEqual(pastOrder);
 			const card = active.querySelector("article")!;
 			expect(card.textContent).toContain("Compactions: 2 · Guard decisions: 1");
 			expect(card.textContent).toContain("Latest: continue — more evidence needed");
-			Array.from(card.querySelectorAll("button"))
-				.find((button) => button.textContent === "Stop")!
-				.click();
-			expect(api.stopAutomation).toHaveBeenCalledWith("a");
 			await vi.advanceTimersToNextTimerAsync();
+			expect(inventory).toHaveBeenCalledTimes(2);
 			expect(active.querySelector("article")).toBe(card);
 			expect(card.textContent).toContain("Compactions: 4");
-			expect(names(active)).toEqual(["a", "b", "c", "z"]);
+			expect(names(active)).toEqual(liveOrder);
+			expect(history()).toEqual(pastOrder);
+			Array.from(card.querySelectorAll("button"))
+				.find((button) => button.textContent === "stop runtime")!
+				.click();
+			expect(stop).toHaveBeenCalledExactlyOnceWith("a");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(inventory).toHaveBeenCalledTimes(3);
 		} finally {
 			dispose();
 			store.stop();
 		}
 		await vi.advanceTimersByTimeAsync(30_000);
-		expect(inventory).toHaveBeenCalledTimes(2);
-		expect(inventory.mock.calls[1][0]?.aborted).toBe(true);
+		expect(inventory).toHaveBeenCalledTimes(3);
+		expect(inventory.mock.lastCall?.[0]?.aborted).toBe(true);
 	});
 
 	it("warns when automation history could not be saved and stays dismissed while unchanged", async () => {
@@ -880,12 +890,15 @@ describe("automation inventory and saved records", () => {
 		window.location.hash = "#automate";
 		const el = mount(() => <App />);
 		for (const ref of ["setup", "work", "guard-0", "guard-1", "report"]) {
-			await vi.waitFor(() =>
-				expect(el.querySelector(".automation-history-row")?.textContent).toContain("Elapsed: 1m 2s"),
-			);
-			const row = el.querySelector(".automation-history-row")!;
-			row.querySelector<HTMLDetailsElement>("details.automation-history-details")!.open = true;
-			row.querySelector<HTMLAnchorElement>(`a[href="#/automation/run%2Fone/${ref}"]`)!.click();
+			const details = await vi.waitFor(() => {
+				const details = el.querySelector<HTMLDetailsElement>(".past-sessions .disk-row .fleet-name-cell > details");
+				expect(details).not.toBeNull();
+				return details!;
+			});
+			details.querySelector("summary")!.click();
+			expect(details.open).toBe(true);
+			expect(details.textContent).toContain("Elapsed: 1m 2s");
+			details.querySelector<HTMLAnchorElement>(`a[href="#/automation/run%2Fone/${ref}"]`)!.click();
 			await vi.waitFor(() =>
 				expect(el.querySelector("main")?.textContent).toContain(
 					ref === "report" ? saved.report : `Saved ${ref} body`,
@@ -1120,19 +1133,49 @@ describe("app store integration", () => {
 		expect(banner(`toast:${toast.id}`)).toBeNull();
 	});
 
-	it("navigates from Fleet to Automate and opens the regular Session only on New automation", async () => {
+	it("creates an automation on dialog submit and stays on Automate until explicitly opened", async () => {
 		window.location.hash = "#/";
-		vi.mocked(api.setupAutomation).mockResolvedValueOnce(runtimeInfo("setup-key", "/home/test"));
+		const setup = runtimeInfo("setup-key", "/home/test");
+		const firstPrompt = "Draft a release plan";
+		const createSetup = vi.mocked(api.setupAutomation).mockClear();
+		createSetup.mockImplementationOnce(async () => {
+			vi.mocked(api.automations).mockResolvedValueOnce({ runs: [], setups: [setup] });
+			return setup;
+		});
+		vi.mocked(api.createRuntime).mockClear();
+		vi.mocked(api.hydrate).mockClear();
 		const el = mount(() => <App />);
 		el.querySelector<HTMLAnchorElement>('nav a[href="#/automate"]')!.click();
 		await vi.waitFor(() => expect(el.querySelector("h1")?.textContent).toBe("automate"));
-		expect(api.setupAutomation).not.toHaveBeenCalled();
-		const button = Array.from(el.querySelectorAll("button")).find((b) => b.textContent === "New automation")!;
+		expect(createSetup).not.toHaveBeenCalled();
+		const button = Array.from(el.querySelectorAll("button")).find((b) => b.textContent === "+ new automation")!;
 		button.click();
-		button.click();
-		await vi.waitFor(() => expect(el.querySelector("textarea")).not.toBeNull());
+		const dialog = el.querySelector('[role="dialog"][aria-label="new automation"]')!;
+		const start = Array.from(dialog.querySelectorAll("button")).find((b) => b.textContent === "start automation")!;
+		expect(start.disabled).toBe(true);
+		const cwd = dialog.querySelector<HTMLInputElement>("#new-session-cwd")!;
+		cwd.value = setup.cwd;
+		cwd.dispatchEvent(new InputEvent("input", { bubbles: true }));
+		const prompt = dialog.querySelector<HTMLTextAreaElement>("#new-session-prompt")!;
+		prompt.value = firstPrompt;
+		prompt.dispatchEvent(new InputEvent("input", { bubbles: true }));
+		expect(createSetup).not.toHaveBeenCalled();
+		start.click();
+		const open = await vi.waitFor(() => {
+			expect(el.querySelector('[role="dialog"]')).toBeNull();
+			const open = Array.from(el.querySelectorAll<HTMLButtonElement>(".live-sessions article button")).find(
+				(b) => b.textContent === "open",
+			);
+			expect(open).toBeDefined();
+			return open!;
+		});
+		expect(createSetup).toHaveBeenCalledExactlyOnceWith(setup.cwd, firstPrompt);
+		expect(window.location.hash).toBe("#/automate");
+		expect(el.querySelector(".composer textarea")).toBeNull();
+		expect(api.hydrate).not.toHaveBeenCalled();
+		open.click();
+		await vi.waitFor(() => expect(el.querySelector(".composer textarea")).not.toBeNull());
 		expect(window.location.hash).toBe("#/automate/setup/setup-key");
-		expect(api.setupAutomation).toHaveBeenCalledTimes(1);
 		expect(api.createRuntime).not.toHaveBeenCalled();
 	});
 
