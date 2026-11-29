@@ -1,4 +1,4 @@
-import { batch, createMemo, createSignal, Index, type JSX, onCleanup, onMount, Show } from "solid-js";
+import { batch, createMemo, createSignal, For, Index, type JSX, onCleanup, onMount, Show, untrack } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type { AutomationRun } from "../../shared/automation.js";
 import type { FleetDto, RuntimeInfoDto } from "../../shared/protocol.js";
@@ -139,6 +139,7 @@ export function AutomateScreen(props: { store: AppStore }): JSX.Element {
 	const [fleet, setFleet] = createStore<FleetDto>({ runtimes: [], diskSessions: [] });
 	const [runs, setRuns] = createSignal<AutomationRun[]>([]);
 	const [runSessions, setRunSessions] = createSignal<Record<string, RuntimeInfoDto>>({});
+	const runsById = createMemo(() => new Map(runs().map((run) => [run.id, run])));
 	const latestBySetup = createMemo(() => {
 		const bySetup = new Map<string, AutomationRun>();
 		for (const run of runs()) {
@@ -148,10 +149,7 @@ export function AutomateScreen(props: { store: AppStore }): JSX.Element {
 		return bySetup;
 	});
 	const byRuntime = createMemo(
-		() =>
-			new Map(
-				Object.entries(runSessions()).map(([id, runtime]) => [runtime.key, runs().find((run) => run.id === id)!]),
-			),
+		() => new Map(Object.entries(runSessions()).map(([id, runtime]) => [runtime.key, runsById().get(id)])),
 	);
 	const [setupRuntimes, setSetupRuntimes] = createSignal<RuntimeInfoDto[]>([]);
 	const setups = createMemo(() => new Map(setupRuntimes().map((runtime) => [runtime.state.sessionFile, runtime])));
@@ -247,18 +245,24 @@ export function AutomateScreen(props: { store: AppStore }): JSX.Element {
 
 	function details(path: string | undefined): JSX.Element {
 		return (
-			<Index
+			<For
 				each={runs()
 					.filter((run) => run.setupFile === path)
-					.toReversed()}
+					.map((run) => run.id)
+					.reverse()}
 			>
-				{(run) => (
-					<details open={running(run())}>
-						<summary class="btn btn-small">Run details · {run().status}</summary>
-						<RunDetails run={run()} now={now()} setup={setups().get(path)} />
-					</details>
-				)}
-			</Index>
+				{(id) => {
+					const run = () => runsById().get(id)!;
+					// Set the default once; the native disclosure owns subsequent toggles.
+					const initiallyOpen = untrack(() => running(run()));
+					return (
+						<details open={initiallyOpen}>
+							<summary class="btn btn-small">Run details · {run().status}</summary>
+							<RunDetails run={run()} now={now()} setup={setups().get(path)} />
+						</details>
+					);
+				}}
+			</For>
 		);
 	}
 
