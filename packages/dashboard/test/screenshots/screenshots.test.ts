@@ -416,8 +416,12 @@ describe("screenshot harness (offline smoke)", () => {
 			await cwd.fill(dashboard.setupCwd);
 			const firstPrompt = "Help me check the station cache.";
 			await dialog.getByLabel("first prompt (optional)", { exact: true }).fill(firstPrompt);
-			const setup = await clickRequest("POST", "/api/automations/setup", () => start.click());
-			expect(setup.request().postDataJSON()).toMatchObject({ cwd: dashboard.setupCwd, firstPrompt });
+			const setup = await clickRequest("POST", "/api/runtimes", () => start.click());
+			expect(setup.request().postDataJSON()).toEqual({
+				cwd: dashboard.setupCwd,
+				firstPrompt,
+				automationSetup: true,
+			});
 			const { key } = await setup.json();
 			expect(typeof key).toBe("string");
 			await dialog.waitFor({ state: "hidden" });
@@ -425,7 +429,6 @@ describe("screenshot harness (offline smoke)", () => {
 			const open = page
 				.getByRole("region", { name: "live sessions", exact: true })
 				.getByRole("article")
-				.filter({ hasText: "Automation setup" })
 				.getByRole("button", { name: "open", exact: true });
 			const setupUrl = `${dashboard.baseUrl}/#/automate/setup/${key}`;
 			await open.click();

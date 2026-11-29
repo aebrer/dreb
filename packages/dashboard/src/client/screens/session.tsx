@@ -31,7 +31,7 @@ import {
 	fleetSidebarOrder,
 } from "../components/fleet-sidebar.js";
 import { ResumeSessionModal, runtimeProjectChoices } from "../components/resume-session-modal.js";
-import { MarkdownBody, Transcript } from "../components/transcript.js";
+import { MarkdownBody, Transcript, type TranscriptImageScope } from "../components/transcript.js";
 import { composerTextareaMaxHeight } from "../composer-sizing.js";
 import { isAbortError } from "../errors.js";
 import { bindStickToBottom, createStickToBottom } from "../scrolling.js";
@@ -41,7 +41,7 @@ import {
 	getComposerHistory,
 	setComposerDraft,
 } from "../state/composer-memory.js";
-import type { AskUiQuestion, ExtensionUiRequest, SessionViewState } from "../state/reducer.js";
+import type { AskUiQuestion, ExtensionUiRequest, SessionViewState, TranscriptEntry } from "../state/reducer.js";
 import { type AppStore, findSessionRuntime } from "../state/store.js";
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -874,16 +874,33 @@ function ImportModal(props: {
 	);
 }
 
-export function SessionScreen(props: { store: AppStore; sessionKey: string }): JSX.Element {
-	const session = (): SessionViewState | undefined => props.store.sessions[props.sessionKey];
-	const runtime = createMemo(() => findSessionRuntime(props.sessionKey, props.store.sessions, props.store.fleet()));
+/** A read-only transcript source, independent of the runtime store. */
+export interface TranscriptArchive {
+	title: string;
+	entries: TranscriptEntry[];
+	imageScope: TranscriptImageScope;
+	loading: boolean;
+	streaming: boolean;
+	error?: BannerItem;
+}
+
+export function SessionScreen(props: {
+	store: AppStore;
+	sessionKey: string;
+	archive?: TranscriptArchive;
+}): JSX.Element {
+	const archive = props.archive;
+	const session = (): SessionViewState | undefined => (archive ? undefined : props.store.sessions[props.sessionKey]);
+	const runtime = createMemo(() =>
+		archive ? undefined : findSessionRuntime(props.sessionKey, props.store.sessions, props.store.fleet()),
+	);
 	const automationSetup = () => {
 		const route = props.store.route();
 		return route.screen === "session" && route.automationSetup === true;
 	};
 	const availableThinkingLevels = createMemo(() => runtime()?.state.availableThinkingLevels ?? ["off"]);
 
-	const [composerText, setComposerText] = createSignal(getComposerDraft(props.sessionKey) ?? "");
+	const [composerText, setComposerText] = createSignal(archive ? "" : (getComposerDraft(props.sessionKey) ?? ""));
 	const [sendMode, setSendMode] = createSignal<"steer" | "follow_up">("steer");
 	const [stopping, setStopping] = createSignal(false);
 	const [stoppingRuntime, setStoppingRuntime] = createSignal(false);
@@ -939,7 +956,9 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 	// sessions exist.
 	const sidebar = createFleetSidebarUi();
 	const sidebarEntries = createMemo(() =>
-		fleetSidebarOrder(props.store.fleet().runtimes.filter((runtime) => runtime.key !== props.sessionKey)),
+		archive
+			? []
+			: fleetSidebarOrder(props.store.fleet().runtimes.filter((runtime) => runtime.key !== props.sessionKey)),
 	);
 	const hasSidebar = () => sidebarEntries().length > 0;
 	createEffect(() => {
@@ -1019,7 +1038,7 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 	}
 
 	async function refreshPendingMessages() {
-		if (disposed || closed()) return;
+		if (archive || disposed || closed()) return;
 		// Always ask the runtime — never gate on the fleet's pendingMessageCount.
 		// The fleet snapshot only refreshes on agent start/end, so a steer/follow-up
 		// submitted mid-turn would be invisible if we trusted the stale count.
@@ -1364,6 +1383,7 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 	}
 
 	onMount(() => {
+		if (archive) return;
 		if (!closed()) {
 			props.store.hydrateSession(props.sessionKey, hydration.signal).catch((err) => {
 				if ((hydration.signal.aborted && isAbortError(err)) || closed()) return;
@@ -1386,23 +1406,25 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 	const closeStatsPopoverOnEscape = (event: KeyboardEvent) => {
 		if (event.key === "Escape") setShowStatsPopover(false);
 	};
-	document.addEventListener("mousedown", closeStatsPopover);
-	document.addEventListener("keydown", closeStatsPopoverOnEscape);
-	onCleanup(() => {
-		document.removeEventListener("mousedown", closeStatsPopover);
-		document.removeEventListener("keydown", closeStatsPopoverOnEscape);
-	});
+	if (!archive) {
+		document.addEventListener("mousedown", closeStatsPopover);
+		document.addEventListener("keydown", closeStatsPopoverOnEscape);
+		onCleanup(() => {
+			document.removeEventListener("mousedown", closeStatsPopover);
+			document.removeEventListener("keydown", closeStatsPopoverOnEscape);
+		});
 
-	// Elapsed timer for the status line.
-	const timer = setInterval(() => {
-		const since = session()?.workingSince;
-		setElapsed(since ? Math.floor((Date.now() - since) / 1000) : 0);
-	}, 1000);
-	onCleanup(() => {
-		clearInterval(timer);
-		stickToBottom.dispose();
-		clearImageAttachments();
-	});
+		// Elapsed timer for the status line.
+		const timer = setInterval(() => {
+			const since = session()?.workingSince;
+			setElapsed(since ? Math.floor((Date.now() - since) / 1000) : 0);
+		}, 1000);
+		onCleanup(() => {
+			clearInterval(timer);
+			clearImageAttachments();
+		});
+	}
+	onCleanup(() => stickToBottom.dispose());
 
 	createEffect(() => {
 		if (!closed()) return;
@@ -1433,8 +1455,12 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 	// including in-place streaming text deltas (entries.length alone only
 	// fires when a new entry appends — i.e. after completion).
 	createEffect(() => {
-		props.store.revisions[props.sessionKey];
-		session()?.entries.length;
+		if (archive) {
+			archive.entries;
+		} else {
+			props.store.revisions[props.sessionKey];
+			session()?.entries.length;
+		}
 		stickToBottom.notifyContentChanged();
 	});
 
@@ -1474,7 +1500,7 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 
 	// Persist the composer draft per session so navigating away and back keeps it.
 	createEffect(() => {
-		setComposerDraft(props.sessionKey, composerText());
+		if (!archive) setComposerDraft(props.sessionKey, composerText());
 	});
 
 	function promptWithAttachmentList(text: string): string {
@@ -1723,7 +1749,7 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 	// collapse preference, mobile uses the transient overlay signal.
 	const sidebarHidden = () => (isMobile() ? !sidebar.open() : sidebar.collapsed());
 	const displaySessionName = () => session()?.sessionName ?? runtime()?.state.sessionName;
-	const headerTitle = () => displaySessionName() ?? session()?.title ?? props.sessionKey;
+	const headerTitle = () => archive?.title ?? displaySessionName() ?? session()?.title ?? props.sessionKey;
 	const sessionCwd = () => runtime()?.cwd ?? closed()?.cwd;
 	const historicalSession = () => {
 		const sessionFile = runtime()?.state.sessionFile ?? closed()?.sessionFile;
@@ -1813,6 +1839,7 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 	});
 
 	const banners = createMemo<BannerItem[]>(() => {
+		if (archive) return archive.error ? [archive.error] : [];
 		const items: BannerItem[] = [];
 		const closedState = closed();
 		if (closedState && !closedState.bannerDismissed) {
@@ -1895,25 +1922,27 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 			<header class="session-bar" classList={{ collapsed: topChromeCollapsed() }}>
 				<div class="session-bar-inner session-bar-main">
 					<div class="session-navigation">
-						<a class="back" href={automationSetup() ? "#/automate" : "#/"}>
-							{automationSetup() ? "← automate" : "← fleet"}
+						<a class="back" href={archive || automationSetup() ? "#/automate" : "#/"}>
+							{archive ? "← Automate" : automationSetup() ? "← automate" : "← fleet"}
 						</a>
 					</div>
 					<span class="title">{headerTitle()}</span>
 					<div class="session-header-actions">
 						<ConnectionIndicator store={props.store} class="session-connection-indicator" />
 
-						<button
-							type="button"
-							class="chrome-toggle"
-							title={topChromeCollapsed() ? "show session details" : "hide session details"}
-							onClick={() => setTopChromeCollapsed(!topChromeCollapsed())}
-						>
-							{topChromeCollapsed() ? "details ▾" : "details ▴"}
-						</button>
+						<Show when={!archive}>
+							<button
+								type="button"
+								class="chrome-toggle"
+								title={topChromeCollapsed() ? "show session details" : "hide session details"}
+								onClick={() => setTopChromeCollapsed(!topChromeCollapsed())}
+							>
+								{topChromeCollapsed() ? "details ▾" : "details ▴"}
+							</button>
+						</Show>
 					</div>
 				</div>
-				<Show when={!topChromeCollapsed() && !closed()}>
+				<Show when={!archive && !topChromeCollapsed() && !closed()}>
 					<div class="session-bar-inner session-controls">
 						<button
 							type="button"
@@ -1952,7 +1981,7 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 					</div>
 				</Show>
 
-				<Show when={!topChromeCollapsed()}>
+				<Show when={!archive && !topChromeCollapsed()}>
 					<Show when={showOverflow()}>
 						<div class="session-bar-inner" style={{ "justify-content": "flex-end", gap: "8px" }}>
 							<a class="btn btn-small" href={api.exportHtmlUrl(props.sessionKey)}>
@@ -2009,7 +2038,7 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 						</div>
 					</Show>
 				</Show>
-				<Show when={!topChromeCollapsed() || hasSidebar()}>
+				<Show when={!archive && (!topChromeCollapsed() || hasSidebar())}>
 					<div class="session-bar-inner session-info-bar">
 						<Show when={!topChromeCollapsed()}>
 							<span class="session-info-left">
@@ -2106,14 +2135,23 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 					<BannerRegion banners={banners()} />
 					<main class="chat" ref={chatRef}>
 						<div class="chat-inner" ref={chatInnerRef}>
-							<Show when={session()} fallback={<p class="muted">loading transcript…</p>}>
-								<For each={session()!.widgets.above}>{(line) => <div class="widget-block">{line}</div>}</For>
+							<Show
+								when={archive ? !archive.loading && archive.entries.length > 0 : session()}
+								fallback={
+									(!archive?.error || archive.loading) && (
+										<p class="muted">
+											{archive && !archive.loading ? "No saved messages." : "loading transcript…"}
+										</p>
+									)
+								}
+							>
+								<For each={session()?.widgets.above}>{(line) => <div class="widget-block">{line}</div>}</For>
 								<Transcript
-									entries={session()!.entries}
+									entries={archive?.entries ?? session()!.entries}
 									resetKey={props.sessionKey}
-									imageScope={{ runtimeKey: props.sessionKey }}
+									imageScope={archive?.imageScope ?? { runtimeKey: props.sessionKey }}
 								/>
-								<Show when={session()!.uiRequests.find((r) => r.method === "ask")}>
+								<Show when={session()?.uiRequests.find((r) => r.method === "ask")}>
 									{(request) => (
 										<AskWizard
 											request={request()}
@@ -2123,7 +2161,7 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 										/>
 									)}
 								</Show>
-								<For each={session()!.widgets.below}>{(line) => <div class="widget-block">{line}</div>}</For>
+								<For each={session()?.widgets.below}>{(line) => <div class="widget-block">{line}</div>}</For>
 							</Show>
 						</div>
 					</main>
@@ -2134,16 +2172,24 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 								type="button"
 								class="chrome-toggle"
 								title={
-									closed()
-										? "closed session transcript"
-										: bottomDockCollapsed()
-											? "show composer and controls"
-											: "hide composer and controls"
+									archive
+										? "read-only session transcript"
+										: closed()
+											? "closed session transcript"
+											: bottomDockCollapsed()
+												? "show composer and controls"
+												: "hide composer and controls"
 								}
-								disabled={!!closed()}
+								disabled={!!archive || !!closed()}
 								onClick={() => setBottomDockCollapsed(!bottomDockCollapsed())}
 							>
-								{closed() ? "closed" : bottomDockCollapsed() ? "compose ▴" : "compose ▾"}
+								{archive
+									? "read-only"
+									: closed()
+										? "closed"
+										: bottomDockCollapsed()
+											? "compose ▴"
+											: "compose ▾"}
 							</button>
 							<Show when={bottomDockCollapsed()}>
 								<span class="dock-collapsed-hint">
@@ -2162,7 +2208,8 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 										tasks().length > 0 ||
 										liveAgents().length + doneAgents().length > 0 ||
 										showStopControls() ||
-										abortableStatuses().length > 0
+										abortableStatuses().length > 0 ||
+										archive?.streaming
 									}
 								>
 									<div class="dock-panels">
@@ -2245,9 +2292,9 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 											</details>
 										</Show>
 
-										<Show when={showStopControls() || abortableStatuses().length > 0}>
+										<Show when={showStopControls() || abortableStatuses().length > 0 || archive?.streaming}>
 											<div class="status-line">
-												<Show when={streaming()}>
+												<Show when={streaming() || archive?.streaming}>
 													<span class="working">
 														● working{session()?.workingText ? ` — ${session()!.workingText}` : ""}
 														{elapsed() > 2 ? ` (${elapsed()}s)` : ""}
@@ -2280,9 +2327,13 @@ export function SessionScreen(props: { store: AppStore; sessionKey: string }): J
 								</Show>
 
 								<Show
-									when={!closed()}
+									when={!archive && !closed()}
 									fallback={
-										<div class="readonly-note">This session is closed; its transcript is read-only.</div>
+										<div class="readonly-note">
+											{archive
+												? "This transcript is read-only."
+												: "This session is closed; its transcript is read-only."}
+										</div>
 									}
 								>
 									<div class="composer">

@@ -1,16 +1,14 @@
 import { batch, createMemo, createSignal, Index, type JSX, onCleanup, onMount, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type { AutomationRun } from "../../shared/automation.js";
-import type { FleetDto, RuntimeInfoDto, SessionInfoDto, SessionStateDto } from "../../shared/protocol.js";
+import type { FleetDto, RuntimeInfoDto } from "../../shared/protocol.js";
 import { api } from "../api.js";
-import { BannerRegion, StatusChip, Topbar } from "../components/common.js";
-import { MarkdownBody, Transcript } from "../components/transcript.js";
-import { type MessageLike, messagesToEntries, type TranscriptEntry } from "../state/reducer.js";
+import { BannerRegion, StatusChip } from "../components/common.js";
+import { MarkdownBody } from "../components/transcript.js";
 import { type AppStore, routeToHash } from "../state/store.js";
 import { type FleetInventory, FleetScreen } from "./fleet.js";
 
 const POLL_MS = 3000;
-const RUN_PREFIX = "run:";
 
 function ErrorBanner(props: { message: string; dismiss: () => void; warning?: boolean }): JSX.Element {
 	return (
@@ -35,57 +33,19 @@ function running(run: AutomationRun): boolean {
 	return run.status === "working" || run.status === "reviewing";
 }
 
-function runId(key: string): string | undefined {
-	return key.startsWith(RUN_PREFIX) ? key.slice(RUN_PREFIX.length) : undefined;
-}
-
-function runName(run: AutomationRun): string {
-	return run.name ?? run.draft.name;
-}
-
 function runRecord(run: AutomationRun, ref: string) {
 	return { screen: "automation", runId: run.id, ref } as const;
 }
 
-function fallbackRunState(run: AutomationRun): SessionStateDto {
-	return {
-		sessionId: run.id,
-		tasks: [],
-		thinkingLevel: "off",
-		availableThinkingLevels: [],
-		isStreaming: true,
-		isCompacting: false,
-		steeringMode: "all",
-		followUpMode: "all",
-		autoCompactionEnabled: false,
-		messageCount: 0,
-		pendingMessageCount: 0,
-	};
-}
-
-function buildRunRows(run: AutomationRun, runtime?: RuntimeInfoDto): [SessionInfoDto, RuntimeInfoDto?] {
-	const path = `${RUN_PREFIX}${run.id}`;
-	const created = new Date(run.startedAt).toISOString();
-	const modified = new Date(run.endedAt ?? run.decisions.at(-1)?.at ?? run.startedAt).toISOString();
-	const name = runName(run);
-	const cwd = run.draft.cwd;
-	// A run has multiple transcripts, not a single session message count. Keep a disk row
-	// even while live so Fleet can resolve creation by sessionFile and hide it from history.
-	const saved: SessionInfoDto = { path, id: run.id, cwd, name, created, modified, firstMessage: "" };
-	if (!running(run)) return [saved];
-	return [
-		saved,
-		{
-			...runtime,
-			key: path,
-			cwd,
-			createdAt: created,
-			lastActivity: runtime?.lastActivity ?? modified,
-			needsAttention: !!run.reviewIssue || (runtime?.needsAttention ?? false),
-			backgroundAgents: runtime?.backgroundAgents ?? [],
-			state: { ...(runtime?.state ?? fallbackRunState(run)), sessionFile: path, sessionName: name },
-		},
-	];
+function latestSession(run: AutomationRun): string {
+	return (
+		run.lastSession ??
+		(run.guardFiles.length && run.decisions.at(-1)?.action !== "continue"
+			? `guard-${run.guardFiles.length - 1}`
+			: run.workFile
+				? "work"
+				: "setup")
+	);
 }
 
 function elapsed(ms: number): string {
@@ -95,8 +55,18 @@ function elapsed(ms: number): string {
 	return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
 }
 
-function RunDetails(props: { run: AutomationRun; now: number; children?: JSX.Element }): JSX.Element {
-	const href = (ref: string) => routeToHash(runRecord(props.run, ref));
+function RunDetails(props: {
+	run: AutomationRun;
+	now: number;
+	setup?: RuntimeInfoDto;
+	children?: JSX.Element;
+}): JSX.Element {
+	const href = (ref: string) =>
+		routeToHash(
+			ref === "setup" && props.setup
+				? { screen: "session", key: props.setup.key, automationSetup: true }
+				: runRecord(props.run, ref),
+		);
 	const latest = () => props.run.decisions.at(-1);
 	return (
 		<>
@@ -165,47 +135,29 @@ function RunDetails(props: { run: AutomationRun; now: number; children?: JSX.Ele
 	);
 }
 
-function RunAction(props: {
-	label: string;
-	busyLabel: string;
-	primary?: boolean;
-	action: () => Promise<void>;
-	onError: (message: string) => void;
-}): JSX.Element {
-	const [busy, setBusy] = createSignal(false);
-	async function act() {
-		if (busy()) return;
-		setBusy(true);
-		props.onError("");
-		try {
-			await props.action();
-		} catch (err) {
-			props.onError(err instanceof Error ? err.message : String(err));
-		} finally {
-			setBusy(false);
-		}
-	}
-	return (
-		<button
-			type="button"
-			class="btn btn-small"
-			classList={{ "btn-primary": props.primary }}
-			disabled={busy()}
-			onClick={act}
-		>
-			{busy() ? props.busyLabel : props.label}
-		</button>
-	);
-}
-
 export function AutomateScreen(props: { store: AppStore }): JSX.Element {
 	const [fleet, setFleet] = createStore<FleetDto>({ runtimes: [], diskSessions: [] });
-	const [runs, setRuns] = createSignal(new Map<string, AutomationRun>());
+	const [runs, setRuns] = createSignal<AutomationRun[]>([]);
 	const [runSessions, setRunSessions] = createSignal<Record<string, RuntimeInfoDto>>({});
+	const latestBySetup = createMemo(() => {
+		const bySetup = new Map<string, AutomationRun>();
+		for (const run of runs()) {
+			const current = bySetup.get(run.setupFile);
+			if (!current || run.startedAt >= current.startedAt) bySetup.set(run.setupFile, run);
+		}
+		return bySetup;
+	});
+	const byRuntime = createMemo(
+		() =>
+			new Map(
+				Object.entries(runSessions()).map(([id, runtime]) => [runtime.key, runs().find((run) => run.id === id)!]),
+			),
+	);
+	const [setupRuntimes, setSetupRuntimes] = createSignal<RuntimeInfoDto[]>([]);
+	const setups = createMemo(() => new Map(setupRuntimes().map((runtime) => [runtime.state.sessionFile, runtime])));
 	const [now, setNow] = createSignal(Date.now());
 	const [inventoryError, setInventoryError] = createSignal<string>();
 	const [historyIssue, setHistoryIssue] = createSignal<string>();
-	const [actionError, setActionError] = createSignal("");
 	const [actionWarning, setActionWarning] = createSignal("");
 	const [saveIssue, setSaveIssue] = createSignal("");
 	// Do not reopen a warning the owner has already acknowledged while its text is unchanged.
@@ -223,17 +175,27 @@ export function AutomateScreen(props: { store: AppStore }): JSX.Element {
 		try {
 			const result = await api.automations(controller.signal);
 			if (controller.signal.aborted) return;
-			const runtimes = [...(result.setups ?? [])];
-			const diskSessions = [...(result.diskSetups ?? [])];
+			const diskSessions = result.diskSetups ?? [];
+			const liveSetups = result.setups ?? [];
+			const activeBySetup = new Map<string, RuntimeInfoDto>();
+			const activeRunStarts = new Map<string, number>();
 			for (const run of result.runs) {
-				const [saved, live] = buildRunRows(run, result.runSessions?.[run.id]);
-				diskSessions.push(saved);
-				if (live) runtimes.push(live);
+				const runtime = result.runSessions?.[run.id];
+				if (runtime && run.startedAt >= (activeRunStarts.get(run.setupFile) ?? -Infinity)) {
+					activeRunStarts.set(run.setupFile, run.startedAt);
+					activeBySetup.set(run.setupFile, runtime);
+				}
 			}
+			for (const runtime of liveSetups) {
+				if (runtime.state.sessionFile && !activeBySetup.has(runtime.state.sessionFile))
+					activeBySetup.set(runtime.state.sessionFile, runtime);
+			}
+			const runtimes = [...activeBySetup.values(), ...liveSetups.filter((runtime) => !runtime.state.sessionFile)];
 			batch(() => {
 				setFleet("runtimes", reconcile(runtimes, { key: "key" }));
 				setFleet("diskSessions", reconcile(diskSessions, { key: "path" }));
-				setRuns(new Map(result.runs.map((run) => [run.id, run])));
+				setRuns(result.runs);
+				setSetupRuntimes(liveSetups);
 				setRunSessions(result.runSessions ?? {});
 				setNow(Date.now());
 				setHistoryIssue(result.historyIssue);
@@ -272,6 +234,34 @@ export function AutomateScreen(props: { store: AppStore }): JSX.Element {
 		props.store.navigate({ screen: "session", key: runtime.key, automationSetup: true });
 	}
 
+	function openRun(run: AutomationRun): void {
+		const runtime = runSessions()[run.id];
+		if (runtime?.needsAttention && running(run)) openRuntime(runtime);
+		else props.store.navigate(runRecord(run, latestSession(run)));
+	}
+
+	function openSaved(session: { path: string }): void {
+		const run = latestBySetup().get(session.path);
+		if (run) openRun(run);
+	}
+
+	function details(path: string | undefined): JSX.Element {
+		return (
+			<Index
+				each={runs()
+					.filter((run) => run.setupFile === path)
+					.toReversed()}
+			>
+				{(run) => (
+					<details open={running(run())}>
+						<summary class="btn btn-small">Run details · {run().status}</summary>
+						<RunDetails run={run()} now={now()} setup={setups().get(path)} />
+					</details>
+				)}
+			</Index>
+		);
+	}
+
 	const inventory: FleetInventory = {
 		state: () => fleet,
 		refresh,
@@ -279,7 +269,6 @@ export function AutomateScreen(props: { store: AppStore }): JSX.Element {
 		get banner() {
 			return (
 				<>
-					<ErrorBanner message={actionError()} dismiss={() => setActionError("")} />
 					<ErrorBanner message={actionWarning()} dismiss={() => setActionWarning("")} warning />
 					<ErrorBanner
 						message={saveIssue()}
@@ -292,206 +281,24 @@ export function AutomateScreen(props: { store: AppStore }): JSX.Element {
 				</>
 			);
 		},
-		async create(cwd, firstPrompt) {
-			const issue = historyIssue();
-			if (issue) throw new Error(issue);
-			await api.setupAutomation(cwd, firstPrompt);
-		},
+		path: (runtime) => byRuntime().get(runtime.key)?.setupFile ?? runtime.state.sessionFile,
 		open(runtime) {
-			const id = runId(runtime.key);
-			if (id === undefined) return openRuntime(runtime);
-			const run = runs().get(id);
-			if (!run) return;
-			const linked = runSessions()[id];
-			if (linked?.needsAttention) return openRuntime(linked);
-			props.store.navigate(runRecord(run, run.workFile ? "work" : run.report !== undefined ? "report" : "setup"));
+			const run = byRuntime().get(runtime.key);
+			if (run) openRun(run);
+			else openRuntime(runtime);
 		},
 		async stop(runtime) {
-			const id = runId(runtime.key);
-			if (id === undefined) {
-				await api.stopRuntime(runtime.key);
-			} else {
-				const { warning } = await api.stopAutomation(id);
+			const run = byRuntime().get(runtime.key);
+			if (!run) await api.stopRuntime(runtime.key);
+			else {
+				const { warning } = await api.stopAutomation(run.id);
 				if (warning) setActionWarning(warning);
 			}
 		},
-		async resume(session, cwd) {
-			const id = runId(session.path);
-			openRuntime(
-				id === undefined
-					? await api.resumeInventorySetup(session.id, cwd)
-					: await api.resumeSavedAutomationSetup(id, cwd),
-			);
-		},
-		async remove(session) {
-			const id = runId(session.path);
-			if (id === undefined) await api.deleteInventorySetup(session.id);
-			else await api.deleteAutomation(id);
-		},
-		async rename(session, name) {
-			const id = runId(session.path);
-			if (id === undefined) await api.renameInventorySetup(session.id, name);
-			else await api.renameAutomation(id, name);
-		},
-		resumeLabel: () => "resume setup",
-		deleteText: (session) =>
-			runId(session.path) === undefined
-				? "Delete this saved setup conversation?"
-				: `Delete “${session.name}” and its saved history? The work it produced is not changed.`,
-		liveDetails(runtime) {
-			const id = runId(runtime.key);
-			if (id === undefined) return;
-			return (
-				<Show when={runs().get(id)}>
-					{(run) => (
-						<RunDetails run={run()} now={now()}>
-							<RunAction
-								label="Resume setup"
-								busyLabel="Opening setup…"
-								action={async () => openRuntime(await api.resumeSavedAutomationSetup(id))}
-								onError={setActionError}
-							/>
-						</RunDetails>
-					)}
-				</Show>
-			);
-		},
-		savedDetails(session) {
-			const id = runId(session.path);
-			if (id === undefined) return;
-			return (
-				<Show when={runs().get(id)}>
-					{(run) => (
-						<details>
-							<summary class="btn btn-small">Run details · {run().status}</summary>
-							<RunDetails run={run()} now={now()} />
-						</details>
-					)}
-				</Show>
-			);
-		},
-		savedActions(session) {
-			const id = runId(session.path);
-			if (id === undefined) return;
-			return (
-				<RunAction
-					label="Relaunch"
-					busyLabel="Relaunching…"
-					primary
-					action={async () => {
-						await api.relaunchAutomation(id);
-						await refresh();
-					}}
-					onError={setActionError}
-				/>
-			);
-		},
+		liveDetails: (runtime) => details(inventory.path(runtime)),
+		savedDetails: (session) => details(session.path),
+		canOpenSaved: (session) => latestBySetup().has(session.path),
+		openSaved,
 	};
 	return <FleetScreen store={props.store} inventory={inventory} />;
-}
-
-/** A saved record never attaches to a runtime, even when its run is still active. */
-export function AutomationRecordScreen(props: { store: AppStore; runId: string; record: string }): JSX.Element {
-	const [savedEntries, setSavedEntries] = createSignal<TranscriptEntry[]>([]);
-	const [partialEntry, setPartialEntry] = createSignal<TranscriptEntry>();
-	const entries = createMemo(() => {
-		const partial = partialEntry();
-		return partial ? [...savedEntries(), partial] : savedEntries();
-	});
-	const [report, setReport] = createSignal("");
-	const [error, setError] = createSignal("");
-	const [loading, setLoading] = createSignal(true);
-	const controller = new AbortController();
-	const transcript = props.record !== "report";
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	let stopped = false;
-	// Polling is for growth: a transcript stops changing when its run stops, and the server
-	// says so with each payload. Keep the last raw payload to skip rebuilding entries when
-	// nothing arrived, so read state (window, expanded cards) survives idle polls.
-	const [live, setLive] = createSignal(true);
-	let lastPayload = "";
-	onCleanup(() => {
-		stopped = true;
-		controller.abort();
-		clearTimeout(timer);
-	});
-	// Refresh saved messages and the current RPC assistant snapshot in the same read-only view.
-	async function load(reportOnlyOnce = false) {
-		try {
-			if (props.record === "report") {
-				const { runs } = await api.automations(controller.signal);
-				if (stopped) return;
-				const run = runs.find((item) => item.id === props.runId);
-				if (run?.report === undefined) throw new Error("Final report not found.");
-				setReport(run.report);
-			} else {
-				const { messages, running, streamMessage } = await api.automationTranscript(
-					props.runId,
-					props.record,
-					controller.signal,
-				);
-				if (stopped) return;
-				setLive(running !== false);
-				const payload = JSON.stringify(messages);
-				if (payload !== lastPayload) {
-					lastPayload = payload;
-					setSavedEntries(messagesToEntries(messages as MessageLike[]));
-				}
-				const partial = streamMessage && messagesToEntries([streamMessage])[0];
-				setPartialEntry(partial?.kind === "assistant" ? { ...partial, streaming: true } : undefined);
-			}
-			if (!stopped) setError("");
-		} catch (err) {
-			if (stopped) return;
-			if (entries().length === 0 || reportOnlyOnce) setError(err instanceof Error ? err.message : String(err));
-		} finally {
-			if (!stopped) setLoading(false);
-		}
-	}
-	onMount(() => {
-		void load(true).finally(() => {
-			if (transcript && live() && !stopped) {
-				const tick = () => {
-					void load().finally(() => {
-						if (live() && !stopped) timer = setTimeout(tick, 1500);
-					});
-				};
-				timer = setTimeout(tick, 1500);
-			}
-		});
-	});
-	const label =
-		props.record === "report"
-			? "Final report"
-			: props.record === "setup"
-				? "Setup conversation"
-				: props.record === "work"
-					? "Orchestrator transcript"
-					: `Guard ${Number(props.record.slice(6)) + 1} review`;
-	return (
-		<div class="screen-fill">
-			<Topbar store={props.store} active="automate" />
-			<ErrorBanner message={error()} dismiss={() => setError("")} />
-			<main class="chat">
-				<div class="chat-inner">
-					<a href="#/automate">← Automate</a>
-					<h1>{label}</h1>
-					<p class="muted small">Run {props.runId} · read-only</p>
-					<Show when={!loading()} fallback={<p class="muted">Loading record…</p>}>
-						<Show when={props.record !== "report"} fallback={<MarkdownBody text={report()} />}>
-							<Show when={entries().length} fallback={!error() && <p class="muted">No saved messages.</p>}>
-								{/* Stable resetKey keeps the read window (and "show earlier") across live refreshes,
-								    matching the Session and subagent viewers. */}
-								<Transcript
-									entries={entries()}
-									resetKey={`${props.runId}:${props.record}`}
-									imageScope={{ automation: { id: props.runId, ref: props.record } }}
-								/>
-							</Show>
-						</Show>
-					</Show>
-				</div>
-			</main>
-		</div>
-	);
 }

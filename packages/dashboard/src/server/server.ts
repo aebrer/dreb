@@ -8,9 +8,9 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, statSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { checkSessionFile, getAgentDir, SessionManager } from "@dreb/coding-agent";
 import type { NextFunction, Request, Response } from "express";
 import express from "express";
@@ -797,6 +797,30 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 			createHash("sha256").update(who).digest("hex"),
 		);
 	const savedSetups = (who: string) => SessionManager.listAllMetadataFromDir(setupDir(who));
+	const automationDir = resolve(options.automationSessionDir ?? join(getAgentDir(), "automation", "sessions"));
+	const inside = (root: string, path: string) => {
+		const child = relative(root, path);
+		return child !== "" && child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
+	};
+	function ownedSetupPath(req: AuthedRequest, path: string): SetupSource | undefined {
+		const canonical = existsSync(path) ? realpathSync(path) : resolve(path);
+		const root = existsSync(automationDir) ? realpathSync(automationDir) : automationDir;
+		if (!inside(automationDir, resolve(path)) && !inside(root, canonical)) return undefined;
+		const who = owner(req);
+		const directory = setupDir(who);
+		const check = checkSessionFile(canonical);
+		if (!check.ok || !existsSync(directory) || !inside(realpathSync(directory), canonical)) {
+			throw Object.assign(new Error("Unknown setup session"), { status: 404 });
+		}
+		return {
+			owner: who,
+			cwd: check.header.cwd,
+			file: check.path,
+			sessionId: check.header.id,
+			hadMessages: false,
+			requireFile: true,
+		};
+	}
 	app.get("/api/automations", async (req, res) => {
 		const who = owner(req);
 		try {
@@ -824,14 +848,6 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 	app.post("/api/automations/:id/stop", (req, res) => {
 		try {
 			res.json(runs.stop(owner(req), req.params.id));
-		} catch (err) {
-			automationError(res, err);
-		}
-	});
-	// A finished run keeps its approved draft, so a retry needs no new setup conversation.
-	app.post("/api/automations/:id/relaunch", (req, res) => {
-		try {
-			res.status(201).json(runs.relaunch(owner(req), req.params.id));
 		} catch (err) {
 			automationError(res, err);
 		}
@@ -895,10 +911,13 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 					const entry = message as { role?: string; timestamp?: number } | null;
 					return entry?.role === "assistant" && entry.timestamp === streamMessage.timestamp;
 				});
+			const title =
+				ref === "setup" ? (await savedSetups(ownerId)).find((session) => session.path === file)?.name : undefined;
 			res.json({
 				messages: images.project(messages, automationImageScope(id, ref, file)),
-				running,
+				running: running && ref !== "setup",
 				streamMessage: saved ? undefined : streamMessage,
+				title,
 			});
 		} catch (err) {
 			handleMemoryError(res, err);
@@ -997,23 +1016,25 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 		}
 	}
 
-	app.post("/api/automations/setup", async (req, res) => {
-		if (runs.historyIssue) {
-			res.status(503).json({ error: runs.historyIssue });
-			return;
-		}
-		try {
-			const cwd = await resolveExistingDirectory(typeof req.body?.cwd === "string" ? req.body.cwd : "");
-			const info = await startSetup(owner(req), cwd);
-			if (typeof req.body?.firstPrompt === "string" && req.body.firstPrompt) {
-				try {
-					await pool.get(info.key)?.client.prompt(req.body.firstPrompt);
-				} catch (err) {
-					await pool.stop(info.key);
-					throw err;
-				}
+	async function createSetup(who: string, requestedCwd: string, firstPrompt?: string) {
+		if (runs.historyIssue) throw Object.assign(new Error(runs.historyIssue), { status: 503 });
+		const info = await startSetup(who, await resolveExistingDirectory(requestedCwd));
+		if (firstPrompt) {
+			try {
+				await pool.get(info.key)?.client.prompt(firstPrompt);
+			} catch (err) {
+				await pool.stop(info.key);
+				throw err;
 			}
-			res.status(201).json(info);
+		}
+		return info;
+	}
+
+	app.post("/api/automations/setup", async (req, res) => {
+		try {
+			const cwd = typeof req.body?.cwd === "string" ? req.body.cwd : "";
+			const firstPrompt = typeof req.body?.firstPrompt === "string" ? req.body.firstPrompt : undefined;
+			res.status(201).json(await createSetup(owner(req), cwd, firstPrompt));
 		} catch (err) {
 			handleMemoryError(res, err);
 		}
@@ -1184,9 +1205,20 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 			const requestedCwd = typeof req.body?.cwd === "string" ? req.body.cwd : "";
 			const cwd = await resolveExistingDirectory(requestedCwd);
 			const sessionPath = typeof req.body?.sessionPath === "string" ? req.body.sessionPath : undefined;
+			if (sessionPath) {
+				const setup = ownedSetupPath(req, sessionPath);
+				if (setup) {
+					res.status(201).json(await resumeSetup(setup, cwd));
+					return;
+				}
+			}
+			const firstPrompt = typeof req.body?.firstPrompt === "string" ? req.body.firstPrompt : undefined;
+			if (req.body?.automationSetup === true && !sessionPath) {
+				res.status(201).json(await createSetup(owner(req), cwd, firstPrompt));
+				return;
+			}
 			const handle = await pool.create(cwd, sessionPath);
 			log(`runtime ${handle.key} started in ${cwd}${sessionPath ? ` (resume ${basename(sessionPath)})` : ""}`);
-			const firstPrompt = typeof req.body?.firstPrompt === "string" ? req.body.firstPrompt : undefined;
 			if (firstPrompt) await handle.client.prompt(firstPrompt);
 			res.status(201).json(await pool.describe(handle));
 		})().catch((err) => handleMemoryError(res, err));
@@ -1605,14 +1637,21 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 			res.status(400).json({ error: "path is required" });
 			return;
 		}
-		options
-			.deleteSession(path)
-			.then((result) => {
-				log(`session deleted: ${path}`);
-				hub.publish("", { type: "disk_sessions_changed" });
-				res.json(result ?? { ok: true });
-			})
-			.catch((err) => res.status(500).json({ error: String(err?.message ?? err) }));
+		(async () => {
+			const setup = ownedSetupPath(req, path);
+			if (
+				setup &&
+				((await pool.findBySessionFile(setup.file)) ||
+					runs.list(setup.owner).some((run) => run.setupFile === setup.file && run.endedAt === undefined))
+			) {
+				res.status(409).json({ error: "Stop this automation before deleting its setup session." });
+				return;
+			}
+			const result = await options.deleteSession(setup?.file ?? path);
+			log(`session deleted: ${path}`);
+			hub.publish("", { type: "disk_sessions_changed" });
+			res.json(result ?? { ok: true });
+		})().catch((err) => handleMemoryError(res, err));
 	});
 
 	app.post("/api/sessions/rename", (req, res) => {
@@ -1632,6 +1671,7 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 			return;
 		}
 		(async () => {
+			ownedSetupPath(req, path);
 			// A runtime holding this session keeps its entries in memory and may rewrite the
 			// file, so rename through it rather than appending behind its back. The runtime
 			// re-checks that it still holds this file when the rename arrives, so a session
@@ -1664,6 +1704,12 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 		const check = checkSessionFile(path);
 		if (!check.ok) {
 			res.status(400).json({ error: check.error });
+			return;
+		}
+		try {
+			ownedSetupPath(req, path);
+		} catch (err) {
+			handleMemoryError(res, err);
 			return;
 		}
 		// Run in a utility runtime in the session's recorded project when that directory still

@@ -603,55 +603,31 @@ describe("AutomationRuns", () => {
 		await runs.close();
 	});
 
-	it("relaunches a finished run as a new attempt and refuses to mutate live or foreign runs", async () => {
-		const first = child("first"),
-			firstGuard = child("firstguard");
-		const liveWork = {
-			...child("live"),
-			turn: vi.fn<() => Promise<AutomationTurnResult>>(() => new Promise(() => {})),
-		};
-		const start = vi
-			.fn<Start>()
-			.mockResolvedValueOnce(first)
-			.mockResolvedValueOnce(firstGuard)
-			.mockResolvedValueOnce(liveWork);
-		first.turn.mockResolvedValue({ text: "Evidence" });
-		firstGuard.turn.mockResolvedValue(stopped("All done"));
+	it("renames and deletes a finished run without mutating live or foreign runs", async () => {
+		const work = child("work"),
+			guard = child("guard");
+		const start = vi.fn<Start>().mockResolvedValueOnce(work).mockResolvedValueOnce(guard);
+		work.turn.mockResolvedValue({ text: "Evidence" });
+		guard.turn.mockResolvedValue(stopped("All done"));
 		const runs = new AutomationRuns({ historyFile, start });
-		const original = launch(runs);
+		launch(runs);
+		expect(() => runs.rename(owner, id, "Renamed")).toThrow(AutomationBusy);
+		expect(() => runs.delete(owner, id)).toThrow(AutomationBusy);
 		await settle();
 		expect(runs.get(owner, id)).toMatchObject({ status: "stopped", report: "All done" });
 
-		expect(() => runs.relaunch("mallory", id)).toThrow(AutomationNotFound);
-		expect(() => runs.relaunch(owner, "missing")).toThrow(AutomationNotFound);
-
-		const attempt = runs.relaunch(owner, id);
-		expect(attempt.id).not.toBe(id);
-		expect(attempt).toMatchObject({ name: original.draft.name, status: "working" });
-		expect(attempt.setupFile).toBe(original.setupFile);
-		expect(attempt.draft).toEqual(original.draft);
-
-		// The live attempt cannot be renamed, deleted, or relaunched again.
-		expect(() => runs.rename(owner, attempt.id, "Renamed")).toThrow(AutomationBusy);
-		expect(() => runs.delete(owner, attempt.id)).toThrow(AutomationBusy);
-		expect(() => runs.relaunch(owner, attempt.id)).toThrow(AutomationBusy);
-		runs.stop(owner, attempt.id);
-		liveWork.turn.mockResolvedValue({ text: "too late" });
-
-		expect(runs.rename(owner, attempt.id, "Renamed")).toMatchObject({ name: "Renamed" });
-		expect(history().find((run) => run.id === attempt.id)?.name).toBe("Renamed");
-		expect(() => runs.rename(owner, attempt.id, "  ")).toThrow(AutomationInput);
-		expect(() => runs.rename(owner, attempt.id, "x".repeat(81))).toThrow(AutomationInput);
-		expect(() => runs.rename("mallory", attempt.id, "x")).toThrow(AutomationNotFound);
-		expect(() => runs.delete("mallory", attempt.id)).toThrow(AutomationNotFound);
-		runs.delete(owner, attempt.id);
-		expect(runs.get(owner, attempt.id)).toBeUndefined();
-		expect(history().some((run) => run.id === attempt.id)).toBe(false);
+		expect(runs.rename(owner, id, "Renamed")).toMatchObject({ name: "Renamed" });
+		expect(history()[0]?.name).toBe("Renamed");
+		expect(() => runs.rename(owner, id, "  ")).toThrow(AutomationInput);
+		expect(() => runs.rename(owner, id, "x".repeat(81))).toThrow(AutomationInput);
+		expect(() => runs.rename("mallory", id, "x")).toThrow(AutomationNotFound);
+		expect(() => runs.delete("mallory", id)).toThrow(AutomationNotFound);
+		runs.delete(owner, id);
+		expect(runs.get(owner, id)).toBeUndefined();
+		expect(history()).toEqual([]);
 		await runs.close();
-		const reopened = new AutomationRuns({ historyFile, start: async () => liveWork });
-		const replacement = reopened.relaunch(owner, id);
-		expect(replacement.id).not.toBe(attempt.id);
-		expect(reopened.get(owner, attempt.id)).toBeUndefined();
+		const reopened = new AutomationRuns({ historyFile, start });
+		expect(reopened.get(owner, id)).toBeUndefined();
 		await reopened.close();
 	});
 

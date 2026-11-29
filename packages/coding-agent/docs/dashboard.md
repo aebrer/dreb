@@ -212,11 +212,12 @@ or event triggers and no TUI launch command.
 The host validates the approved selections in the actual work project. An
 unavailable model, missing credentials, or invalid tool selection surfaces as a
 failure before work starts; the host does not drop tools or substitute choices.
-Runs use the name from the approved draft without an automatic title-model
-call. When the host starts the run, it closes setup and leaves the transcript
-open for reading. The setup chat no longer steers that run. Resume setup from
-history to revise it; approving a new draft starts a separate run without
-changing the original draft or decisions.
+The automation keeps the setup session's title from the usual Session naming
+and rename paths. Approval starts a run linked to that session; it does not
+replace the entry in Automate. Dashboard closes the setup runtime and leaves
+its transcript open for reading. Use **resume** on the setup's history row to
+revise it. Approving a new draft starts a separate run under the same setup
+entry without changing any earlier draft or decisions.
 
 #### Follow a run
 
@@ -249,19 +250,18 @@ same saved Orchestrator session. Dashboard never replays the interrupted turn
 on its own. Choosing **Stop** cancels retries and prevents a replacement from
 starting another turn.
 
-Live run cards show the job name, status, elapsed time, compactions, and latest
-guard decision. Choose **Stop** to end a running job. Open the run for its
-transcripts and **Decision history**, which lists accepted decisions in order
-with their times and reports. The transcripts use the same views as Session
-and subagent drill-ins. Work and guard replies stream as they are written.
-Saved transcripts are readable without starting a runtime and use the usual
-image preview and original controls.
+**Open** follows the conversation that's currently running, or the one that
+ran most recently. **Run details** lists the status, elapsed time, compactions,
+latest Guard decision, and decision history. Use its links to open the original
+setup chat, the Orchestrator, or a specific Guard review. Setup opens in
+Session; Orchestrator and Guard transcripts use the read-only subagent
+drill-down. If a running role needs an answer, **Open** brings up the normal
+Session prompt. Live replies update in the drill-down, and opening a saved
+transcript does not start a runtime.
 
-Past runs are grouped by work directory. Open the Markdown **Final report**
-from history; a run that could not start shows its configuration error there.
-**Relaunch** starts a fresh attempt from the exact approved draft, with a new
-record link. **Rename** changes the job title, and **Delete** drops the run from
-history without touching the files it produced.
+Setup history uses the same Fleet grouping and title, resume, rename, and
+delete controls. **Stop runtime** stops a live run. **Final report** shows the
+Markdown report, or the configuration error if the run could not start.
 
 If Dashboard restarts during work or review, the run is marked **interrupted**.
 It is not resumed or replayed automatically. Reports for manual Stop and

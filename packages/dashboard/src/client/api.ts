@@ -153,18 +153,18 @@ export const api = {
 		request<RuntimeInfoDto>(`/api/automations/${encodeURIComponent(id)}/resume-setup`, json({ cwd })),
 	stopAutomation: (id: string) =>
 		request<{ ok: true; warning?: string }>(`/api/automations/${encodeURIComponent(id)}/stop`, json({})),
-	relaunchAutomation: (id: string) =>
-		request<AutomationRun>(`/api/automations/${encodeURIComponent(id)}/relaunch`, json({})),
 	renameAutomation: (id: string, name: string) =>
 		request<AutomationRun>(`/api/automations/${encodeURIComponent(id)}`, jsonWithMethod("PATCH", { name })),
 	deleteAutomation: (id: string) =>
 		request<{ ok: true }>(`/api/automations/${encodeURIComponent(id)}`, { method: "DELETE" }),
 	automationTranscript: (id: string, ref: string, signal?: AbortSignal) =>
-		request<{ messages: unknown[]; running: boolean; streamMessage?: RpcSessionState["streamMessage"] }>(
-			`/api/automations/${encodeURIComponent(id)}/transcripts/${encodeURIComponent(ref)}`,
-			{ signal },
-		),
-	createRuntime: (cwd: string, opts: { sessionPath?: string; firstPrompt?: string } = {}) =>
+		request<{
+			messages: unknown[];
+			running: boolean;
+			title?: string;
+			streamMessage?: RpcSessionState["streamMessage"];
+		}>(`/api/automations/${encodeURIComponent(id)}/transcripts/${encodeURIComponent(ref)}`, { signal }),
+	createRuntime: (cwd: string, opts: { sessionPath?: string; firstPrompt?: string; automationSetup?: boolean } = {}) =>
 		request<RuntimeInfoDto>("/api/runtimes", json({ cwd, ...opts })),
 	stopRuntime: (key: string) => request<{ ok: true }>(`/api/runtimes/${key}`, { method: "DELETE" }),
 	runtime: (key: string, signal?: AbortSignal) => request<RuntimeInfoDto>(`/api/runtimes/${key}`, { signal }),

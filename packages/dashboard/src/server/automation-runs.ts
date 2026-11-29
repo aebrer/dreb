@@ -88,6 +88,8 @@ function stored(value: unknown): value is StoredRun {
 		Number.isSafeInteger(value.compactions) &&
 		value.compactions >= 0 &&
 		(value.workFile === undefined || typeof value.workFile === "string") &&
+		(value.lastSession === undefined ||
+			(typeof value.lastSession === "string" && /^(work|guard-(0|[1-9]\d*))$/.test(value.lastSession))) &&
 		strings(value.guardFiles) &&
 		(value.report === undefined || typeof value.report === "string") &&
 		(value.reviewIssue === undefined || typeof value.reviewIssue === "string") &&
@@ -354,8 +356,11 @@ export class AutomationRuns {
 			[...this.live.values()]
 				.filter(({ run }) => run.owner === owner)
 				.map(async (live) => {
-					const children = [...live.children];
-					if (live.run.status === "reviewing") children.reverse();
+					const { run } = live;
+					const file = run.lastSession?.startsWith("guard-")
+						? run.guardFiles[Number(run.lastSession.slice(6))]
+						: run.workFile;
+					const children = [...live.children].filter((child) => child.file === file);
 					const states = await Promise.all(
 						children.map(async (child) => {
 							try {
@@ -388,20 +393,20 @@ export class AutomationRuns {
 		}
 	}
 
-	private register(
+	launch(
 		owner: string,
 		id: string,
 		setupFile: string,
 		draft: AutomationDraft,
-		name: string | undefined,
-		setupSession: AutomationRun["setupSession"],
+		setupSession?: AutomationRun["setupSession"],
 	): AutomationRun {
 		if (this.closed) throw new Error("Automation service closed");
 		if (this.runs.has(id)) throw new Error("Automation already launched for this setup");
+		const name = draft.name?.trim();
 		const run: StoredRun = {
 			id,
 			owner,
-			...(name?.trim() ? { name: name.trim() } : {}),
+			...(name ? { name } : {}),
 			setupFile,
 			...(setupSession ? { setupSession: { ...setupSession } } : {}),
 			draft: structuredClone(draft),
@@ -427,32 +432,6 @@ export class AutomationRuns {
 			this.finish(live, "failed", `Automation failed to start: ${errorMessage(err)}`);
 		});
 		return snapshot(run);
-	}
-
-	launch(
-		owner: string,
-		setupKey: string,
-		setupFile: string,
-		draft: AutomationDraft,
-		setupSession?: AutomationRun["setupSession"],
-	): AutomationRun {
-		return this.register(owner, setupKey, setupFile, draft, draft.name, setupSession);
-	}
-
-	/** Start a fresh attempt from a finished run's exact approved draft and setup transcript. */
-	relaunch(owner: string, id: string): AutomationRun {
-		const source = this.runs.get(id);
-		if (source?.owner !== owner) throw new AutomationNotFound("Automation not found");
-		if (this.live.has(id)) throw new AutomationBusy("Automation is still running");
-		if (source.endedAt === undefined) throw new AutomationBusy("Automation has not finished");
-		return this.register(
-			owner,
-			randomUUID(),
-			source.setupFile,
-			source.draft,
-			source.name ?? source.draft.name,
-			source.setupSession,
-		);
 	}
 
 	rename(owner: string, id: string, name: string): AutomationRun {
@@ -532,6 +511,7 @@ export class AutomationRuns {
 		const work = await this.acquire(live, "orchestrator");
 		if (!this.current(live) || !work) return;
 		run.workFile = work.file;
+		run.lastSession = "work";
 		this.persist("the work transcript reference");
 		let feedback: string | undefined;
 		const counts = new Map<string, number>();
@@ -566,6 +546,7 @@ export class AutomationRuns {
 			await this.release(live, guard);
 			if (!this.current(live)) return;
 			run.status = "working";
+			run.lastSession = "work";
 			this.persist("the start of the next work turn");
 		}
 	}
@@ -581,6 +562,7 @@ export class AutomationRuns {
 				if (!this.current(live) || !guard) return;
 				const nudge = prompt !== undefined;
 				if (prompt === undefined) {
+					run.lastSession = `guard-${run.guardFiles.length}`;
 					run.guardFiles.push(guard.file);
 					this.persist("a guard transcript reference");
 					prompt = reviewPrompt(run, this.now(), evidence);

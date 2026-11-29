@@ -777,9 +777,35 @@ describe("automation inventory and saved records", () => {
 			startedAt,
 			compactions: 2,
 			decisions: [{ action: "continue", report: "more evidence needed", at: startedAt }],
-			setupFile: "setup.jsonl",
-			workFile: "work.jsonl",
-			guardFiles: ["guard-a.jsonl", "guard-b.jsonl"],
+			setupFile: `${cwd}/${id}-setup.jsonl`,
+			workFile: `${cwd}/${id}-work.jsonl`,
+			guardFiles: [`${cwd}/${id}-guard-a.jsonl`, `${cwd}/${id}-guard-b.jsonl`],
+		};
+	}
+
+	function automationInventory(runs: AutomationRun[]): Awaited<ReturnType<typeof api.automations>> {
+		return {
+			runs,
+			diskSetups: runs.map((r) => ({
+				id: `setup-${r.id}`,
+				path: r.setupFile,
+				cwd: r.draft.cwd,
+				name: r.draft.name,
+				messageCount: 2,
+				firstMessage: "Original setup message",
+				created: new Date(r.startedAt).toISOString(),
+				modified: new Date(r.endedAt ?? r.startedAt).toISOString(),
+			})),
+			runSessions: Object.fromEntries(
+				runs
+					.filter((r) => !r.endedAt)
+					.map((r) => {
+						const runtime = runtimeInfo(r.id, r.draft.cwd);
+						runtime.createdAt = new Date(r.startedAt).toISOString();
+						runtime.state.sessionFile = r.status === "reviewing" ? r.guardFiles.at(-1) : r.workFile;
+						return [r.id, runtime];
+					}),
+			),
 		};
 	}
 
@@ -796,18 +822,18 @@ describe("automation inventory and saved records", () => {
 			{ ...run("old-a", "/a", 1, "interrupted"), endedAt: 2 },
 			{ ...run("old-b", "/a", 0, "stopped"), endedAt: 3 },
 		];
-		const first = Promise.withResolvers<{ runs: AutomationRun[] }>();
+		const first = Promise.withResolvers<Awaited<ReturnType<typeof api.automations>>>();
 		const inventory = vi.mocked(api.automations).mockClear();
-		inventory.mockReturnValueOnce(first.promise).mockResolvedValue({
-			runs: [...past, ...live].reverse().map((r) => ({ ...r, compactions: 4 })),
-		});
+		inventory
+			.mockReturnValueOnce(first.promise)
+			.mockResolvedValue(automationInventory([...past, ...live].reverse().map((r) => ({ ...r, compactions: 4 }))));
 		const stop = vi.mocked(api.stopAutomation).mockClear().mockResolvedValueOnce({ ok: true });
 		const store = makeStore();
 		const { container: el, dispose } = mountDisposable(() => <AutomateScreen store={store} />);
 		try {
 			await vi.advanceTimersByTimeAsync(30_000);
 			expect(inventory).toHaveBeenCalledTimes(1);
-			first.resolve({ runs: [...live, ...past] });
+			first.resolve(automationInventory([...live, ...past]));
 			await vi.advanceTimersByTimeAsync(0);
 			const names = (parent: ParentNode) =>
 				Array.from(parent.querySelectorAll(".session-title .name"), (e) => e.textContent);
@@ -877,7 +903,7 @@ describe("automation inventory and saved records", () => {
 
 	it("opens each saved transcript and the run report without creating or hydrating a runtime", async () => {
 		const saved = { ...run("run/one", "/project", 0, "stopped"), endedAt: 62_000, report: "Saved final report body" };
-		vi.mocked(api.automations).mockResolvedValue({ runs: [saved] });
+		vi.mocked(api.automations).mockResolvedValue(automationInventory([saved]));
 		vi.mocked(api.automationTranscript)
 			.mockClear()
 			.mockImplementation(async (_, ref) => ({
@@ -905,7 +931,7 @@ describe("automation inventory and saved records", () => {
 				),
 			);
 			expect(el.querySelector("textarea")).toBeNull();
-			el.querySelector<HTMLAnchorElement>('main a[href="#/automate"]')!.click();
+			el.querySelector<HTMLAnchorElement>('a.back[href="#/automate"], main a[href="#/automate"]')!.click();
 		}
 		expect(vi.mocked(api.automationTranscript).mock.calls.map(([id, ref]) => [id, ref])).toEqual(
 			["setup", "work", "guard-0", "guard-1"].map((ref) => [saved.id, ref]),
@@ -918,7 +944,7 @@ describe("automation inventory and saved records", () => {
 	it("keeps the read window across live refreshes and stops polling once the run is finished", async () => {
 		vi.useFakeTimers();
 		const live = run("live-run", "/p", 0, "working");
-		vi.mocked(api.automations).mockResolvedValue({ runs: [live] });
+		vi.mocked(api.automations).mockResolvedValue(automationInventory([live]));
 		const oldest = "oldest message in the record";
 		let payload: unknown[] = [
 			{ role: "user", content: oldest },
@@ -1137,12 +1163,11 @@ describe("app store integration", () => {
 		window.location.hash = "#/";
 		const setup = runtimeInfo("setup-key", "/home/test");
 		const firstPrompt = "Draft a release plan";
-		const createSetup = vi.mocked(api.setupAutomation).mockClear();
+		const createSetup = vi.mocked(api.createRuntime).mockClear();
 		createSetup.mockImplementationOnce(async () => {
 			vi.mocked(api.automations).mockResolvedValueOnce({ runs: [], setups: [setup] });
 			return setup;
 		});
-		vi.mocked(api.createRuntime).mockClear();
 		vi.mocked(api.hydrate).mockClear();
 		const el = mount(() => <App />);
 		el.querySelector<HTMLAnchorElement>('nav a[href="#/automate"]')!.click();
@@ -1169,14 +1194,14 @@ describe("app store integration", () => {
 			expect(open).toBeDefined();
 			return open!;
 		});
-		expect(createSetup).toHaveBeenCalledExactlyOnceWith(setup.cwd, firstPrompt);
+		expect(createSetup).toHaveBeenCalledExactlyOnceWith(setup.cwd, { firstPrompt, automationSetup: true });
 		expect(window.location.hash).toBe("#/automate");
 		expect(el.querySelector(".composer textarea")).toBeNull();
 		expect(api.hydrate).not.toHaveBeenCalled();
 		open.click();
 		await vi.waitFor(() => expect(el.querySelector(".composer textarea")).not.toBeNull());
 		expect(window.location.hash).toBe("#/automate/setup/setup-key");
-		expect(api.createRuntime).not.toHaveBeenCalled();
+		expect(api.setupAutomation).not.toHaveBeenCalled();
 	});
 
 	it("viewed session toasts render as banners instead of app-global toasts", async () => {

@@ -79,17 +79,23 @@ function stableRuntimeOrder(a: RuntimeInfoDto, b: RuntimeInfoDto): number {
 // Metadata may still be loading, and a new session's file exists only after its first
 // assistant reply. Match exact file identity, never CWD/name/session ID, and never
 // silently replace original creation with the current runtime's start.
-function originalCreation(inventory: readonly SessionInfoDto[]): (runtime: RuntimeInfoDto) => number | undefined {
+const runtimeFile = (runtime: RuntimeInfoDto) => runtime.state.sessionFile;
+
+function originalCreation(
+	inventory: readonly SessionInfoDto[],
+	fileOf = runtimeFile,
+): (runtime: RuntimeInfoDto) => number | undefined {
 	const createdByFile = new Map(inventory.map((session) => [session.path, timestamp(session.created)] as const));
-	return (runtime) => (runtime.state.sessionFile ? createdByFile.get(runtime.state.sessionFile) : undefined);
+	return (runtime) => createdByFile.get(fileOf(runtime) ?? "");
 }
 
 /** Live runtimes that "Session created" must list last because no saved creation date matches them. */
 export function countUnknownOriginalCreation(
 	runtimes: readonly RuntimeInfoDto[],
 	inventory: readonly SessionInfoDto[],
+	fileOf = runtimeFile,
 ): number {
-	const created = originalCreation(inventory);
+	const created = originalCreation(inventory, fileOf);
 	return runtimes.filter((runtime) => created(runtime) === undefined).length;
 }
 
@@ -98,8 +104,16 @@ export function sortFleetRuntimes(
 	inventory: readonly SessionInfoDto[],
 	sort: FleetSortPreference,
 	name: (runtime: RuntimeInfoDto) => string = runtimeDisplayName,
+	fileOf = runtimeFile,
 ): RuntimeInfoDto[] {
-	const created = sort.key === "created" ? originalCreation(inventory) : () => undefined;
+	const created = originalCreation(inventory, fileOf);
+	const stable =
+		fileOf === runtimeFile
+			? stableRuntimeOrder
+			: (a: RuntimeInfoDto, b: RuntimeInfoDto) =>
+					a.cwd.localeCompare(b.cwd) ||
+					compareValues(created(a) ?? timestamp(a.createdAt), created(b) ?? timestamp(b.createdAt), "asc") ||
+					identityOrder(fileOf(a) ?? a.key, fileOf(b) ?? b.key);
 	const value = (runtime: RuntimeInfoDto): SortValue => {
 		switch (sort.key) {
 			case "activity":
@@ -118,7 +132,7 @@ export function sortFleetRuntimes(
 	};
 	return runtimes
 		.map((runtime) => ({ runtime, value: value(runtime) }))
-		.sort((a, b) => compareValues(a.value, b.value, sort.direction) || stableRuntimeOrder(a.runtime, b.runtime))
+		.sort((a, b) => compareValues(a.value, b.value, sort.direction) || stable(a.runtime, b.runtime))
 		.map(({ runtime }) => runtime);
 }
 
@@ -128,6 +142,7 @@ export function sortFleetDiskGroups(
 	inventory: readonly SessionInfoDto[],
 	runtimes: readonly RuntimeInfoDto[],
 	preference: FleetSortPreference,
+	fileOf = runtimeFile,
 ): FleetDiskGroup[] {
 	// Past sessions do not have a current runtime start. Keep their usual presentation
 	// in this explicitly live-only mode, independently of its selected direction.
@@ -147,7 +162,7 @@ export function sortFleetDiskGroups(
 				return timestamp(session.modified);
 		}
 	};
-	const liveFiles = new Set(runtimes.map((runtime) => runtime.state.sessionFile).filter(Boolean));
+	const liveFiles = new Set(runtimes.map(fileOf).filter(Boolean));
 	const groups = new Map<string, SessionInfoDto[]>();
 	for (const session of inventory) {
 		if (liveFiles.has(session.path)) continue;

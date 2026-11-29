@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SessionManager } from "@dreb/coding-agent";
 import { RpcClient } from "@dreb/coding-agent/rpc";
 import { chromium, devices, type Locator, type Page } from "playwright";
 import { expect, it, vi } from "vitest";
@@ -15,6 +16,7 @@ import type { AutomationDraft, AutomationRun } from "../src/shared/automation.js
 const provider = "offline-fixture";
 const model = "inventory-model";
 const request = "Inventory the work directory.";
+const setupTitle = "Inventory setup";
 const instructions = "Inventory the work directory and include a file count.";
 const inventory = "Inventory: manifest.txt.";
 const fixtureTool = "inventory_fixture";
@@ -90,9 +92,9 @@ function scriptedModel(draft: AutomationDraft) {
 					["bash", "web_fetch", "subagent", "ask_user", "automation_options", "propose_automation"].sort(),
 				),
 			);
-			switch (++calls.setup) {
-				case 1:
-					expect(last?.role).toBe("user");
+			calls.setup++;
+			switch (last?.role === "tool" ? last.tool_call_id : last?.role) {
+				case "user":
 					expect(content).toContain(request);
 					return toolCall("proposal1", "propose_automation", {
 						...draft,
@@ -100,14 +102,14 @@ function scriptedModel(draft: AutomationDraft) {
 						orchestrator: { ...draft.orchestrator, tools: initialTools.orchestrator },
 						guard: { ...draft.guard, tools: initialTools.guard },
 					});
-				case 2:
+				case "proposal1":
 					expect(last).toEqual({
 						role: "tool",
 						tool_call_id: "proposal1",
 						content: `Not approved. The user requested these changes:\n${toolRequest}`,
 					});
 					return toolCall("proposal2", "propose_automation", draft);
-				case 3: // Launch can close the setup child before this completion is requested.
+				case "proposal2": // Launch can close the setup child before this completion is requested.
 					expect(last).toMatchObject({ role: "tool", tool_call_id: "proposal2" });
 					expect(content).toContain("Approval sent");
 					return { content: "The revised inventory is approved." };
@@ -280,14 +282,23 @@ async function startSetup(page: Page, base: string, cwd: string, firstPrompt?: s
 	await page.waitForURL(/#\/automate\/setup\//);
 }
 
-async function openRunDetails(card: Locator, status: AutomationRun["status"]) {
-	const summary = card.getByText(`Run details · ${status}`, { exact: true });
-	if (!(await summary.evaluate((element) => (element.parentElement as { open?: boolean } | null)?.open))) {
-		await summary.click();
-	}
+const transcriptHash = (id: string, ref: string) => `#/automation/${encodeURIComponent(id)}/${ref}`;
+const runSummary = (target: Page | Locator, status: AutomationRun["status"]) =>
+	target.locator(`summary:text-is("Run details · ${status}")`);
+const runDetails = (target: Locator, status: AutomationRun["status"]) =>
+	target.locator("details").filter({ has: runSummary(target.page(), status) });
+const runReportLink = (target: Page | Locator, id: string) =>
+	target.locator(`a[href="${transcriptHash(id, "report")}"]`);
+const detailsForFinishedRun = (target: Locator, run: AutomationRun) =>
+	runDetails(target, run.status).filter({ has: runReportLink(target.page(), run.id) });
+
+async function openRunDetails(details: Locator, status: AutomationRun["status"]) {
+	const summary = runSummary(details, status);
+	await summary.waitFor();
+	if ((await details.getAttribute("open")) === null) await summary.click();
 }
 
-it("approves revised role tools, reads and relaunches through the mobile dashboard and real RPC children", async ({
+it("approves revised role tools and reviews two separately approved runs in the mobile dashboard", async ({
 	onTestFinished,
 }) => {
 	const home = await mkdtemp(join(tmpdir(), "dreb-automation-"));
@@ -341,9 +352,7 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 		let text = "";
 		for await (const chunk of req) text += chunk;
 		titleRequests.push(JSON.parse(text));
-		res.writeHead(200, { "content-type": "text/event-stream" }).end(
-			stream({ content: "Inventory setup" }, titleModel),
-		);
+		res.writeHead(200, { "content-type": "text/event-stream" }).end(stream({ content: setupTitle }, titleModel));
 	});
 	const titleOrigin = await listen(titleServer);
 	onTestFinished(() => titleServer[Symbol.asyncDispose]());
@@ -420,78 +429,98 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 	const composer = page.getByPlaceholder(/^Message dreb/);
 	const back = page.getByRole("link", { name: /^← Automate$/i });
 	const main = page.getByRole("main");
+	const header = page.locator("header.session-bar");
+	const footer = page.locator("footer.dock");
+	const assertArchive = async (title: string, kind: "setup" | "role", live = false) => {
+		await header.getByRole("link", { name: "← Automate", exact: true }).waitFor();
+		await header.getByText(title, { exact: true }).waitFor();
+		await footer.getByText("This transcript is read-only.", { exact: true }).waitFor();
+		if (kind === "setup") {
+			expect(await button(footer, "read-only").isDisabled()).toBe(true);
+		} else {
+			await header.getByText("automation", { exact: true }).waitFor();
+			if (!live) await header.locator(".chip-idle").filter({ hasText: "read-only" }).waitFor();
+		}
+		expect(await composer.count()).toBe(0);
+	};
 	await page.goto(`${base}/#/automate`, { waitUntil: "domcontentloaded" });
-	await startSetup(page, base, cwd);
-	await composer.fill(request);
-	await page.locator('input[type="file"][accept="image/*"]').setInputFiles({
-		name: "inventory.png",
-		mimeType: "image/png",
-		buffer: screenshot,
-	});
-	await page.getByRole("button", { name: "send ↵", exact: true }).click();
 	const proposal = (text: string) => page.getByRole("region", { name: "Automation draft" }).filter({ hasText: text });
 	const assertToolLists = async (card: Locator, orchestrator: string[], guard: string[]) => {
 		const text = await card.innerText();
 		expect(text).toContain(`Orchestrator: ${JSON.stringify({ provider, model, tools: orchestrator })}`);
 		expect(text).toContain(`Guard: ${JSON.stringify({ provider, model, tools: guard })}`);
 	};
-	const first = proposal(request);
-	await first.waitFor();
-	await assertToolLists(first, initialTools.orchestrator, initialTools.guard);
-	const submitRevisions = button(first, "submit");
-	const revisionField = first.getByRole("textbox", { name: "Or describe the changes you want" });
-	expect(await submitRevisions.isDisabled()).toBe(true);
-	await revisionField.fill("  \n ");
-	expect(await submitRevisions.isDisabled()).toBe(true);
-	await revisionField.fill(toolRequest);
-	expect(stub.calls.setup).toBe(1);
-	expect((await list()).runs).toEqual([]);
-	await submitRevisions.click();
-	// Positive control: titling is enabled and the separate provider receives the setup request.
-	await expect.poll(() => titleRequests.length, { timeout: 15_000 }).toBe(1);
-	expect(titleRequests[0].model).toBe(titleModel);
-	expect(JSON.stringify(titleRequests[0].messages)).toContain(request);
-	const revised = proposal(instructions);
-	await revised.waitFor();
-	await assertToolLists(revised, draft.orchestrator.tools, draft.guard.tools);
-	await revised.getByText("Approve", { exact: true }).click();
-	const before = await list();
-	expect(before.runs).toEqual([]);
-	expect(before.setups).toHaveLength(1);
-	expect(await (await page.request.get(`${base}/api/fleet/live`)).json()).toMatchObject({ runtimes: [] });
-	const clientsBeforeApproval = spawnClient.mock.calls.length; // Includes the dashboard settings utility.
-	await revised.getByRole("button", { name: "submit", exact: true }).click();
-
-	// Host closes setup on launch. The user can still read what they asked for and leave via Automate.
-	await composer.waitFor({ state: "hidden" });
-	await main.locator(".entry.user .entry-body").filter({ hasText: request }).waitFor();
-	await back.click();
+	const approveNewSetup = async (existingRuns: number) => {
+		const previousSetupCalls = stub.calls.setup;
+		await startSetup(page, base, cwd);
+		await composer.fill(request);
+		await page.locator('input[type="file"][accept="image/*"]').setInputFiles({
+			name: "inventory.png",
+			mimeType: "image/png",
+			buffer: screenshot,
+		});
+		await button(page, "send ↵").click();
+		const first = proposal(request);
+		await first.waitFor();
+		await assertToolLists(first, initialTools.orchestrator, initialTools.guard);
+		const submitRevisions = button(first, "submit");
+		const revisionField = first.getByRole("textbox", { name: "Or describe the changes you want" });
+		expect(await submitRevisions.isDisabled()).toBe(true);
+		await revisionField.fill("  \n ");
+		expect(await submitRevisions.isDisabled()).toBe(true);
+		await revisionField.fill(toolRequest);
+		expect(stub.calls.setup).toBe(previousSetupCalls + 1);
+		expect((await list()).runs).toHaveLength(existingRuns);
+		await submitRevisions.click();
+		// Positive control: the separate title provider receives the setup request.
+		await expect.poll(() => titleRequests.length, { timeout: 15_000 }).toBe(existingRuns + 1);
+		expect(titleRequests[existingRuns].model).toBe(titleModel);
+		expect(JSON.stringify(titleRequests[existingRuns].messages)).toContain(request);
+		const revised = proposal(instructions);
+		await revised.waitFor();
+		await assertToolLists(revised, draft.orchestrator.tools, draft.guard.tools);
+		await revised.getByText("Approve", { exact: true }).click();
+		const before = await list();
+		expect(before.runs).toHaveLength(existingRuns);
+		expect(before.setups).toHaveLength(1);
+		expect(await (await page.request.get(`${base}/api/fleet/live`)).json()).toMatchObject({ runtimes: [] });
+		const clientsBeforeApproval = spawnClient.mock.calls.length;
+		await button(revised, "submit").click();
+		// Setup closes on launch but its conversation remains readable.
+		await composer.waitFor({ state: "hidden" });
+		await main.locator(".entry.user .entry-body").filter({ hasText: request }).waitFor();
+		await back.click();
+		return clientsBeforeApproval;
+	};
+	const clientsBeforeApproval = await approveNewSetup(0);
 	const past = pastSessions(page);
 	const unresolved = liveSessions(page).getByRole("article");
 	try {
-		await unresolved.getByText(/Guard stopped without calling a decision tool/).waitFor();
+		await runDetails(unresolved, "reviewing")
+			.getByText(/Guard stopped without calling a decision tool/)
+			.waitFor();
+		await unresolved.locator(`.session-title .name:text-is("${setupTitle}")`).waitFor();
 		await expect.poll(() => stub.calls.guard, { timeout: 15_000 }).toBe(4);
 		expect((await list()).runs[0]).toMatchObject({ status: "reviewing", decisions: [] });
 		expect(stub.calls.worker).toBe(4);
 		await button(unresolved, "stop runtime").click();
-		await past.getByRole("row").getByText("Run details · stopped", { exact: true }).waitFor();
+		await runSummary(past.getByRole("row"), "stopped").waitFor();
 	} finally {
 		stub.finishCanceledGuard();
 	}
-	const failedCard = past
-		.getByRole("row")
-		.filter({ hasText: "Run details · stopped" })
-		.filter({ hasNotText: feedback });
-	await openRunDetails(failedCard, "stopped");
-	await failedCard.getByRole("link", { name: "Final report" }).click();
+	const [failed] = (await list()).runs;
+	expect(failed).toMatchObject({ draft, status: "stopped", decisions: [] });
+	const failedDetails = detailsForFinishedRun(past, failed);
+	const failedCard = past.getByRole("row").filter({ has: runReportLink(page, failed.id) });
+	await failedCard.locator(`.fleet-name-cell > .name:text-is("${setupTitle}")`).waitFor();
+	await openRunDetails(failedDetails, "stopped");
+	await failedDetails.getByRole("link", { name: "Final report", exact: true }).click();
 	await main.getByText(/Stopped by user/).waitFor();
 	await back.click();
 	await failedCard.waitFor();
 	expect(await button(liveSessions(page), "open").count()).toBe(0);
-	const [failed] = (await list()).runs;
-	expect(failed).toMatchObject({ draft, status: "stopped", decisions: [] });
-	const setupCalls = stub.calls.setup;
-	expect([2, 3]).toContain(setupCalls);
+	expect([2, 3]).toContain(stub.calls.setup);
+	expect(await button(failedCard, "Relaunch").count()).toBe(0);
 	expect(spawnClient).toHaveBeenCalledTimes(clientsBeforeApproval + 2); // worker, failed guard
 	// All roles load the project normally but keep their transcripts outside Fleet history.
 	const launchSpawns = spawnClient.mock.calls.slice(clientsBeforeApproval);
@@ -501,12 +530,25 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 		expect(options?.args).not.toContain("--no-extensions");
 	}
 
+	const clientsBeforeSecondApproval = await approveNewSetup(1);
+	const setupCalls = stub.calls.setup;
 	// The provider sends text first and cannot finish until the browser has read it.
-	const active = liveSessions(page);
-	const workerTranscript = active.getByRole("link", { name: "Orchestrator", exact: true });
+	const active = liveSessions(page).getByRole("article");
+	const working = runDetails(active, "working");
+	const workerTranscript = working.getByRole("link", { name: "Orchestrator", exact: true });
+	let activeRun!: AutomationRun;
 	try {
-		await failedCard.getByRole("button", { name: "Relaunch", exact: true }).click();
-		await workerTranscript.click();
+		await workerTranscript.waitFor(); // The live Run details disclosure is open by default.
+		await active.locator(`.session-title .name:text-is("${setupTitle}")`).waitFor();
+		await active.locator(".session-meta").getByText(`${provider}/${model}`, { exact: true }).waitFor();
+		await active
+			.locator(".subagents")
+			.getByText(/2 running/)
+			.waitFor();
+		activeRun = (await list()).runs.find(({ id }) => id !== failed.id)!;
+		await button(active, "open").click();
+		await page.waitForURL(`${base}/${transcriptHash(activeRun.id, "work")}`);
+		await assertArchive("Orchestrator transcript", "role", true);
 		await expect.poll(() => stub.calls.background, { timeout: 15_000 }).toBe(2);
 		expect((await list()).runs.find(({ id }) => id !== failed.id)).toMatchObject({
 			status: "working",
@@ -530,8 +572,8 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 
 		// The guard's question waits for the user to return to Automate and explicitly open the run.
 		await back.click();
-		const attentionCard = active.getByRole("article").filter({ has: page.locator(".chip-attention") });
-		await attentionCard.waitFor();
+		const attentionCard = active.filter({ has: page.locator(".chip-attention") });
+		await runSummary(attentionCard, "reviewing").waitFor();
 		expect(page.url()).toBe(`${base}/#/automate`);
 		await button(attentionCard, "open").click();
 		await page.waitForURL(/#\/automate\/setup\//);
@@ -546,7 +588,10 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 		expect(stub.calls.guard).toBe(7);
 		stub.finishWorker();
 		await back.click();
-		await active.getByRole("link", { name: "Guard 2", exact: true }).click();
+		await runDetails(active, "reviewing").getByRole("link", { name: "Guard 2", exact: true }).waitFor();
+		await button(active, "open").click();
+		await page.waitForURL(`${base}/${transcriptHash(activeRun.id, "guard-1")}`);
+		await assertArchive("Guard 2 review", "role", true);
 		await main.getByText(conclusion, { exact: true }).waitFor();
 		expect((await list()).runs.find(({ id }) => id !== failed.id)?.status).toBe("reviewing");
 	} finally {
@@ -556,14 +601,12 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 		stub.finishGuard();
 	}
 	await back.click();
-	const completedCard = past
-		.getByRole("row")
-		.filter({ hasText: "Run details · stopped" })
-		.filter({ hasText: feedback });
-	await completedCard.waitFor();
-	await openRunDetails(completedCard, "stopped");
-	await completedCard.getByText("Decision history", { exact: true }).click();
-	const accepted = completedCard.locator(".automation-decisions li");
+	const completedCard = past.getByRole("row").filter({ has: runReportLink(page, activeRun.id) });
+	const completedDetails = runDetails(completedCard, "stopped");
+	await completedCard.locator(`.fleet-name-cell > .name:text-is("${setupTitle}")`).waitFor();
+	await openRunDetails(completedDetails, "stopped");
+	await completedDetails.getByText("Decision history", { exact: true }).click();
+	const accepted = completedDetails.locator(".automation-decisions li");
 	expect(await accepted.count()).toBe(2);
 	await accepted.nth(0).getByText(feedback, { exact: true }).waitFor();
 	await accepted.nth(1).getByText(conclusion, { exact: true }).waitFor();
@@ -574,7 +617,6 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 	const run = finished.runs.find(({ id }) => id !== failed.id)!;
 	expect(run).toMatchObject({
 		draft,
-		setupFile: failed.setupFile,
 		status: "stopped",
 		report: stop,
 		decisions: [
@@ -582,6 +624,7 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 			{ action: "stop", report: stop },
 		],
 	});
+	expect(run.setupFile).not.toBe(failed.setupFile);
 	expect(run.workFile).not.toBe(failed.workFile);
 	expect(new Set(run.guardFiles).size).toBe(2);
 	expect(stub.calls).toEqual({ setup: setupCalls, worker: 11, guard: 10, background: 2 });
@@ -591,17 +634,25 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 	await expect.poll(() => pool.list().length, { timeout: 15_000 }).toBe(0);
 	// Both unattended roles executed a tool with triggerAfter: 1. No unattended context
 	// may reach the title provider, even though the setup chat uses it normally.
-	expect(titleRequests).toHaveLength(1);
-	expect(spawnClient).toHaveBeenCalledTimes(clientsBeforeApproval + 5); // relaunched worker and two reviews
+	expect(titleRequests).toHaveLength(2);
+	expect(spawnClient).toHaveBeenCalledTimes(clientsBeforeSecondApproval + 3); // worker and two reviews
 
-	// Open each saved record from the second card, then deep-reload it with every RPC child gone.
+	// The row's default Open follows the last run conversation, not the setup or report.
+	await button(completedCard, "open").click();
+	await page.waitForURL(`${base}/${transcriptHash(run.id, "guard-1")}`);
+	await assertArchive("Guard 2 review", "role");
+	await main.locator(".entry.assistant").getByText(conclusion, { exact: true }).waitFor();
+	await back.click();
+
+	// Open each explicit record from the second row, then deep-reload it with every RPC child gone.
 	const openSaved = async (label: string) => {
-		await openRunDetails(completedCard, "stopped");
-		await completedCard.getByRole("link", { name: label, exact: true }).click();
+		await openRunDetails(completedDetails, "stopped");
+		await completedDetails.getByRole("link", { name: label, exact: true }).click();
 		await back.waitFor();
 		await page.reload({ waitUntil: "domcontentloaded" });
 	};
 	await openSaved("Setup transcript");
+	await assertArchive(setupTitle, "setup");
 	await main.locator(".entry.user .entry-body").filter({ hasText: request }).waitFor();
 	const preview = main.getByRole("img", { name: "Uploaded image", exact: true });
 	await expect
@@ -612,26 +663,30 @@ it("approves revised role tools, reads and relaunches through the mobile dashboa
 	const original = await page.request.get(`${base}${previewUrl.replace(/\/preview$/, "/original")}`);
 	expect(original.ok()).toBe(true);
 	expect(await original.body()).toEqual(screenshot);
-	expect(await composer.count()).toBe(0);
 	await back.click();
 	await openSaved("Orchestrator");
+	await assertArchive("Orchestrator transcript", "role");
 	for (const text of [inventory, finalInventory]) await main.getByText(text, { exact: true }).waitFor();
 	await main.locator(".entry.user").filter({ hasText: feedback }).waitFor();
 	await back.click();
 	await openSaved("Guard 1");
+	await assertArchive("Guard 1 review", "role");
 	await main.getByText("continue_automation", { exact: true }).waitFor();
 	await back.click();
 	await openSaved("Guard 2");
+	await assertArchive("Guard 2 review", "role");
 	await main.locator(".entry.assistant").getByText(conclusion, { exact: true }).waitFor();
 	await back.click();
 	await openSaved("Final report");
+	await main.getByRole("heading", { name: "Final report", exact: true }).waitFor();
+	await main.getByText(`Run ${run.id} · read-only`, { exact: true }).waitFor();
 	await main.getByRole("heading", { name: "Inventory review", exact: true }).waitFor();
 	await main.getByText(conclusion, { exact: true }).waitFor();
 	await back.click();
 	await failedCard.waitFor();
 	await completedCard.waitFor();
 	expect((await list()).runs).toEqual(finished.runs);
-	expect(spawnClient).toHaveBeenCalledTimes(clientsBeforeApproval + 5);
+	expect(spawnClient).toHaveBeenCalledTimes(clientsBeforeSecondApproval + 3);
 }, 120_000);
 
 it("resumes a launched setup, revises the job, and launches the revised draft (owner note 1)", async ({
@@ -751,8 +806,9 @@ it("resumes a launched setup, revises the job, and launches the revised draft (o
 		deleteSession: async () => {
 			throw new Error("Unexpected delete");
 		},
-		renameSession: async () => {
-			throw new Error("Unexpected delete");
+		renameSession: async (path, name) => {
+			const renamed = SessionManager.renameSession(path, name);
+			if (!renamed.ok) throw new Error(renamed.error);
 		},
 	});
 	onTestFinished(() => app.closeDashboard());
@@ -783,21 +839,34 @@ it("resumes a launched setup, revises the job, and launches the revised draft (o
 	const back = page.getByRole("link", { name: /^← Automate$/i });
 	await back.click();
 	const past = pastSessions(page);
-	let card = past.getByRole("row").filter({ hasText: firstDraft.name });
-	await openRunDetails(card, "stopped");
-	await card.getByRole("link", { name: "Final report", exact: true }).click();
+	await runSummary(past, "stopped").waitFor();
+	const [firstRun] = (await list()).runs;
+	const card = past.getByRole("row").filter({ has: runReportLink(page, firstRun.id) });
+	const firstDetails = detailsForFinishedRun(card, firstRun);
+	await openRunDetails(firstDetails, "stopped");
+	await firstDetails.getByRole("link", { name: "Final report", exact: true }).click();
 	await page.getByRole("main").getByText("Reviewed the empty turn.", { exact: true }).waitFor();
 	await back.click();
 	await button(card, "rename").click();
 	const rename = page.getByRole("dialog", { name: "rename session", exact: true });
-	await rename.getByLabel("session name", { exact: true }).fill("First job renamed");
+	const renamedTitle = "Inventory planning";
+	await rename.getByLabel("session name", { exact: true }).fill(renamedTitle);
 	await button(rename, "rename").click();
-	await expect.poll(async () => (await list()).runs[0].name).toBe("First job renamed");
+	await card.getByText(renamedTitle, { exact: true }).waitFor();
 	await page.reload({ waitUntil: "domcontentloaded" });
-	card = past.getByRole("row").filter({ hasText: "First job renamed" });
-	await button(card, "resume setup").click();
+	await card.getByText(renamedTitle, { exact: true }).waitFor();
+	await button(card, "resume").click();
 	await composer.waitFor({ state: "visible" });
 	await page.getByText(request, { exact: true }).waitFor();
+
+	// The explicit setup link uses the resumed interactive Session, not an archive.
+	const resumedUrl = page.url();
+	await back.click();
+	const liveDetails = detailsForFinishedRun(liveSessions(page).getByRole("article"), firstRun);
+	await openRunDetails(liveDetails, "stopped");
+	await liveDetails.getByRole("link", { name: "Setup transcript", exact: true }).click();
+	await page.waitForURL(resumedUrl);
+	await composer.waitFor({ state: "visible" });
 
 	// /new cannot switch away from the setup transcript, and setup is still usable afterward.
 	await composer.fill("/new");
@@ -820,18 +889,24 @@ it("resumes a launched setup, revises the job, and launches the revised draft (o
 	expect(new Set(runs.map((run) => run.id)).size).toBe(2);
 	const first = runs.find((run) => run.draft.instructions === instructions)!;
 	const second = runs.find((run) => run.draft.instructions === revisedInstructions)!;
-	expect(first).toMatchObject({ draft: firstDraft, setupFile: beforeSecond.runs[0].setupFile });
+	expect(first).toEqual(beforeSecond.runs[0]);
+	expect(first).toMatchObject({ draft: firstDraft, setupFile: firstRun.setupFile });
 	expect(second).toMatchObject({ draft: revisedDraft, setupFile: first.setupFile });
-	const revisedCard = past.getByRole("row").filter({ hasText: revisedName });
-	// The run is registered before either RPC child is ready. Wait for the terminal row
+	const secondDetails = detailsForFinishedRun(card, { ...second, status: "stopped" });
+	// The run is registered before either RPC child is ready. Wait for the terminal disclosure
 	// with Playwright's browser timeout, not the short API polling assertion timeout.
-	await revisedCard.getByText("Run details · stopped", { exact: true }).waitFor();
+	await openRunDetails(secondDetails, "stopped");
+	await card.getByText(renamedTitle, { exact: true }).waitFor();
+	expect(await runDetails(card, "stopped").count()).toBe(2);
+	expect(await past.locator(".disk-row").count()).toBe(1);
 	expect((await list()).runs.find((run) => run.id === second.id)?.report).toBe("Reviewed the worker error.");
-	await button(revisedCard, "delete").click();
-	const confirmation = page.getByRole("dialog", { name: "delete session?", exact: true });
-	await button(confirmation, "delete").click();
-	await revisedCard.waitFor({ state: "hidden" });
-	await expect.poll(async () => (await list()).runs).toEqual([first]);
+	// The row is for the whole setup. Removing only a run still uses the run endpoint.
+	const deleted = await page.request.delete(`${base}/api/automations/${encodeURIComponent(second.id)}`);
+	expect(deleted.ok(), await deleted.text()).toBe(true);
+	await page.reload({ waitUntil: "domcontentloaded" });
+	await firstDetails.waitFor();
+	expect(await secondDetails.count()).toBe(0);
+	expect((await list()).runs).toEqual([first]);
 	expect(workerCalls).toBe(2);
 
 	// A rejected guard configuration must be visible before either role starts work.
@@ -841,9 +916,9 @@ it("resumes a launched setup, revises the job, and launches the revised draft (o
 	await button(invalid, "submit").click();
 	await composer.waitFor({ state: "hidden" });
 	await back.click();
-	const rejectedCard = past.getByRole("row").filter({ hasText: rejectedDraft.name });
-	await openRunDetails(rejectedCard, "failed");
-	await rejectedCard.getByRole("link", { name: "Final report", exact: true }).click();
+	const rejectedDetails = runDetails(past, "failed");
+	await openRunDetails(rejectedDetails, "failed");
+	await rejectedDetails.getByRole("link", { name: "Final report", exact: true }).click();
 	await page
 		.getByRole("main")
 		.getByText(/Unknown automation tool in target session: missing_fixture_tool/)
@@ -1070,11 +1145,11 @@ it("recovers crashed Guard and Orchestrator processes without replacing their se
 				{ timeout: 15_000 },
 			)
 			.toBe("stopped");
-		const card = pastSessions(page).getByRole("row").filter({ hasText: draft.name });
-		await openRunDetails(card, "stopped");
-		await card.getByRole("link", { name: "Final report", exact: true }).click();
-		await page.getByRole("main").getByText(finalReport, { exact: true }).waitFor();
 		const saved = await run();
+		const details = detailsForFinishedRun(pastSessions(page), saved);
+		await openRunDetails(details, "stopped");
+		await details.getByRole("link", { name: "Final report", exact: true }).click();
+		await page.getByRole("main").getByText(finalReport, { exact: true }).waitFor();
 		expect(saved).toMatchObject({
 			workFile: oldWorker.sessionFile,
 			guardFiles: [oldGuard.sessionFile, expect.any(String), expect.any(String)],

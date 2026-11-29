@@ -1,16 +1,48 @@
+import { writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { RpcEvent } from "@dreb/coding-agent/rpc";
 import type { AutomationRun } from "../../src/shared/automation.js";
 import type { RuntimeInfoDto, SessionInfoDto } from "../../src/shared/protocol.js";
 import { FIXTURE_PROJECTS, type LiveRuntimeScenario, NOW_MS } from "./scenario.js";
-import type { AssistantMessage } from "./session-builder.js";
+import { type AssistantMessage, SessionBuilder, toJsonl } from "./session-builder.js";
 
 const model = { provider: "fixture", model: "offline", tools: [] };
 
+const withSetupFile = (fixtureFile: string, run: Omit<AutomationRun, "setupFile">): AutomationRun => ({
+	...run,
+	setupFile: join(dirname(fixtureFile), `${run.id}-setup.jsonl`),
+});
+
+function materializeRunSetup(run: AutomationRun): SessionInfoDto {
+	const { cwd, name, instructions: firstMessage } = run.draft;
+	const id = `${run.id}-setup`;
+	const startedAt = run.startedAt - 60_000;
+	const session = new SessionBuilder({
+		id,
+		cwd,
+		name,
+		startedAt,
+		model: { provider: model.provider, id: model.model, api: "openai-completions" },
+	})
+		.user(firstMessage)
+		.build();
+	writeFileSync(run.setupFile, toJsonl(session));
+	return {
+		path: run.setupFile,
+		id,
+		cwd,
+		name,
+		firstMessage,
+		created: new Date(startedAt).toISOString(),
+		modified: new Date(session.endedAt).toISOString(),
+		messageCount: session.messages.length,
+	};
+}
+
 /** Persist finished runs only; the server intentionally interrupts active history on startup. */
-export function automationHistory(setupFile: string): Array<AutomationRun & { owner: "local" }> {
-	return [
+export function automationHistory(fixtureFile: string): Array<AutomationRun & { owner: "local" }> {
+	const finished: Array<Omit<AutomationRun, "setupFile">> = [
 		{
-			owner: "local",
 			id: "station-cache-review",
 			draft: {
 				name: "Station cache review",
@@ -24,12 +56,10 @@ export function automationHistory(setupFile: string): Array<AutomationRun & { ow
 			endedAt: NOW_MS - 120_000,
 			compactions: 1,
 			decisions: [{ at: NOW_MS - 120_000, action: "stop", report: "All offline cache checks passed." }],
-			setupFile,
 			guardFiles: [],
 			report: "Station data is available without a network connection.",
 		},
 		{
-			owner: "local",
 			id: "tide-table-audit",
 			draft: {
 				name: "Tide table audit",
@@ -43,12 +73,10 @@ export function automationHistory(setupFile: string): Array<AutomationRun & { ow
 			endedAt: NOW_MS - 1_600_000,
 			compactions: 0,
 			decisions: [],
-			setupFile,
 			guardFiles: [],
 			report: "Cached tide tables match the local records.",
 		},
 		{
-			owner: "local",
 			id: "kiln-log-inventory",
 			draft: {
 				name: "Firing log inventory",
@@ -62,11 +90,11 @@ export function automationHistory(setupFile: string): Array<AutomationRun & { ow
 			endedAt: NOW_MS - 300_000,
 			compactions: 0,
 			decisions: [],
-			setupFile,
 			guardFiles: [],
 			report: "Interrupted by dashboard restart. Remaining work is unknown.",
 		},
 	];
+	return finished.map((run) => ({ ...withSetupFile(fixtureFile, run), owner: "local" }));
 }
 
 const LIVE_SETUP: SessionInfoDto = {
@@ -93,12 +121,12 @@ const CLOSED_SETUP: SessionInfoDto = {
 
 /** Display-only additions to the real inventory response, backed by the Fleet runtime projections. */
 export function automationShowcase(
-	setupFile: string,
+	fixtureFile: string,
 	working: RuntimeInfoDto,
 	reviewing: RuntimeInfoDto,
 	idle: RuntimeInfoDto,
 ) {
-	const activeRuns: AutomationRun[] = [
+	const activeRuns: Array<Omit<AutomationRun, "setupFile">> = [
 		{
 			id: "refresh-station-cache",
 			draft: {
@@ -112,7 +140,6 @@ export function automationShowcase(
 			startedAt: Date.parse(working.createdAt),
 			compactions: 0,
 			decisions: [],
-			setupFile,
 			workFile: working.state.sessionFile,
 			guardFiles: [],
 		},
@@ -129,7 +156,6 @@ export function automationShowcase(
 			startedAt: Date.parse(reviewing.createdAt),
 			compactions: 1,
 			decisions: [],
-			setupFile,
 			guardFiles: reviewing.state.sessionFile ? [reviewing.state.sessionFile] : [],
 		},
 	];
@@ -151,8 +177,10 @@ export function automationShowcase(
 			messageCount: LIVE_SETUP.messageCount ?? 0,
 		},
 	};
+	const runs = activeRuns.map((run) => withSetupFile(fixtureFile, run));
+	const runSetups = [...automationHistory(fixtureFile), ...runs].map(materializeRunSetup);
 	return {
-		runs: activeRuns,
+		runs,
 		runSessions: {
 			"refresh-station-cache": { ...working, lastAssistantText: "Verifying the cache against the station index." },
 			"review-recipe-import": {
@@ -162,7 +190,7 @@ export function automationShowcase(
 		} satisfies Record<string, RuntimeInfoDto>,
 		setups: [setup],
 		// The live setup is also on disk, but must only appear once in the grid.
-		diskSetups: [LIVE_SETUP, CLOSED_SETUP],
+		diskSetups: [LIVE_SETUP, CLOSED_SETUP, ...runSetups],
 	};
 }
 

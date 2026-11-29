@@ -596,7 +596,7 @@ describe("closed automation setup resume", () => {
 		expect(child).toHaveBeenCalledTimes(2);
 	});
 
-	it("relaunches, renames, and deletes a finished run over HTTP", async () => {
+	it("renames and deletes a finished run but cannot launch a new run from history", async () => {
 		const { base, dir, pool, key, file, clients } = await fixture();
 		const child = vi.spyOn(pool, "startAutomationChild").mockRejectedValue(new Error("offline fixture"));
 		clients[0].emit({
@@ -608,17 +608,11 @@ describe("closed automation setup resume", () => {
 			((await (await fetch(`${base}/api/automations`)).json()) as { runs: AutomationRun[] }).runs;
 		await vi.waitFor(async () => expect((await listRuns())[0]).toMatchObject({ status: "failed" }));
 
-		const relaunch = await fetch(`${base}/api/automations/${key}/relaunch`, { method: "POST" });
-		expect(relaunch.status).toBe(201);
-		const attempt = (await relaunch.json()) as AutomationRun;
-		expect(attempt.id).not.toBe(key);
-		expect(attempt.setupFile).toBe(file);
-		expect(child).toHaveBeenCalledTimes(2);
-		await vi.waitFor(async () =>
-			expect((await listRuns()).find((run) => run.id === attempt.id)).toMatchObject({ status: "failed" }),
-		);
+		expect((await fetch(`${base}/api/automations/${key}/relaunch`, { method: "POST" })).status).toBe(404);
+		expect(await listRuns()).toMatchObject([{ id: key, setupFile: file, status: "failed" }]);
+		expect(child).toHaveBeenCalledOnce();
 
-		const rename = await fetch(`${base}/api/automations/${attempt.id}`, {
+		const rename = await fetch(`${base}/api/automations/${key}`, {
 			method: "PATCH",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({ name: "Renamed" }),
@@ -627,18 +621,17 @@ describe("closed automation setup resume", () => {
 		expect(((await rename.json()) as AutomationRun).name).toBe("Renamed");
 		expect(
 			(
-				await fetch(`${base}/api/automations/${attempt.id}`, {
+				await fetch(`${base}/api/automations/${key}`, {
 					method: "PATCH",
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify({ name: "   " }),
 				})
 			).status,
 		).toBe(400);
-		expect((await fetch(`${base}/api/automations/missing/relaunch`, { method: "POST" })).status).toBe(404);
 
-		expect((await fetch(`${base}/api/automations/${attempt.id}`, { method: "DELETE" })).status).toBe(200);
-		expect((await listRuns()).some((run) => run.id === attempt.id)).toBe(false);
-		expect((await fetch(`${base}/api/automations/${attempt.id}`, { method: "DELETE" })).status).toBe(404);
+		expect((await fetch(`${base}/api/automations/${key}`, { method: "DELETE" })).status).toBe(200);
+		expect(await listRuns()).toEqual([]);
+		expect((await fetch(`${base}/api/automations/${key}`, { method: "DELETE" })).status).toBe(404);
 	});
 });
 

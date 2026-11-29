@@ -17,5 +17,7 @@ export interface AutomationRun {
 	/** Identity and working directory recorded at launch. Older runs have only setupFile. */
 	setupSession?: { id: string; cwd: string };
 	workFile?: string;
+	/** Last unattended conversation entered, even after Stop or an interruption. */
+	lastSession?: string;
 	guardFiles: string[];
 }

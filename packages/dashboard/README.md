@@ -73,8 +73,11 @@ Screenshots of each screen are in the [dreb README](https://github.com/aebrer/dr
   revised draft. Submitting **Approve** without revision text on the full draft
   starts the run and closes setup. If an approved tool needs a live answer, use
   the usual Session attention flow.
-  Stop a live run or open its transcripts and decision history; for saved runs,
-  open the final report, relaunch, rename, or delete. While Dashboard stays up,
+  The real setup session remains the entry before and after approval. **Open**
+  follows its current or latest conversation; **Run details** links to setup,
+  the read-only Orchestrator and Guard transcripts, decisions, and the final
+  report. Use the normal Fleet history actions to resume, rename, or delete
+  the setup. While Dashboard stays up,
   a crashed Guard can reopen its review; a crashed Orchestrator is reviewed
   before it can continue in the same session. A Dashboard restart marks active
   runs interrupted and does not replay them.

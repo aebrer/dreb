@@ -18,7 +18,7 @@ import { Transcript } from "../components/transcript.js";
 import { isAbortError } from "../errors.js";
 import { bindStickToBottom, createStickToBottom } from "../scrolling.js";
 import type { AppStore } from "../state/store.js";
-import { autoGrowTextarea } from "./session.js";
+import { autoGrowTextarea, type TranscriptArchive } from "./session.js";
 
 function arbitrationLabel(record: SubagentArbitrationDto): string {
 	const step = record.step !== undefined ? `step ${record.step}: ` : "";
@@ -30,11 +30,21 @@ function arbitrationLabel(record: SubagentArbitrationDto): string {
 	return `${step}${record.changed.join(", ")} changed → ${record.final.agent} · ${record.final.model} · ${record.final.thinking}`;
 }
 
-export function SubagentScreen(props: { store: AppStore; sessionKey: string; agentId: string }): JSX.Element {
-	const parent = () => props.store.sessions[props.sessionKey];
+export function SubagentScreen(props: {
+	store: AppStore;
+	sessionKey: string;
+	agentId: string;
+	archive?: TranscriptArchive;
+}): JSX.Element {
+	const archive = props.archive;
+	const parent = () => (archive ? undefined : props.store.sessions[props.sessionKey]);
 	const agent = createMemo(() => parent()?.backgroundAgents[props.agentId]);
 	const sub = () => parent()?.subagents[props.agentId];
-	const runtime = createMemo(() => props.store.fleet().runtimes.find((r) => r.key === props.sessionKey));
+	const entries = () => archive?.entries ?? sub()?.entries;
+	const streaming = () => archive?.streaming ?? sub()?.streaming;
+	const runtime = createMemo(() =>
+		archive ? undefined : props.store.fleet().runtimes.find((r) => r.key === props.sessionKey),
+	);
 	const parentName = () => runtime()?.state.sessionName ?? props.sessionKey;
 	const [hydrateError, setHydrateError] = createSignal<string>();
 	const [composerText, setComposerText] = createSignal("");
@@ -58,14 +68,16 @@ export function SubagentScreen(props: { store: AppStore; sessionKey: string; age
 			props.store.fleet().diskSessions.find((session) => session.path === closedState.sessionFile)?.cwd
 		);
 	};
-	const isRunning = () => !closed() && agent()?.status === "running";
+	const isRunning = () => !archive && !closed() && agent()?.status === "running";
 
 	// Fleet sidebar: the other live sessions (the parent session excluded),
 	// shared with the session view. Desktop collapse is the persisted
 	// preference; mobile is a transient overlay drawer.
 	const sidebar = createFleetSidebarUi();
 	const sidebarEntries = createMemo(() =>
-		fleetSidebarOrder(props.store.fleet().runtimes.filter((runtime) => runtime.key !== props.sessionKey)),
+		archive
+			? []
+			: fleetSidebarOrder(props.store.fleet().runtimes.filter((runtime) => runtime.key !== props.sessionKey)),
 	);
 	const hasSidebar = () => sidebarEntries().length > 0;
 	const isMobile = sidebar.mobile;
@@ -80,6 +92,7 @@ export function SubagentScreen(props: { store: AppStore; sessionKey: string; age
 	const stickToBottom = createStickToBottom({ scroller: () => chatRef });
 
 	onMount(() => {
+		if (archive) return;
 		const hydration = new AbortController();
 		// Hydrate from the on-disk session log: after a reload the live relay
 		// state is gone, and even mid-run the log carries everything so far.
@@ -92,9 +105,10 @@ export function SubagentScreen(props: { store: AppStore; sessionKey: string; age
 		onCleanup(() => hydration.abort());
 	});
 
-	// Stick-to-bottom autoscroll during streaming (revision bumps per envelope).
+	// Follow transcript updates whether they come from archive polls or live envelopes.
 	createEffect(() => {
-		props.store.revisions[props.sessionKey];
+		if (archive) archive.entries;
+		else props.store.revisions[props.sessionKey];
 		stickToBottom.notifyContentChanged();
 	});
 	// Re-pin when content grows asynchronously (e.g. late syntax highlighting) and
@@ -121,6 +135,7 @@ export function SubagentScreen(props: { store: AppStore; sessionKey: string; age
 	}
 
 	onMount(() => {
+		if (archive) return;
 		void refreshPending();
 		const timer = window.setInterval(() => {
 			if (isRunning()) void refreshPending();
@@ -165,6 +180,7 @@ export function SubagentScreen(props: { store: AppStore; sessionKey: string; age
 	}
 
 	const banners = createMemo<BannerItem[]>(() => {
+		if (archive) return archive.error ? [archive.error] : [];
 		const items: BannerItem[] = [];
 		const closedState = closed();
 		if (closedState && !closedState.bannerDismissed) {
@@ -223,21 +239,23 @@ export function SubagentScreen(props: { store: AppStore; sessionKey: string; age
 			<header class="session-bar">
 				<div class="session-bar-inner session-bar-main">
 					<div class="session-navigation">
-						<a class="back" href={`#/session/${props.sessionKey}`}>
-							← {parentName()}
+						<a class="back" href={archive ? "#/automate" : `#/session/${props.sessionKey}`}>
+							{archive ? "← Automate" : `← ${parentName()}`}
 						</a>
 					</div>
 					<div class="session-heading">
-						<span class="agent-type">subagent · {agent()?.agentType ?? "unknown"}</span>
-						<span class="title">{agent()?.taskSummary ?? props.agentId}</span>
+						<span class="agent-type">
+							{archive ? "automation" : `subagent · ${agent()?.agentType ?? "unknown"}`}
+						</span>
+						<span class="title">{archive?.title ?? agent()?.taskSummary ?? props.agentId}</span>
 					</div>
 					<span class="session-header-actions">
 						<Show
-							when={isRunning()}
+							when={isRunning() || archive?.streaming}
 							fallback={
 								<StatusChip
 									status={!closed() && agent()?.status === "failed" ? "error" : "idle"}
-									label={closed() ? "closed" : agent()?.status}
+									label={archive ? "read-only" : closed() ? "closed" : agent()?.status}
 								/>
 							}
 						>
@@ -293,21 +311,27 @@ export function SubagentScreen(props: { store: AppStore; sessionKey: string; age
 								<p class="pair-error">{hydrateError()}</p>
 							</Show>
 							<Show
-								when={sub() && sub()!.entries.length > 0}
+								when={!archive?.loading && (entries()?.length ?? 0) > 0}
 								fallback={
-									<p class="muted">
-										{agent()
-											? "waiting for output from this agent…"
-											: "no data for this agent — it may not have started writing its session log yet."}
-									</p>
+									(!archive?.error || archive.loading) && (
+										<p class="muted">
+											{archive
+												? archive.loading
+													? "loading transcript…"
+													: "No saved messages."
+												: agent()
+													? "waiting for output from this agent…"
+													: "no data for this agent — it may not have started writing its session log yet."}
+										</p>
+									)
 								}
 							>
 								<Transcript
-									entries={sub()!.entries}
-									who={agent()?.agentType ?? "agent"}
-									userLabel="task from parent"
+									entries={entries()!}
+									who={archive ? undefined : (agent()?.agentType ?? "agent")}
+									userLabel={archive ? undefined : "task from parent"}
 									resetKey={`${props.sessionKey}:${props.agentId}`}
-									imageScope={{ runtimeKey: props.sessionKey, agentId: props.agentId }}
+									imageScope={archive?.imageScope ?? { runtimeKey: props.sessionKey, agentId: props.agentId }}
 								/>
 							</Show>
 						</div>
@@ -315,9 +339,9 @@ export function SubagentScreen(props: { store: AppStore; sessionKey: string; age
 
 					<footer class="dock">
 						<div class="dock-inner">
-							<Show when={sub()?.streaming || isRunning()}>
+							<Show when={streaming() || isRunning()}>
 								<div class="status-line">
-									<Show when={sub()?.streaming}>
+									<Show when={streaming()}>
 										<span class="working">● working</span>
 									</Show>
 									<Show when={isRunning()}>
@@ -337,11 +361,13 @@ export function SubagentScreen(props: { store: AppStore; sessionKey: string; age
 								when={isRunning()}
 								fallback={
 									<div class="readonly-note">
-										{closed()
-											? "This session is closed; the subagent transcript is read-only."
-											: agent()?.status === "cancelled"
-												? "This subagent was stopped; its transcript is read-only."
-												: "This subagent is no longer running; its transcript is read-only."}
+										{archive
+											? "This transcript is read-only."
+											: closed()
+												? "This session is closed; the subagent transcript is read-only."
+												: agent()?.status === "cancelled"
+													? "This subagent was stopped; its transcript is read-only."
+													: "This subagent is no longer running; its transcript is read-only."}
 									</div>
 								}
 							>

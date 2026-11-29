@@ -25,6 +25,10 @@ const button = (target: Page | Locator, name: string) => target.getByRole("butto
 const live = (page: Page) => page.getByRole("region", { name: "live sessions", exact: true });
 const past = (page: Page) => page.getByRole("region", { name: "past sessions", exact: true });
 const overflow = (page: Page) => button(page, "⋯").click();
+const createdRuntime = (page: Page, base: string) =>
+	page.waitForResponse(
+		(response) => response.url() === `${base}/api/runtimes` && response.request().method() === "POST",
+	);
 
 type Inventory = { setups: RuntimeInfoDto[]; diskSetups: SessionInfoDto[]; runs: AutomationRun[] };
 
@@ -220,12 +224,9 @@ async function setup({ onTestFinished }: TestContext) {
 
 async function startSetup(page: Page, base: string, cwd: string) {
 	const dialog = page.getByRole("dialog", { name: "new automation", exact: true });
-	const [created] = await Promise.all([
-		page.waitForResponse(`${base}/api/automations/setup`),
-		button(dialog, "start automation").click(),
-	]);
+	const [created] = await Promise.all([createdRuntime(page, base), button(dialog, "start automation").click()]);
 	expect(created.request().method()).toBe("POST");
-	expect(created.request().postDataJSON()).toEqual({ cwd });
+	expect(created.request().postDataJSON()).toEqual({ cwd, automationSetup: true });
 	expect(created.ok(), await created.text()).toBe(true);
 	const info = (await created.json()) as RuntimeInfoDto;
 	expect(info.cwd).toBe(cwd);
@@ -347,7 +348,7 @@ it("reopens an unlaunched setup from a project row after a dashboard restart and
 	expect(sessionFile).toBeDefined();
 	await button(await stopSetup(page), "Return to Automate").click();
 	const row = past(page).getByRole("row").filter({ hasText: question });
-	await button(row, "resume setup").waitFor();
+	await button(row, "resume").waitFor();
 	expect(await inventory(page, base)).toMatchObject({
 		runs: [],
 		setups: [],
@@ -358,11 +359,9 @@ it("reopens an unlaunched setup from a project row after a dashboard restart and
 	await page.getByRole("link", { name: "fleet", exact: true }).click();
 	await page.waitForURL(`${base}/#/`);
 	const restarted = await restart();
-	const [opened] = await Promise.all([
-		page.waitForResponse(`${restarted}/api/automations/setup/${sessionId}/open`),
-		button(row, "resume setup").click(),
-	]);
+	const [opened] = await Promise.all([createdRuntime(page, restarted), button(row, "resume").click()]);
 	expect(opened.request().method()).toBe("POST");
+	expect(opened.request().postDataJSON()).toEqual({ cwd, sessionPath: sessionFile });
 	expect(opened.ok(), await opened.text()).toBe(true);
 	const reopened = (await opened.json()) as RuntimeInfoDto;
 	expect(reopened).toMatchObject({ cwd, state: { sessionId, sessionFile } });
@@ -371,7 +370,7 @@ it("reopens an unlaunched setup from a project row after a dashboard restart and
 	await page.getByText(answer, { exact: true }).waitFor();
 	await send(page, followUp, recall);
 	await button(await stopSetup(page), "Return to Automate").click();
-	await button(row, "resume setup").waitFor();
+	await button(row, "resume").waitFor();
 
 	const project = past(page)
 		.getByRole("rowgroup")
@@ -392,9 +391,9 @@ it("reopens an unlaunched setup from a project row after a dashboard restart and
 	);
 	const emptyRow = past(page)
 		.getByRole("row")
-		.filter({ has: button(page, "resume setup") })
+		.filter({ has: button(page, "resume") })
 		.filter({ hasNotText: question });
-	await button(emptyRow, "resume setup").waitFor();
+	await button(emptyRow, "resume").waitFor();
 	const fleet: FleetDto = await (await page.request.get(`${restarted}/api/fleet`)).json();
 	expect(fleet).toMatchObject({ runtimes: [], diskSessions: [] });
 }, 90_000);
