@@ -3,7 +3,7 @@ import { isAbsolute } from "node:path";
 import { type Static, Type } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import { guardPrompt, orchestratorPrompt, setupPrompt } from "./automation-prompts.js";
-import type { ToolDefinition } from "./extensions/types.js";
+import type { AskQuestion, AskRequest, ExtensionUIContext, ToolDefinition } from "./extensions/types.js";
 import type { ModelRegistry } from "./model-registry.js";
 import type { ToolDef } from "./tools/index.js";
 
@@ -25,10 +25,65 @@ const draftSchema = Type.Object(
 export type AutomationDraft = Static<typeof draftSchema>;
 export type AutomationRoleOptions = { role: "setup" } | ({ role: "orchestrator" | "guard" } & RoleSpec);
 export type AutomationDecision = { action: "stop" | "continue"; report: string };
+/** A dialog that an unattended role opened. Nobody answers it; the turn ends and the Guard reviews it. */
+export interface AutomationInputRequest {
+	method: "ask" | "select" | "confirm" | "input" | "editor" | "custom";
+	title?: string;
+	/** Confirm message. */
+	message?: string;
+	/** Input placeholder. */
+	placeholder?: string;
+	/** Editor prefill. */
+	prefill?: string;
+	options?: string[];
+	questions?: Pick<AskQuestion, "question" | "title" | "options">[];
+}
 export interface AutomationTurnResult {
 	text?: string;
 	error?: string;
 	decision?: AutomationDecision;
+	/** Dialogs opened during the turn, in order. Each one ended the turn without an answer. */
+	inputRequests?: AutomationInputRequest[];
+}
+
+/**
+ * Unattended roles never wait for a person. Every dialog resolves at once with no answer and is
+ * reported through `request`, which ends the turn. Display-only calls still reach the host.
+ */
+export function unattendedUIContext(
+	host: ExtensionUIContext,
+	request: (input: AutomationInputRequest) => void,
+): ExtensionUIContext {
+	return Object.assign(Object.create(host) as ExtensionUIContext, {
+		select: async (title: string, options: string[]) => {
+			request({ method: "select", title, options });
+			return undefined;
+		},
+		confirm: async (title: string, message: string) => {
+			request({ method: "confirm", title, message });
+			return false;
+		},
+		input: async (title: string, placeholder?: string) => {
+			request({ method: "input", title, ...(placeholder !== undefined && { placeholder }) });
+			return undefined;
+		},
+		editor: async (title: string, prefill?: string) => {
+			request({ method: "editor", title, ...(prefill !== undefined && { prefill }) });
+			return undefined;
+		},
+		ask: async ({ title, questions }: AskRequest) => {
+			request({
+				method: "ask",
+				...(title !== undefined && { title }),
+				questions: questions.map(({ question, title, options }) => ({ question, title, options })),
+			});
+			return undefined;
+		},
+		custom: async () => {
+			request({ method: "custom" });
+			return undefined as never;
+		},
+	});
 }
 
 export const automationSetupToolNames: readonly string[] = ["automation_options", "propose_automation"];

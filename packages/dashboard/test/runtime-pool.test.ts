@@ -316,6 +316,45 @@ describe("RuntimePool", () => {
 		await pool.stopAll();
 	});
 
+	it("reports compactions from the role's current runtime, describes its role, and stops at close", async () => {
+		const file = "/work/orchestrator.jsonl";
+		const clients = [0, 1].map(() =>
+			Object.assign(makeFakeClient(), {
+				configureAutomation: vi.fn(async () => {}),
+				automationTurn: vi.fn(async () => ({})),
+			}),
+		);
+		for (const client of clients) {
+			vi.mocked(client.getState).mockResolvedValue({ sessionId: "work-id", sessionFile: file } as never);
+		}
+		const other = makeFakeClient();
+		const factory = vi
+			.fn()
+			.mockReturnValueOnce(clients[0])
+			.mockReturnValueOnce(other)
+			.mockReturnValueOnce(clients[1]);
+		const pool = new RuntimePool({ clientFactory: factory });
+		const compacted = vi.fn();
+		const spec = { provider: "p", model: "m", tools: ["read"] };
+		const child = await pool.startAutomationChild("/work", "orchestrator", spec, "/sessions", "owner-1", compacted);
+		await pool.create("/other");
+		expect(await child.describe()).toMatchObject({ automationRole: "orchestrator" });
+		other.emit({ type: "auto_compaction_end", result: {} });
+		clients[0].emit({ type: "auto_compaction_start", reason: "threshold" });
+		expect(compacted).not.toHaveBeenCalled();
+		clients[0].emit({ type: "auto_compaction_end", result: {} });
+		expect(compacted).toHaveBeenCalledOnce();
+		// A crashed child reopens on the next turn; the hook follows the replacement.
+		Object.assign(clients[0], { isConnected: false });
+		await child.turn("Continue", true);
+		clients[1].emit({ type: "auto_compaction_end", result: {} });
+		expect(compacted).toHaveBeenCalledTimes(2);
+		await child.close();
+		clients[1].emit({ type: "auto_compaction_end", result: {} });
+		expect(compacted).toHaveBeenCalledTimes(2);
+		await pool.stopAll();
+	});
+
 	it("publishes confirmed model and thinking mutations without committing failures", async () => {
 		vi.useFakeTimers();
 		try {

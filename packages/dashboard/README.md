@@ -71,11 +71,16 @@ Screenshots of each screen are in the [dreb README](https://github.com/aebrer/dr
   job project's normal registry. Setup leaves `suggest_next` out of both lists
   unless you ask for it. Type and submit changes in the draft form to get a
   revised draft. Submitting **Approve** without revision text on the full draft
-  starts the run and closes setup. If an approved tool needs a live answer, use
-  the usual Session attention flow.
+  starts the run and closes setup. A run never waits for a person: an
+  `ask_user` call or dialog ends the orchestrator's turn, and the guard answers
+  in its feedback; a guard that asks is reminded to decide.
   The real setup session remains the entry before and after approval. **Open**
-  follows its current or latest conversation; **Run details** links to setup,
-  the read-only Orchestrator and Guard transcripts, decisions, and the final
+  follows its current or latest conversation. A running Orchestrator or Guard
+  opens in the normal Session view, read-only, with its tasks panel, subagents
+  panel, and live subagent feeds; a finished one opens its saved transcript.
+  **Run details** shows a live compaction count and links to setup, the
+  Orchestrator and Guard transcripts, a decision history page (each review with
+  the Orchestrator's final message and the Guard's decision), and the final
   report. Use the normal Fleet history actions to resume, rename, or delete
   the setup. While Dashboard stays up,
   a crashed Guard can reopen its review; a crashed Orchestrator is reviewed

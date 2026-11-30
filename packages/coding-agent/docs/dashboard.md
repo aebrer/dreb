@@ -195,9 +195,9 @@ the setup project or another existing absolute path. Choose an exact
 the guard reviews it. Both roles use the normal tool registry in the work
 project, including `bash`, `subagent`, and project extension tools when
 available and selected. Setup proposes tools for each job from that registry.
-It leaves `suggest_next` out of both role lists unless you ask for it. If you
-explicitly select a tool that needs a live answer, open the waiting role's
-Session view and answer through its usual needs-attention prompt.
+It leaves `suggest_next` out of both role lists unless you ask for it, and
+leaves out `ask_user` unless you ask for it. Nobody answers the orchestrator or
+the guard during a run; see [Follow a run](#follow-a-run).
 
 Setup checks that the proposed tools cover the work and the agreed review
 checks. If something is missing, revise the job or the lists in chat. The
@@ -227,6 +227,14 @@ running is not a handoff: Dashboard waits for the results and for the
 orchestrator to stop again. When you choose **Stop**, Dashboard cancels the run
 instead of starting a review.
 
+A run never waits for a person. If the orchestrator calls `ask_user`, or a tool
+or extension opens a select, confirm, input, or editor dialog, the dialog closes
+at once without an answer and the orchestrator's turn ends there. The guard
+reviews the unanswered questions with the rest of the work evidence. Its
+`continue_automation` feedback is the answer, delivered in the same
+orchestrator session. If the guard asks a question the same way, nobody answers
+it, its turn ends, and the review stays open with the usual system reminder.
+
 Each review starts a fresh guard session with the exact saved **Approved
 agreement**, prior decisions, and current review time and time zone. A separate
 work-evidence section contains the turn outcome, any error or output, and the
@@ -252,16 +260,33 @@ starting another turn.
 
 **Open** follows the conversation that's currently running, or the one that
 ran most recently. **Run details** lists the status, elapsed time, compactions,
-latest Guard decision, and decision history. Use its links to open the original
-setup chat, the Orchestrator, or a specific Guard review. Setup opens in
-Session; Orchestrator and Guard transcripts use the read-only subagent
-drill-down. If a running role needs an answer, **Open** brings up the normal
-Session prompt. Live replies update in the drill-down, and opening a saved
-transcript does not start a runtime.
+and latest Guard decision. The compaction count includes the Orchestrator and
+every Guard review. It updates as each compaction completes, and **Stop** keeps
+the compactions that a cut-short turn already saved. Use the **Run details**
+links to open the original setup chat, the Orchestrator, a specific Guard
+review, the decision history, or the final report. Setup opens in Session.
+
+While the Orchestrator or a Guard review is running, its link opens that role's
+live runtime in the normal Session view, read-only: the same header, info bar,
+streaming transcript, tasks panel, and subagents panel as Fleet. Each subagent
+opens the usual subagent drill-down with its live feed. Read-only hides the
+composer, steering, model and thinking changes, compact, rename, fork, and the
+stop controls; stop the run from Automate. As in Fleet, a reply that is already
+streaming when the view opens shows from the next update and in full when it
+completes. When the role finishes, its link opens the saved transcript in the
+read-only subagent drill-down. Opening a saved transcript does not start a
+runtime.
+
+**Decision history** is a separate page. Each Guard review shows the
+Orchestrator's final message that started it (or its error, or a note that the
+turn ended without text), any questions nobody answered, and the Guard's
+decision with its feedback or report. A review with no decision yet, or one the
+run ended before the Guard decided, is listed last.
 
 Setup history uses the same Fleet grouping and title, resume, rename, and
 delete controls. **Stop runtime** stops a live run. **Final report** shows the
 Markdown report, or the configuration error if the run could not start.
+Final report and decision history refresh while the run is live.
 
 If Dashboard restarts during work or review, the run is marked **interrupted**.
 It is not resumed or replayed automatically. Reports for manual Stop and
@@ -463,7 +488,9 @@ controls, stop controls, polling, and other runtime actions are disabled.
 Leaving that session's main/subagent route family releases the retained
 snapshot. The live card is gone, but the on-disk session remains in its project
 group in Fleet or Automate for normal resume. Closed views also offer
-**Choose directory…** if their captured runtime path has disappeared.
+**Choose directory…** if their captured runtime path has disappeared. A closed
+Orchestrator or Guard view offers only **Return to Automate**: the automation
+owns those sessions, and its run links open their saved transcripts.
 
 ### Historical and runtime working directories
 

@@ -136,6 +136,19 @@ not a human reply. An empty or tool-only turn can return `data: {}`. A turn
 error is reported as `data.error` alongside any available `data.text`. A
 rejected command (such as overlapping turns) returns `success: false`.
 
+An orchestrator or guard never waits for a person. In these sessions,
+`ask_user` and every extension dialog (`select`, `confirm`, `input`, `editor`,
+`custom`) resolve at once with no answer: `ask_user` reports that the questions
+closed without an answer, `confirm` returns `false`, and the others return
+nothing. No `extension_ui_request` is sent for them, and the agent loop stops
+before its next model request. Display-only calls such as `notify` and
+`setStatus` still reach the host. The turn still waits for running background
+work. `data.inputRequests` lists each unanswered dialog in order, for example
+`{"method":"ask","questions":[{"question":"Keep the cache?","options":["Yes","No"]}]}`
+or `{"method":"confirm","title":"Ship?","message":"Ship it now?"}`. Pass the
+orchestrator's requests to the next Guard review as evidence; the Guard's
+feedback answers them.
+
 Start a fresh Guard session for each review. Supply the saved **Approved
 agreement**, review time, and prior decisions, with a separate evidence section
 for the work outcome, error, text, and transcript reference. The only authority
@@ -149,11 +162,7 @@ turn's system prompt. Pass the original review message again as a fallback if
 no user message reached the session on the first attempt.
 
 `await client.automationTurn(message, feedback?, nudge?)` returns the settled
-result. It has no client-side timeout and rejects if the RPC process exits. If
-an approved tool needs a live answer, handle its
-[`extension_ui_request`](#extension-ui-requests-stdout) and send the matching
-[`extension_ui_response`](#extension-ui-responses-stdin) during the turn.
-Dashboard uses the normal Session attention and response flow for this.
+result. It has no client-side timeout and rejects if the RPC process exits.
 
 If the Guard's RPC process exits, reopen its recorded session, configure it
 again, and retry with the system nudge. If the Orchestrator's process exits,
@@ -331,8 +340,6 @@ Get current session state.
 ```json
 {"type": "get_state"}
 ```
-
-Set `"includeStreamMessage": true` to include `streamMessage` when an assistant reply is in flight. This is a snapshot of its text and thinking, not a saved message or a settled turn result. It is omitted by default and when there is no in-flight reply.
 
 Response:
 ```json

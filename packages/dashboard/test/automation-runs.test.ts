@@ -96,8 +96,8 @@ describe("AutomationRuns", () => {
 		workDone.resolve({ text: "Two queue items remain." });
 		await settle();
 		expect(start.mock.calls).toEqual([
-			[dir, "orchestrator", approved.orchestrator, owner],
-			[dir, "guard", approved.guard, owner],
+			[dir, "orchestrator", approved.orchestrator, owner, expect.any(Function)],
+			[dir, "guard", approved.guard, owner, expect.any(Function)],
 		]);
 		const prompt = guard.turn.mock.calls[0][0];
 		for (const evidence of [
@@ -110,7 +110,7 @@ describe("AutomationRuns", () => {
 			expect(prompt).toContain(evidence);
 		expect(history()[0]).toMatchObject({
 			status: "stopped",
-			decisions: [{ at: now, action: "stop", report }],
+			decisions: [{ at: now, action: "stop", report, work: { text: "Two queue items remain." } }],
 			compactions: 1,
 			endedAt: now,
 			report,
@@ -140,7 +140,9 @@ describe("AutomationRuns", () => {
 				return { text: "Sample A checked; which next?" };
 			})
 			.mockImplementationOnce(async () => {
-				expect(history()[0].decisions).toEqual([{ at: 42, ...choice }]);
+				expect(history()[0].decisions).toEqual([
+					{ at: 42, ...choice, work: { text: "Sample A checked; which next?" } },
+				]);
 				expect(first.close).toHaveBeenCalledTimes(1);
 				appendFileSync(work.file, '{"type":"compaction"}\n');
 				return { text: "B has a duplicate." };
@@ -164,8 +166,8 @@ describe("AutomationRuns", () => {
 			compactions: 3,
 			guardFiles: [first.file, second.file],
 			decisions: [
-				{ at: 42, ...choice },
-				{ at: 42, ...final },
+				{ at: 42, ...choice, work: { text: "Sample A checked; which next?" } },
+				{ at: 42, ...final, work: { text: "B has a duplicate." } },
 			],
 			report: final.report,
 		});
@@ -581,6 +583,94 @@ describe("AutomationRuns", () => {
 		launch(runs);
 		await settle();
 		expect(runs.get(owner, id)).toMatchObject({ status: "stopped", report: "All finished.", compactions: 1 });
+		await runs.close();
+	});
+
+	it("counts and saves each compaction while the turn is still running, and keeps the count on Stop", async () => {
+		const work = child("work"),
+			guard = child("guard");
+		const compacted: Record<string, () => void> = {};
+		const start = vi.fn<Start>(async (_cwd, role, _spec, _owner, onCompaction) => {
+			compacted[role] = onCompaction;
+			return role === "guard" ? guard : work;
+		});
+		work.turn.mockReturnValue(new Promise(() => {}));
+		const runs = new AutomationRuns({ start, historyFile });
+		launch(runs);
+		await settle();
+		writeFileSync(work.file, '{"type":"compaction"}\n');
+		compacted.orchestrator();
+		expect(runs.get(owner, id)).toMatchObject({ status: "working", compactions: 1 });
+		expect(history()[0]).toMatchObject({ status: "working", compactions: 1 });
+		// An event without a new compaction changes nothing.
+		compacted.orchestrator();
+		expect(runs.get(owner, id)?.compactions).toBe(1);
+		// Stop cuts the turn short; a compaction saved without its event is still counted.
+		appendFileSync(work.file, '{"type":"compaction"}\n');
+		runs.stop(owner, id);
+		expect(history()[0]).toMatchObject({ status: "stopped", compactions: 2 });
+		// A late event after Stop does not change the final record.
+		appendFileSync(work.file, '{"type":"compaction"}\n');
+		compacted.orchestrator();
+		expect(history()[0]).toMatchObject({ status: "stopped", compactions: 2 });
+		await runs.close();
+	});
+
+	it("records the Orchestrator turn each review read, including one that Stop cut short", async () => {
+		const work = child("work"),
+			first = child("first"),
+			second = child("second");
+		const asked = {
+			text: "Two options remain.",
+			inputRequests: [
+				{ method: "ask" as const, questions: [{ question: "Keep the cache?", options: ["Yes", "No"] }] },
+			],
+		};
+		work.turn.mockResolvedValueOnce(asked).mockResolvedValueOnce({ error: "Model failed" });
+		first.turn.mockResolvedValue(continued("Keep the cache."));
+		const review = Promise.withResolvers<AutomationTurnResult>();
+		second.turn.mockReturnValue(review.promise);
+		const runs = new AutomationRuns({
+			historyFile,
+			start: vi.fn<Start>().mockResolvedValueOnce(work).mockResolvedValueOnce(first).mockResolvedValueOnce(second),
+		});
+		launch(runs);
+		await settle();
+		const prompt = first.turn.mock.calls[0][0];
+		expect(prompt).toContain('"unansweredQuestions":[{"method":"ask","questions":[{"question":"Keep the cache?"');
+		expect(second.turn.mock.calls[0][0]).not.toContain("Two options remain.");
+		expect(history()[0]).toMatchObject({
+			status: "reviewing",
+			decisions: [{ action: "continue", report: "Keep the cache.", work: asked }],
+			underReview: { error: "Model failed" },
+		});
+		runs.stop(owner, id);
+		expect(history()[0]).toMatchObject({ status: "stopped", underReview: { error: "Model failed" } });
+		await runs.close();
+	});
+
+	it("reminds a Guard that asked a question to decide, in the same review", async () => {
+		const work = child("work"),
+			guard = child("guard");
+		work.turn.mockResolvedValue({ text: "Done." });
+		guard.turn
+			.mockResolvedValueOnce({ inputRequests: [{ method: "confirm", title: "Ship?", message: "Ship it now?" }] })
+			.mockResolvedValueOnce(stopped("Shipped."));
+		const runs = new AutomationRuns({
+			historyFile,
+			start: vi.fn<Start>().mockResolvedValueOnce(work).mockResolvedValueOnce(guard),
+		});
+		launch(runs);
+		await settle();
+		expect(history()[0]).toMatchObject({
+			status: "reviewing",
+			reviewIssue: "Guard asked a question. Nobody answers during automation. Reminding it to decide.",
+		});
+		await vi.waitFor(() => expect(history()[0]).toMatchObject({ status: "stopped", report: "Shipped." }), {
+			timeout: 5_000,
+		});
+		expect(guard.turn.mock.calls[1]).toEqual([guard.turn.mock.calls[0][0], undefined, true]);
+		expect(work.turn).toHaveBeenCalledTimes(1);
 		await runs.close();
 	});
 

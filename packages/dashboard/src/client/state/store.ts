@@ -58,7 +58,12 @@ function parseHash(): Route {
 		if (rest[0] === "setup" && rest[1]) return { screen: "session", key: rest[1], automationSetup: true };
 		return { screen: "automate" };
 	}
-	if (head === "automation" && rest.length === 2 && rest[0] && /^(setup|work|guard-\d+|report)$/.test(rest[1])) {
+	if (
+		head === "automation" &&
+		rest.length === 2 &&
+		rest[0] &&
+		/^(setup|work|guard-\d+|report|decisions)$/.test(rest[1])
+	) {
 		try {
 			return { screen: "automation", runId: decodeURIComponent(rest[0]), ref: rest[1] };
 		} catch {
@@ -187,7 +192,7 @@ export function findSessionRuntime(
 	sessions: Record<string, SessionViewState>,
 	fleet: FleetDto,
 ): SessionRuntime | undefined {
-	return sessions[key]?.setupRuntime ?? fleet.runtimes.find((runtime) => runtime.key === key);
+	return sessions[key]?.automationRuntime ?? fleet.runtimes.find((runtime) => runtime.key === key);
 }
 
 export function createAppStore() {
@@ -268,9 +273,11 @@ export function createAppStore() {
 
 	window.addEventListener("hashchange", syncRouteFromHash);
 
-	function navigate(next: Route): void {
+	/** `replace` swaps the current history entry, so Back skips a route that only redirects. */
+	function navigate(next: Route, options?: { replace?: boolean }): void {
 		releaseClosedRoute(route(), next);
-		window.location.hash = routeToHash(next);
+		if (options?.replace) window.location.replace(routeToHash(next));
+		else window.location.hash = routeToHash(next);
 	}
 
 	function currentRevision(key: string): number {
@@ -591,18 +598,19 @@ export function createAppStore() {
 		return findSessionRuntime(key, sessions, fleet());
 	}
 
-	function rememberSetupRuntime({ key, cwd, state, settingsRevision }: SessionRuntime): void {
+	/** Automation runtimes are not Fleet members; their Session keeps the runtime metadata instead. */
+	function rememberAutomationRuntime({ key, cwd, state, settingsRevision, automationRole }: SessionRuntime): void {
 		mutateSession(key, (session) => {
-			session.setupRuntime = { key, cwd, state, settingsRevision };
+			session.automationRuntime = { key, cwd, state, settingsRevision, ...(automationRole && { automationRole }) };
 		});
 	}
 
-	function restoreSetupRuntime(snapshot: ActiveRuntimeSnapshotDto): void {
-		if (!snapshot.automationSetup) return;
-		const previous = sessions[snapshot.key]?.setupRuntime;
+	function restoreAutomationRuntime(snapshot: ActiveRuntimeSnapshotDto): void {
+		if (!snapshot.automationRuntime) return;
+		const previous = sessions[snapshot.key]?.automationRuntime;
 		// A delayed hydrate must not revert a model or thinking change the host already confirmed.
-		if (previous && (previous.settingsRevision ?? 0) > (snapshot.automationSetup.settingsRevision ?? 0)) return;
-		rememberSetupRuntime({ key: snapshot.key, state: snapshot.state, ...snapshot.automationSetup });
+		if (previous && (previous.settingsRevision ?? 0) > (snapshot.automationRuntime.settingsRevision ?? 0)) return;
+		rememberAutomationRuntime({ key: snapshot.key, state: snapshot.state, ...snapshot.automationRuntime });
 	}
 
 	function retainClosedSession(key: string, runtime?: SessionRuntime): void {
@@ -614,10 +622,12 @@ export function createAppStore() {
 			: undefined;
 		mutateSession(key, (session) => {
 			const previous = session.closed;
-			const isSetup = !!session.setupRuntime || previous?.automationSetup;
-			delete session.setupRuntime;
+			const automationRole = session.automationRuntime?.automationRole ?? previous?.automationRole;
+			const isSetup = (!!session.automationRuntime && !automationRole) || previous?.automationSetup;
+			delete session.automationRuntime;
 			session.closed = {
 				...(isSetup ? { automationSetup: true } : {}),
+				...(automationRole && { automationRole }),
 				...(runtime?.cwd || previous?.cwd ? { cwd: previous?.cwd ?? runtime?.cwd } : {}),
 				...(historicalCwd || previous?.historicalCwd
 					? { historicalCwd: previous?.historicalCwd ?? historicalCwd }
@@ -728,7 +738,7 @@ export function createAppStore() {
 			return;
 		}
 		if (closed.automationSetup) {
-			rememberSetupRuntime(runtime);
+			rememberAutomationRuntime(runtime);
 			navigate({ screen: "session", key: runtime.key, automationSetup: true });
 			return;
 		}
@@ -834,10 +844,10 @@ export function createAppStore() {
 
 	/** Setup and ordinary Session controls apply exactly the state returned by the same RPC mutation. */
 	function applyConfirmedSettings(key: string, patch: Partial<SessionStateDto>, revision: number): void {
-		const setup = sessions[key]?.setupRuntime;
+		const setup = sessions[key]?.automationRuntime;
 		if (setup) {
 			if ((setup.settingsRevision ?? 0) < revision)
-				rememberSetupRuntime({ ...setup, state: { ...setup.state, ...patch }, settingsRevision: revision });
+				rememberAutomationRuntime({ ...setup, state: { ...setup.state, ...patch }, settingsRevision: revision });
 			return;
 		}
 		mutateFleet((current) => ({
@@ -1139,7 +1149,7 @@ export function createAppStore() {
 		setFleetError(undefined);
 		if (snapshot.active) {
 			hydrateSnapshot(snapshot.active);
-			restoreSetupRuntime(snapshot.active);
+			restoreAutomationRuntime(snapshot.active);
 		} else if (activeRouteKey) {
 			// The authoritative resync Fleet already includes disk inventory and
 			// replaceFleet schedules any membership refresh it needs.
@@ -1411,7 +1421,7 @@ export function createAppStore() {
 			// fork or rewind. Preserve card-only enrichment on the surrounding card.
 			// Skip if a newer fleet_snapshot mutated the card while the HTTP request
 			// was in flight — the live snapshot must win.
-			restoreSetupRuntime(snapshot);
+			restoreAutomationRuntime(snapshot);
 			setHydratedRuntimeState(key, snapshot.state, generationAtHydrate, snapshot.barrierSeq);
 			for (const envelope of [...pending.queued].sort((a, b) => a.seq - b.seq)) {
 				if (envelope.seq > snapshot.barrierSeq) applyEnvelope(envelope);
@@ -1463,7 +1473,7 @@ export function createAppStore() {
 		dismissClosedBanner,
 		dismissStatusBanner,
 		upsertRuntime,
-		rememberSetupRuntime,
+		rememberAutomationRuntime,
 		setRuntimeModel,
 		setRuntimeThinkingLevel,
 		resyncing,

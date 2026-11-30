@@ -249,13 +249,14 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 	const runs = new AutomationRuns({
 		historyFile: options.automationHistoryFile,
 		warn: (message) => log(`automation history: ${message}`),
-		start: (cwd, role, spec, who) =>
+		start: (cwd, role, spec, who, compacted) =>
 			pool.startAutomationChild(
 				cwd,
 				role,
 				spec,
 				options.automationSessionDir ?? join(getAgentDir(), "automation", "sessions"),
 				who,
+				compacted,
 			),
 	});
 	const hub = options.eventHub ?? new EventHub();
@@ -685,7 +686,13 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 		const handle = pool.get(snapshot.key);
 		return {
 			...(handle?.automationOwner
-				? { automationSetup: { cwd: handle.cwd, settingsRevision: handle.settingsRevision } }
+				? {
+						automationRuntime: {
+							cwd: handle.cwd,
+							settingsRevision: handle.settingsRevision,
+							...(handle.automationRole && { automationRole: handle.automationRole }),
+						},
+					}
 				: {}),
 			key: snapshot.key,
 			state: snapshot.snapshot.state,
@@ -895,7 +902,12 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 		}
 		try {
 			const { file, running } = source;
-			const streamMessage = running && ref !== "setup" ? await runs.streamMessage(ownerId, id, file) : undefined;
+			// A live role opens in the normal read-only Session view instead of its saved transcript.
+			const runtime = running && ref !== "setup" ? await runs.liveRuntime(ownerId, id, file) : undefined;
+			if (runtime) {
+				res.json({ running: true, runtime });
+				return;
+			}
 			let messages: unknown[];
 			try {
 				messages = readSubagentMessages({ sessionFile: file });
@@ -904,19 +916,11 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 				if (!running || ref === "setup" || !(err instanceof SubagentSessionLogNotFoundError)) throw err;
 				messages = [];
 			}
-			// If this reply finished during the snapshot RPC, prefer its saved version.
-			const saved =
-				streamMessage &&
-				messages.some((message) => {
-					const entry = message as { role?: string; timestamp?: number } | null;
-					return entry?.role === "assistant" && entry.timestamp === streamMessage.timestamp;
-				});
 			const title =
 				ref === "setup" ? (await savedSetups(ownerId)).find((session) => session.path === file)?.name : undefined;
 			res.json({
 				messages: images.project(messages, automationImageScope(id, ref, file)),
 				running: running && ref !== "setup",
-				streamMessage: saved ? undefined : streamMessage,
 				title,
 			});
 		} catch (err) {
@@ -1185,11 +1189,8 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 			res.status(404).json({ error: "Unknown automation session" });
 			return;
 		}
-		if (
-			h?.automationRole &&
-			req.method !== "GET" &&
-			!(req.method === "POST" && /^\/extension-ui-response\/?$/i.test(req.path))
-		) {
+		// Nobody steers or answers an unattended role; the Guard reviews every stop.
+		if (h?.automationRole && req.method !== "GET") {
 			res.status(409).json({ error: "This session is managed by the automation. Stop the run from Automate." });
 			return;
 		}

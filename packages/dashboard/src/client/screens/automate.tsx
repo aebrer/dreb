@@ -4,7 +4,6 @@ import type { AutomationRun } from "../../shared/automation.js";
 import type { FleetDto, RuntimeInfoDto } from "../../shared/protocol.js";
 import { api } from "../api.js";
 import { BannerRegion, StatusChip } from "../components/common.js";
-import { MarkdownBody } from "../components/transcript.js";
 import { type AppStore, routeToHash } from "../state/store.js";
 import { type FleetInventory, FleetScreen } from "./fleet.js";
 
@@ -55,12 +54,7 @@ function elapsed(ms: number): string {
 	return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
 }
 
-function RunDetails(props: {
-	run: AutomationRun;
-	now: number;
-	setup?: RuntimeInfoDto;
-	children?: JSX.Element;
-}): JSX.Element {
+function RunDetails(props: { run: AutomationRun; now: number; setup?: RuntimeInfoDto }): JSX.Element {
 	const href = (ref: string) =>
 		routeToHash(
 			ref === "setup" && props.setup
@@ -111,26 +105,12 @@ function RunDetails(props: {
 				<a class="btn btn-small" href={href("setup")}>
 					Setup transcript
 				</a>
-				{props.children}
+				<Show when={props.run.decisions.length > 0 || props.run.underReview}>
+					<a class="btn btn-small" href={href("decisions")}>
+						Decision history
+					</a>
+				</Show>
 			</div>
-			<Show when={props.run.decisions.length > 0}>
-				<details class="automation-decisions">
-					<summary>Decision history</summary>
-					<ol>
-						<Index each={props.run.decisions}>
-							{(decision) => (
-								<li>
-									<strong>{decision().action === "stop" ? "Stop" : "Continue"}</strong> ·{" "}
-									<time dateTime={new Date(decision().at).toISOString()}>
-										{new Date(decision().at).toLocaleString()}
-									</time>
-									<MarkdownBody text={decision().report} />
-								</li>
-							)}
-						</Index>
-					</ol>
-				</details>
-			</Show>
 		</>
 	);
 }
@@ -228,14 +208,13 @@ export function AutomateScreen(props: { store: AppStore }): JSX.Element {
 
 	function openRuntime(runtime: RuntimeInfoDto): void {
 		if (controller.signal.aborted) return;
-		props.store.rememberSetupRuntime(runtime);
+		props.store.rememberAutomationRuntime(runtime);
 		props.store.navigate({ screen: "session", key: runtime.key, automationSetup: true });
 	}
 
+	/** The record route shows a live role in the Session view and a finished one as its saved transcript. */
 	function openRun(run: AutomationRun): void {
-		const runtime = runSessions()[run.id];
-		if (runtime?.needsAttention && running(run)) openRuntime(runtime);
-		else props.store.navigate(runRecord(run, latestSession(run)));
+		props.store.navigate(runRecord(run, latestSession(run)));
 	}
 
 	function openSaved(session: { path: string }): void {

@@ -17,8 +17,8 @@ import { ResumeSessionModal, runtimeProjectChoices } from "../components/resume-
 import { Transcript } from "../components/transcript.js";
 import { isAbortError } from "../errors.js";
 import { bindStickToBottom, createStickToBottom } from "../scrolling.js";
-import type { AppStore } from "../state/store.js";
-import { autoGrowTextarea, type TranscriptArchive } from "./session.js";
+import { type AppStore, findSessionRuntime } from "../state/store.js";
+import { autoGrowTextarea, automationRoleLabel, type TranscriptArchive } from "./session.js";
 
 function arbitrationLabel(record: SubagentArbitrationDto): string {
 	const step = record.step !== undefined ? `step ${record.step}: ` : "";
@@ -41,11 +41,10 @@ export function SubagentScreen(props: {
 	const agent = createMemo(() => parent()?.backgroundAgents[props.agentId]);
 	const sub = () => parent()?.subagents[props.agentId];
 	const entries = () => archive?.entries ?? sub()?.entries;
-	const streaming = () => archive?.streaming ?? sub()?.streaming;
+	const streaming = () => !archive && sub()?.streaming;
 	const runtime = createMemo(() =>
-		archive ? undefined : props.store.fleet().runtimes.find((r) => r.key === props.sessionKey),
+		archive ? undefined : findSessionRuntime(props.sessionKey, props.store.sessions, props.store.fleet()),
 	);
-	const parentName = () => runtime()?.state.sessionName ?? props.sessionKey;
 	const [hydrateError, setHydrateError] = createSignal<string>();
 	const [composerText, setComposerText] = createSignal("");
 	const [sending, setSending] = createSignal(false);
@@ -69,6 +68,10 @@ export function SubagentScreen(props: {
 		);
 	};
 	const isRunning = () => !archive && !closed() && agent()?.status === "running";
+	// The automation runs Orchestrator and Guard sessions; their subagents are read-only too.
+	const automationRole = () => runtime()?.automationRole ?? closed()?.automationRole;
+	const canSteer = () => isRunning() && !automationRole();
+	const parentName = () => runtime()?.state.sessionName ?? automationRoleLabel(automationRole()) ?? props.sessionKey;
 
 	// Fleet sidebar: the other live sessions (the parent session excluded),
 	// shared with the session view. Desktop collapse is the persisted
@@ -122,10 +125,10 @@ export function SubagentScreen(props: {
 	onCleanup(() => stickToBottom.dispose());
 
 	async function refreshPending(): Promise<void> {
-		if (disposed || !isRunning()) return;
+		if (disposed || !canSteer()) return;
 		try {
 			const result = await api.subagentPending(props.sessionKey, props.agentId);
-			if (disposed || !isRunning()) return;
+			if (disposed || !canSteer()) return;
 			setSteeringMode(result.steeringMode);
 			setPending(result.pending);
 			setSteerError(undefined);
@@ -138,7 +141,7 @@ export function SubagentScreen(props: {
 		if (archive) return;
 		void refreshPending();
 		const timer = window.setInterval(() => {
-			if (isRunning()) void refreshPending();
+			if (canSteer()) void refreshPending();
 		}, 1000);
 		onCleanup(() => window.clearInterval(timer));
 	});
@@ -150,7 +153,7 @@ export function SubagentScreen(props: {
 
 	async function sendSteer(): Promise<void> {
 		const message = composerText();
-		if (!message.trim() || sending() || stopping() || !isRunning()) return;
+		if (!message.trim() || sending() || stopping() || !canSteer()) return;
 		setSending(true);
 		setSteerError(undefined);
 		try {
@@ -168,7 +171,7 @@ export function SubagentScreen(props: {
 	// background_agent_end (cancelled) arrives and the view turns read-only; on
 	// failure the reason is shown and the button re-enables for a retry.
 	async function stop(): Promise<void> {
-		if (stopping() || !isRunning()) return;
+		if (stopping() || !canSteer()) return;
 		setStopping(true);
 		setStopError(undefined);
 		try {
@@ -185,25 +188,34 @@ export function SubagentScreen(props: {
 		const closedState = closed();
 		if (closedState && !closedState.bannerDismissed) {
 			const actions: NonNullable<BannerItem["actions"]> = [];
-			if (closedState.cwd && closedState.sessionFile) {
+			// The automation owns its Orchestrator and Guard sessions; only it can reopen them.
+			if (closedState.cwd && closedState.sessionFile && !closedState.automationRole) {
 				actions.push({
 					label: closedState.resuming ? "resuming…" : "Resume session",
 					run: () => props.store.resumeClosedSession(props.sessionKey),
 					disabled: closedState.resuming,
 				});
 			}
-			if (closedState.sessionFile) {
+			if (closedState.sessionFile && !closedState.automationRole) {
 				actions.push({
 					label: "Choose directory…",
 					run: () => setShowClosedResumeModal(true),
 					disabled: closedState.resuming,
 				});
 			}
-			actions.push({
-				label: "Return to fleet",
-				run: () => props.store.navigate({ screen: "fleet" }),
-				disabled: closedState.resuming,
-			});
+			actions.push(
+				closedState.automationRole
+					? {
+							label: "Return to Automate",
+							run: () => props.store.navigate({ screen: "automate" }),
+							disabled: closedState.resuming,
+						}
+					: {
+							label: "Return to fleet",
+							run: () => props.store.navigate({ screen: "fleet" }),
+							disabled: closedState.resuming,
+						},
+			);
 			items.push({
 				key: "closed",
 				text: `session ${props.sessionKey} was closed${
@@ -251,7 +263,7 @@ export function SubagentScreen(props: {
 					</div>
 					<span class="session-header-actions">
 						<Show
-							when={isRunning() || archive?.streaming}
+							when={isRunning()}
 							fallback={
 								<StatusChip
 									status={!closed() && agent()?.status === "failed" ? "error" : "idle"}
@@ -339,12 +351,12 @@ export function SubagentScreen(props: {
 
 					<footer class="dock">
 						<div class="dock-inner">
-							<Show when={streaming() || isRunning()}>
+							<Show when={streaming() || canSteer()}>
 								<div class="status-line">
 									<Show when={streaming()}>
 										<span class="working">● working</span>
 									</Show>
-									<Show when={isRunning()}>
+									<Show when={canSteer()}>
 										<button
 											type="button"
 											class="btn btn-small btn-danger"
@@ -358,16 +370,18 @@ export function SubagentScreen(props: {
 								</div>
 							</Show>
 							<Show
-								when={isRunning()}
+								when={canSteer()}
 								fallback={
 									<div class="readonly-note">
 										{archive
 											? "This transcript is read-only."
-											: closed()
-												? "This session is closed; the subagent transcript is read-only."
-												: agent()?.status === "cancelled"
-													? "This subagent was stopped; its transcript is read-only."
-													: "This subagent is no longer running; its transcript is read-only."}
+											: automationRole()
+												? "This subagent belongs to an automation run. Its transcript is read-only."
+												: closed()
+													? "This session is closed; the subagent transcript is read-only."
+													: agent()?.status === "cancelled"
+														? "This subagent was stopped; its transcript is read-only."
+														: "This subagent is no longer running; its transcript is read-only."}
 									</div>
 								}
 							>

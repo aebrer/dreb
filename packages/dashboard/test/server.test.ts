@@ -537,6 +537,54 @@ describe("closed automation setup resume", () => {
 		expect(second?.draft.instructions).toBe("Revised terms");
 	});
 
+	it("opens a live role through its runtime and its saved transcript once the run ends", async () => {
+		const { base, dir, pool, key, file, clients } = await fixture();
+		const workFile = join(dir, "work.jsonl");
+		await writeFile(
+			workFile,
+			`${JSON.stringify({ type: "session", version: 3, id: "work-1", cwd: dir, timestamp: new Date().toISOString() })}\n${JSON.stringify(
+				{
+					type: "message",
+					id: "m1",
+					parentId: null,
+					message: { role: "user", content: "Go", timestamp: 1 },
+				},
+			)}\n`,
+		);
+		const runtime = {
+			key: "work-runtime",
+			cwd: dir,
+			state: { sessionFile: workFile },
+			backgroundAgents: [],
+			needsAttention: false,
+			createdAt: new Date(0).toISOString(),
+			lastActivity: new Date(0).toISOString(),
+			automationRole: "orchestrator",
+		} as unknown as RuntimeInfoDto;
+		const work = vi.fn(() => new Promise<never>(() => {}));
+		vi.spyOn(pool, "startAutomationChild")
+			.mockResolvedValueOnce({ file: workFile, describe: async () => runtime, turn: work, close: async () => {} })
+			.mockResolvedValueOnce({
+				file: join(dir, "guard.jsonl"),
+				describe: async () => undefined,
+				turn: async () => ({}),
+				close: async () => {},
+			});
+		clients[0].emit({
+			type: "automation_approved",
+			setupFile: file,
+			draft: { name: "Job", cwd: dir, instructions: "Go", orchestrator: {}, guard: {} },
+		});
+		await vi.waitFor(() => expect(work).toHaveBeenCalledOnce());
+		const transcript = `${base}/api/automations/${key}/transcripts/work`;
+		expect(await (await fetch(transcript)).json()).toEqual({ running: true, runtime });
+		expect((await fetch(`${base}/api/automations/${key}/stop`, { method: "POST" })).status).toBe(200);
+		expect(await (await fetch(transcript)).json()).toMatchObject({
+			running: false,
+			messages: [expect.objectContaining({ role: "user", content: "Go" })],
+		});
+	});
+
 	it("confirms Stop when saving the final report fails and preserves the last accepted findings", async () => {
 		const { base, dir, pool, key, file, clients } = await fixture();
 		const close = vi.fn(async () => {});
@@ -551,14 +599,12 @@ describe("closed automation setup resume", () => {
 				file: join(dir, "work.jsonl"),
 				describe: describeChild,
 				turn: work,
-				streamMessage: async () => undefined,
 				close,
 			})
 			.mockResolvedValueOnce({
 				file: join(dir, "guard.jsonl"),
 				describe: describeChild,
 				turn: async () => ({ decision: { action: "continue", report: "Verify the index." } }),
-				streamMessage: async () => undefined,
 				close: async () => {},
 			});
 		clients[0].emit({

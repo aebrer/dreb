@@ -874,14 +874,18 @@ function ImportModal(props: {
 	);
 }
 
-/** A read-only transcript source, independent of the runtime store. */
+/** A read-only saved transcript, independent of the runtime store. */
 export interface TranscriptArchive {
 	title: string;
 	entries: TranscriptEntry[];
 	imageScope: TranscriptImageScope;
 	loading: boolean;
-	streaming: boolean;
 	error?: BannerItem;
+}
+
+/** Display name for an automation role's live session. */
+export function automationRoleLabel(role: "orchestrator" | "guard" | undefined): string | undefined {
+	return role === "guard" ? "Guard" : role === "orchestrator" ? "Orchestrator" : undefined;
 }
 
 export function SessionScreen(props: {
@@ -980,6 +984,9 @@ export function SessionScreen(props: {
 	let runtimeDetailsRequestGeneration = 0;
 
 	const closed = () => session()?.closed;
+	// The automation runs Orchestrator and Guard sessions. Show them like any session, read-only.
+	const automationRole = () => runtime()?.automationRole ?? closed()?.automationRole;
+	const readOnly = () => !!archive || !!automationRole();
 	const streaming = () => !closed() && (session()?.streaming ?? false);
 	const compacting = () => !closed() && (session()?.compacting ?? false);
 	const parentPaused = () => (session()?.statusEntries ?? []).some((s) => s.key === "paused");
@@ -1640,7 +1647,7 @@ export function SessionScreen(props: {
 		const builtin = parseDashboardBuiltin(text, commands());
 		if (builtin) {
 			if (
-				(automationSetup() || runtime()?.automationSetup) &&
+				(automationSetup() || session()?.automationRuntime) &&
 				["new", "fork", "resume", "import"].includes(builtin.command.name)
 			) {
 				setActionNotice("Setup chats keep the same transcript. Use New automation to start over.");
@@ -1749,7 +1756,12 @@ export function SessionScreen(props: {
 	// collapse preference, mobile uses the transient overlay signal.
 	const sidebarHidden = () => (isMobile() ? !sidebar.open() : sidebar.collapsed());
 	const displaySessionName = () => session()?.sessionName ?? runtime()?.state.sessionName;
-	const headerTitle = () => archive?.title ?? displaySessionName() ?? session()?.title ?? props.sessionKey;
+	const headerTitle = () => {
+		const name = archive?.title ?? displaySessionName() ?? session()?.title;
+		const role = automationRoleLabel(automationRole());
+		return role ? (name ? `${role} · ${name}` : role) : (name ?? props.sessionKey);
+	};
+	const backToAutomate = () => !!archive || automationSetup() || !!automationRole();
 	const sessionCwd = () => runtime()?.cwd ?? closed()?.cwd;
 	const historicalSession = () => {
 		const sessionFile = runtime()?.state.sessionFile ?? closed()?.sessionFile;
@@ -1845,14 +1857,15 @@ export function SessionScreen(props: {
 		if (closedState && !closedState.bannerDismissed) {
 			const resumeErrorText = closedState.resumeError ? `\nResume failed: ${closedState.resumeError}` : "";
 			const actions: NonNullable<BannerItem["actions"]> = [];
-			if (closedState.cwd && closedState.sessionFile) {
+			// The automation owns its Orchestrator and Guard sessions; only it can reopen them.
+			if (closedState.cwd && closedState.sessionFile && !closedState.automationRole) {
 				actions.push({
 					label: closedState.resuming ? "resuming…" : "Resume session",
 					run: () => props.store.resumeClosedSession(props.sessionKey),
 					disabled: closedState.resuming,
 				});
 			}
-			if (closedState.sessionFile) {
+			if (closedState.sessionFile && !closedState.automationRole) {
 				actions.push({
 					label: "Choose directory…",
 					run: () => setShowClosedResumeModal(true),
@@ -1860,8 +1873,8 @@ export function SessionScreen(props: {
 				});
 			}
 			actions.push({
-				label: automationSetup() ? "Return to Automate" : "Return to fleet",
-				run: () => props.store.navigate({ screen: automationSetup() ? "automate" : "fleet" }),
+				label: backToAutomate() ? "Return to Automate" : "Return to fleet",
+				run: () => props.store.navigate({ screen: backToAutomate() ? "automate" : "fleet" }),
 				disabled: closedState.resuming,
 			});
 			items.push({
@@ -1922,8 +1935,8 @@ export function SessionScreen(props: {
 			<header class="session-bar" classList={{ collapsed: topChromeCollapsed() }}>
 				<div class="session-bar-inner session-bar-main">
 					<div class="session-navigation">
-						<a class="back" href={archive || automationSetup() ? "#/automate" : "#/"}>
-							{archive ? "← Automate" : automationSetup() ? "← automate" : "← fleet"}
+						<a class="back" href={backToAutomate() ? "#/automate" : "#/"}>
+							{archive ? "← Automate" : backToAutomate() ? "← automate" : "← fleet"}
 						</a>
 					</div>
 					<span class="title">{headerTitle()}</span>
@@ -1948,6 +1961,7 @@ export function SessionScreen(props: {
 							type="button"
 							class="switcher optional model-switcher"
 							title={modelTitle(runtime()?.state.model)}
+							disabled={readOnly()}
 							onClick={() => setShowModelSelector(true)}
 						>
 							<span class="label">model</span> <span class="value">{modelLabel(runtime()?.state.model)}</span>
@@ -1955,6 +1969,7 @@ export function SessionScreen(props: {
 						<button
 							type="button"
 							class="switcher optional"
+							disabled={readOnly()}
 							onClick={async () => {
 								const current = runtime()?.state.thinkingLevel ?? "off";
 								const levels = availableThinkingLevels();
@@ -1987,25 +2002,29 @@ export function SessionScreen(props: {
 							<a class="btn btn-small" href={api.exportHtmlUrl(props.sessionKey)}>
 								export HTML
 							</a>
-							<button type="button" class="btn btn-small" onClick={() => setShowCompactModal(true)}>
-								compact now
-							</button>
+							<Show when={!readOnly()}>
+								<button type="button" class="btn btn-small" onClick={() => setShowCompactModal(true)}>
+									compact now
+								</button>
+							</Show>
 							<button type="button" class="btn btn-small" onClick={() => setAllToolDetails(true)}>
 								expand tools
 							</button>
 							<button type="button" class="btn btn-small" onClick={() => setAllToolDetails(false)}>
 								collapse tools
 							</button>
-							<button type="button" class="btn btn-small" onClick={() => setShowRenameModal(true)}>
-								rename
-							</button>
-							<button type="button" class="btn btn-small" onClick={openForkModal}>
-								fork
-							</button>
+							<Show when={!readOnly()}>
+								<button type="button" class="btn btn-small" onClick={() => setShowRenameModal(true)}>
+									rename
+								</button>
+								<button type="button" class="btn btn-small" onClick={openForkModal}>
+									fork
+								</button>
+							</Show>
 							<button type="button" class="btn btn-small" onClick={openContextModal}>
 								loaded context
 							</button>
-							<Show when={isMobile()}>
+							<Show when={isMobile() && !readOnly()}>
 								<button type="button" class="btn btn-small" onClick={() => setShowModelSelector(true)}>
 									model: {modelLabel(runtime()?.state.model)}
 								</button>
@@ -2027,14 +2046,16 @@ export function SessionScreen(props: {
 									think: {runtime()?.state.thinkingLevel ?? "—"}
 								</button>
 							</Show>
-							<button
-								type="button"
-								class="btn btn-small btn-danger"
-								disabled={stoppingRuntime()}
-								onClick={stopRuntime}
-							>
-								{stoppingRuntime() ? "stopping runtime…" : "stop runtime"}
-							</button>
+							<Show when={!readOnly()}>
+								<button
+									type="button"
+									class="btn btn-small btn-danger"
+									disabled={stoppingRuntime()}
+									onClick={stopRuntime}
+								>
+									{stoppingRuntime() ? "stopping runtime…" : "stop runtime"}
+								</button>
+							</Show>
 						</div>
 					</Show>
 				</Show>
@@ -2172,7 +2193,7 @@ export function SessionScreen(props: {
 								type="button"
 								class="chrome-toggle"
 								title={
-									archive
+									readOnly()
 										? "read-only session transcript"
 										: closed()
 											? "closed session transcript"
@@ -2180,10 +2201,10 @@ export function SessionScreen(props: {
 												? "show composer and controls"
 												: "hide composer and controls"
 								}
-								disabled={!!archive || !!closed()}
+								disabled={readOnly() || !!closed()}
 								onClick={() => setBottomDockCollapsed(!bottomDockCollapsed())}
 							>
-								{archive
+								{readOnly()
 									? "read-only"
 									: closed()
 										? "closed"
@@ -2208,8 +2229,7 @@ export function SessionScreen(props: {
 										tasks().length > 0 ||
 										liveAgents().length + doneAgents().length > 0 ||
 										showStopControls() ||
-										abortableStatuses().length > 0 ||
-										archive?.streaming
+										abortableStatuses().length > 0
 									}
 								>
 									<div class="dock-panels">
@@ -2292,15 +2312,20 @@ export function SessionScreen(props: {
 											</details>
 										</Show>
 
-										<Show when={showStopControls() || abortableStatuses().length > 0 || archive?.streaming}>
+										<Show
+											when={
+												streaming() ||
+												(!readOnly() && (showStopControls() || abortableStatuses().length > 0))
+											}
+										>
 											<div class="status-line">
-												<Show when={streaming() || archive?.streaming}>
+												<Show when={streaming()}>
 													<span class="working">
 														● working{session()?.workingText ? ` — ${session()!.workingText}` : ""}
 														{elapsed() > 2 ? ` (${elapsed()}s)` : ""}
 													</span>
 												</Show>
-												<For each={abortableStatuses()}>
+												<For each={readOnly() ? [] : abortableStatuses()}>
 													{(status) => (
 														<button
 															type="button"
@@ -2311,7 +2336,7 @@ export function SessionScreen(props: {
 														</button>
 													)}
 												</For>
-												<Show when={showStopControls()}>
+												<Show when={showStopControls() && !readOnly()}>
 													<button
 														type="button"
 														class="btn btn-small btn-danger"
@@ -2327,12 +2352,14 @@ export function SessionScreen(props: {
 								</Show>
 
 								<Show
-									when={!archive && !closed()}
+									when={!readOnly() && !closed()}
 									fallback={
 										<div class="readonly-note">
 											{archive
 												? "This transcript is read-only."
-												: "This session is closed; its transcript is read-only."}
+												: automationRole()
+													? "The automation runs this session. It is read-only; stop the run from Automate."
+													: "This session is closed; its transcript is read-only."}
 										</div>
 									}
 								>

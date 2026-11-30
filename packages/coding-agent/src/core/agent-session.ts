@@ -42,11 +42,13 @@ import {
 	Automation,
 	type AutomationDecision,
 	type AutomationDraft,
+	type AutomationInputRequest,
 	type AutomationRoleOptions,
 	type AutomationTurnResult,
 	automationDecisionToolNames,
 	automationSetupToolNames,
 	resolveAutomationModel,
+	unattendedUIContext,
 } from "./automation.js";
 import { guardNudge } from "./automation-prompts.js";
 import { type BashResult, executeBash as executeBashCommand, executeBashWithOperations } from "./bash-executor.js";
@@ -865,6 +867,8 @@ export class AgentSession {
 		// turn limit retuned via settings (backgroundAgents.parentTurnGuardrail /
 		// parentTurnLimit).
 		this.agent.setShouldContinue(() => {
+			// A dialog in an unattended role ends the turn: nobody answers it, the Guard reviews it.
+			if (this._automationTurn?.inputRequested) return false;
 			const bgRunning = getRunningBackgroundAgents();
 			if (bgRunning.length === 0) {
 				this._resetBgGuardrailState();
@@ -1978,6 +1982,7 @@ export class AgentSession {
 				this.sessionManager.appendThinkingLevelChange(level);
 			}
 			this._automation = automation;
+			if (this._extensionRunner) this._bindExtensionUIContext(this._extensionRunner);
 			if (automation.role === "orchestrator") {
 				this.setActiveToolsByName([...automation.toolNames]);
 			} else {
@@ -1996,7 +2001,11 @@ export class AgentSession {
 		writeError?: Error;
 		decision?: AutomationDecision;
 		nudge?: boolean;
+		/** Set by a dialog; stops the agent loop before its next model request. */
+		inputRequested?: boolean;
 	};
+	/** Dialogs an unattended role opened since the last automation turn result. */
+	private _inputRequests: AutomationInputRequest[] = [];
 
 	/** Run a foreground automation command through the last automatic continuation. */
 	async automationTurn(message: string, feedback = false, nudge = false): Promise<AutomationTurnResult> {
@@ -2055,6 +2064,11 @@ export class AgentSession {
 			signal.addEventListener("abort", () => reject(signal.reason), { once: true });
 		});
 		this._automationTurn = turn;
+		// Report every unanswered dialog once, including any opened between turns.
+		const inputRequests = () => {
+			const requests = this._inputRequests.splice(0);
+			return requests.length ? { inputRequests: requests } : {};
+		};
 		const settle = async () => {
 			const prompt = async (send: () => Promise<void>) => {
 				try {
@@ -2082,11 +2096,13 @@ export class AgentSession {
 				signal.throwIfAborted();
 				if (this.isStreaming || this._agentEventsInFlight || this._recoveryPromise || this.isRetrying) continue;
 				// The host closes a decided review, including any remaining background work.
-				if (turn.decision) return { decision: turn.decision };
+				if (turn.decision) return { decision: turn.decision, ...inputRequests() };
 				this._flushPendingCancellationNotices();
 
 				if (turn.backgroundResults.length) {
 					assistant = undefined;
+					// The loop stopped for a dialog; new background results start a fresh run.
+					turn.inputRequested = false;
 					await prompt(() => this.agent.prompt(turn.backgroundResults.splice(0)));
 					continue;
 				}
@@ -2111,7 +2127,7 @@ export class AgentSession {
 				(assistant?.stopReason === "error" || assistant?.stopReason === "aborted"
 					? assistant.errorMessage || `Automation turn ${assistant.stopReason}`
 					: undefined);
-			return { text: text || undefined, error };
+			return { text: text || undefined, error, ...inputRequests() };
 		};
 		try {
 			return await Promise.race([settle(), interrupted]);
@@ -3605,13 +3621,26 @@ export class AgentSession {
 	}
 
 	private _applyExtensionBindings(runner: ExtensionRunner): void {
-		runner.setUIContext(this._extensionUIContext);
+		this._bindExtensionUIContext(runner);
 		runner.bindCommandContext(this._extensionCommandContextActions);
 
 		this._extensionErrorUnsubscriber?.();
 		this._extensionErrorUnsubscriber = this._extensionErrorListener
 			? runner.onError(this._extensionErrorListener)
 			: undefined;
+	}
+
+	/** Unattended roles get a UI that never waits for a person; every other session gets the host UI. */
+	private _bindExtensionUIContext(runner: ExtensionRunner): void {
+		runner.setUIContext(this._extensionUIContext);
+		if (this._automation?.restrictsTools) {
+			runner.setUIContext(unattendedUIContext(runner.getUIContext(), (request) => this._requestInput(request)));
+		}
+	}
+
+	private _requestInput(request: AutomationInputRequest): void {
+		this._inputRequests.push(request);
+		if (this._automationTurn) this._automationTurn.inputRequested = true;
 	}
 
 	private _refreshCurrentModelFromRegistry(): void {

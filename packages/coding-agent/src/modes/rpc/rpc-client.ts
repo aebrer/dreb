@@ -442,8 +442,8 @@ export class RpcClient {
 	/**
 	 * Get current session state.
 	 */
-	async getState(includeStreamMessage?: boolean): Promise<RpcSessionState> {
-		const response = await this.send({ type: "get_state", includeStreamMessage });
+	async getState(): Promise<RpcSessionState> {
+		const response = await this.send({ type: "get_state" });
 		return this.getData(response);
 	}
 

@@ -296,6 +296,8 @@ export interface RuntimeInfoDto {
 	createdAt: string;
 	/** Last activity timestamp (ISO). */
 	lastActivity: string;
+	/** Set for an automation's Orchestrator or Guard. These sessions are read-only. */
+	automationRole?: "orchestrator" | "guard";
 }
 
 /**
@@ -367,8 +369,8 @@ export interface ExtensionUiRequestDto {
  */
 export interface RuntimeHydrationDto {
 	key: string;
-	/** Setup sessions are not Fleet members; hydrate their host metadata with the Session state. */
-	automationSetup?: Pick<RuntimeInfoDto, "cwd" | "settingsRevision">;
+	/** Automation sessions are not Fleet members; hydrate their host metadata with the Session state. */
+	automationRuntime?: Pick<RuntimeInfoDto, "cwd" | "settingsRevision" | "automationRole">;
 	state: SessionStateDto;
 	messages: unknown[];
 	backgroundAgents: BackgroundAgentDto[];

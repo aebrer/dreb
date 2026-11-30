@@ -368,6 +368,36 @@ describe("settled automation turns", () => {
 		expect(harness.eventsOfType("auto_retry_end")).toContainEqual(expect.objectContaining({ success: true }));
 	});
 
+	it("ends at a question but still waits for a running subagent, then resumes without truncating", async () => {
+		harness = createHarness({
+			responses: [
+				{ toolCalls: [{ name: "ask_user", args: { questions: [{ question: "Which sample?" }] } }] },
+				{ toolCalls: [{ name: "ls", args: {} }] },
+				"used the child result",
+			],
+		});
+		const { session } = harness;
+		vi.spyOn(session.modelRegistry, "find").mockReturnValue(fauxModel);
+		await session.configureAutomation(
+			{ role: "orchestrator", provider: fauxModel.provider, model: fauxModel.id, tools: ["ask_user", "ls"] },
+			() => {},
+		);
+		const background = backgroundRuns();
+		session.subscribe((event) => {
+			if (event.type === "agent_end" && harness.eventsOfType("agent_end").length === 1) background.run("child");
+		});
+		const turn = session.automationTurn("start");
+		await nextTick();
+		expect(harness.faux.callCount).toBe(1);
+		expect(harness.eventsOfType("agent_end")).toHaveLength(1);
+		background.complete("child");
+		await expect(turn).resolves.toEqual({
+			text: "used the child result",
+			inputRequests: [{ method: "ask", questions: [{ question: "Which sample?" }] }],
+		});
+		expect(harness.faux.callCount).toBe(3);
+	});
+
 	it.each(["child cancellation", "parent abort", "dispose"])("unblocks a background wait on %s", async (reason) => {
 		harness = createHarness({ responses: ["waiting"] });
 		const { session } = harness;

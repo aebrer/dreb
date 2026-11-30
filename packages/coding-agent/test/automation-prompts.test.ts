@@ -27,6 +27,7 @@ const setupToolNames = [
 	"tasks_update",
 	"suggest_next",
 	"project_probe",
+	"project_dialog",
 	"automation_options",
 	"propose_automation",
 ];
@@ -71,6 +72,14 @@ async function fixture(subagentsDisabled = false) {
 					...lsToolDefinition,
 					name: "project_probe",
 					execute: async () => ({ content: [{ type: "text", text: "project probe ran" }], details: undefined }),
+				});
+				api.registerTool({
+					...lsToolDefinition,
+					name: "project_dialog",
+					execute: async (_id, _params, _signal, _onUpdate, ctx) => {
+						const confirmed = await ctx.ui.confirm("Ship?", "Ship it now?");
+						return { content: [{ type: "text", text: `confirmed: ${confirmed}` }], details: undefined };
+					},
 				});
 				api.on("before_agent_start", hook);
 			},
@@ -161,7 +170,7 @@ describe("automation role sessions", () => {
 		expect(catalog.tools.guard).toEqual(
 			expect.arrayContaining(["bash", "web_fetch", "subagent", "ask_user", "project_probe"]),
 		);
-		expect(session.systemPrompt).toContain("Include them only if the user explicitly chooses them");
+		expect(session.systemPrompt).toContain("Include ask_user only if the user explicitly asks for it.");
 		expect(catalog.models).toEqual(
 			expect.arrayContaining([
 				{ provider: "faux", model: "worker/V1" },
@@ -380,7 +389,7 @@ describe("automation role sessions", () => {
 			await expect(session.automationTurn("Inspect")).resolves.toMatchObject({ text: "Finished" });
 			for (const context of scripted.state.contexts) {
 				expect(context.tools?.map((tool) => tool.name)).toEqual(expected);
-				expect(context.systemPrompt).toContain("ask only through a tool the user explicitly chose");
+				expect(context.systemPrompt).toContain("Nobody answers questions during the job.");
 			}
 			const result = (toolName: string, text: string) =>
 				expect.objectContaining({
@@ -395,6 +404,56 @@ describe("automation role sessions", () => {
 			expect(hook).toHaveBeenCalled();
 		},
 	);
+
+	it.each(["orchestrator", "guard"] as const)(
+		"never asks a person during a %s turn: a dialog ends the turn and is reported",
+		async (role) => {
+			const { session, draft, approved, ask } = await fixture();
+			const confirm = vi.fn<ExtensionUIContext["confirm"]>();
+			const host = session.extensionRunner!.getUIContext();
+			await session.bindExtensions({ uiContext: { ...host, ask, confirm } });
+			await session.configureAutomation({ role, ...draft[role], tools: ["ask_user", "project_dialog"] }, approved);
+			// Display-only calls still reach the host.
+			expect(session.extensionRunner!.getUIContext().notify).toBe(host.notify);
+			const question = { question: "Keep the cache?", options: ["Yes", "No"] };
+			const scripted = createFauxStreamFn([
+				{ toolCalls: [{ name: "ask_user", args: { questions: [question] } }] },
+				"never requested",
+				{ toolCalls: [{ name: "project_dialog", args: {} }] },
+				"never requested either",
+			]);
+			session.agent.streamFn = scripted.streamFn;
+			await expect(session.automationTurn("Start")).resolves.toEqual({
+				inputRequests: [{ method: "ask", questions: [{ ...question, title: undefined }] }],
+			});
+			expect(scripted.state.callCount).toBe(1);
+			expect(session.messages.at(-1)).toMatchObject({
+				role: "toolResult",
+				toolName: "ask_user",
+				content: [{ type: "text", text: "The questions closed without an answer." }],
+			});
+			scripted.state.callCount = 2;
+			await expect(session.automationTurn("Next", role === "orchestrator")).resolves.toEqual({
+				inputRequests: [{ method: "confirm", title: "Ship?", message: "Ship it now?" }],
+			});
+			expect(scripted.state.callCount).toBe(3);
+			expect(session.messages.at(-1)).toMatchObject({
+				role: "toolResult",
+				toolName: "project_dialog",
+				content: [{ type: "text", text: "confirmed: false" }],
+			});
+			expect(ask).not.toHaveBeenCalled();
+			expect(confirm).not.toHaveBeenCalled();
+		},
+	);
+
+	it("tells each role that nobody answers questions during the job", () => {
+		for (const prompt of [orchestratorPrompt, guardPrompt]) expect(prompt).toContain("Nobody answers questions");
+		expect(orchestratorPrompt).toContain("The Guard's answer comes in its instructions.");
+		expect(guardPrompt).toContain("nobody answers it and the review stays open");
+		expect(setupPrompt).toContain("Nobody answers the worker or the reviewer during the job.");
+		expect(setupPrompt).not.toMatch(/live answer|can answer when needed/);
+	});
 
 	it("offers no normally disabled tools and validates names only in the target session", async () => {
 		const { session: setupSession, approved, ask, call, draft, propose } = await fixture(true);

@@ -109,6 +109,8 @@ export interface StatusLineEntry {
 
 export interface ClosedSessionViewState {
 	automationSetup?: boolean;
+	/** An Orchestrator or Guard session; the automation owns it, so it cannot be resumed. */
+	automationRole?: "orchestrator" | "guard";
 	/** Effective runtime directory captured before the runtime closed. */
 	cwd?: string;
 	/** Historical directory recorded by the active session, when known. */
@@ -199,11 +201,11 @@ export interface SessionTaskItem {
 	status: "pending" | "in_progress" | "completed";
 }
 
-export type SessionRuntime = Pick<RuntimeInfoDto, "key" | "cwd" | "state" | "settingsRevision">;
+export type SessionRuntime = Pick<RuntimeInfoDto, "key" | "cwd" | "state" | "settingsRevision" | "automationRole">;
 
 export interface SessionViewState {
-	/** Setup runtime metadata belongs to its Session, not to a Fleet card. */
-	setupRuntime?: SessionRuntime;
+	/** Automation runtime metadata belongs to its Session, not to a Fleet card. */
+	automationRuntime?: SessionRuntime;
 	key: string;
 	entries: TranscriptEntry[];
 	streaming: boolean;

@@ -199,12 +199,6 @@ export class RuntimePool {
 			.map((handle) => this.describeFleetRuntime(handle));
 	}
 
-	automationSetups(owner: string): FleetRuntimeSnapshotDto[] {
-		return this.list()
-			.filter((handle) => handle.automationOwner === owner)
-			.map((handle) => this.describeFleetRuntime(handle));
-	}
-
 	list(): RuntimeHandle[] {
 		return [...this.runtimes.values()];
 	}
@@ -382,13 +376,17 @@ export class RuntimePool {
 		this.fleetSnapshotTimer.unref?.();
 	}
 
-	/** Use the same runtime and event path as Fleet, scoped to the automation owner. */
+	/**
+	 * Use the same runtime and event path as Fleet, scoped to the automation owner.
+	 * `compacted` runs after each automatic compaction ends in this role's session.
+	 */
 	async startAutomationChild(
 		cwd: string,
 		role: "orchestrator" | "guard",
 		spec: import("@dreb/coding-agent/rpc").AutomationDraft["guard"],
 		sessionDir?: string,
 		owner = "local",
+		compacted?: () => void,
 	) {
 		let closed = false;
 		const assertOpen = () => {
@@ -415,19 +413,15 @@ export class RuntimePool {
 		const { handle: initial, file, id } = await open();
 		let handle = initial;
 		let reopening: Promise<void> | undefined;
+		// Follow the current handle, including one reopened after a crash.
+		const unsubscribe = compacted
+			? this.onEvent((key, event) => {
+					if (key === handle.key && event.type === "auto_compaction_end") compacted();
+				})
+			: undefined;
 		return {
 			file,
 			describe: async () => (handle.client.isConnected ? this.describe(handle) : undefined),
-			streamMessage: async () => {
-				const client = handle.client;
-				if (!client.isConnected) return undefined;
-				try {
-					return (await client.getState(true)).streamMessage;
-				} catch (err) {
-					if (client.isConnected) throw err;
-					return undefined;
-				}
-			},
 			turn: async (message: string, feedback?: boolean, nudge?: boolean) => {
 				assertOpen();
 				if (!handle.client.isConnected) {
@@ -447,6 +441,7 @@ export class RuntimePool {
 			},
 			close: async () => {
 				closed = true;
+				unsubscribe?.();
 				// If a replacement is still opening, open() sees closed and disposes it.
 				await Promise.allSettled([this.stop(handle.key), reopening]);
 			},
@@ -954,6 +949,7 @@ export class RuntimePool {
 			lastAssistantText,
 			createdAt: new Date(handle.createdAt).toISOString(),
 			lastActivity: new Date(handle.lastActivity).toISOString(),
+			...(handle.automationRole && { automationRole: handle.automationRole }),
 		};
 	}
 }

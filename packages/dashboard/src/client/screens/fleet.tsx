@@ -362,7 +362,7 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 			.then(async () => {
 				setResumeError(undefined);
 				const runtime = await api.createRuntime(cwd, { sessionPath: session.path });
-				if (props.inventory) props.store.rememberSetupRuntime(runtime);
+				if (props.inventory) props.store.rememberAutomationRuntime(runtime);
 				else props.store.upsertRuntime(runtime);
 				void refreshAfterMutation();
 				props.store.navigate({

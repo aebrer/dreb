@@ -24,9 +24,9 @@ const workerOutput = "worker shell worked";
 const guardOutput = "guard shell worked";
 const initialTools = { orchestrator: ["bash", "ls", "web_fetch"], guard: ["bash", "read", "web_fetch"] };
 const toolRequest =
-	"Give the worker bash, ls, inventory_fixture and subagent. Give the guard bash, read and ask_user. Remove web_fetch from both.";
+	"Give the worker bash, ls, inventory_fixture, subagent and tasks_update. Give the guard bash, read and ask_user. Remove web_fetch from both.";
+const workerTask = "Count the inventory files";
 const guardQuestion = "What should the inventory report list first?";
-const guardAnswer = "File count";
 const firstDelegateTask = "Check the inventory for a manifest.";
 const firstObservation = "The manifest is present.";
 const delegateTask = "Provide the fixture's independent inventory observation.";
@@ -35,6 +35,7 @@ const feedback = "The inventory is missing the file count.";
 const finalInventory = "Inventory: manifest.txt. File count: 1.";
 const conclusion = "Inventory and count verified; the job is complete.";
 const stop = `## Inventory review\n\n${conclusion}`;
+const nudgeText = "The review is still open. Nobody answers questions during the job. Only continue_automation";
 const screenshot = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
 	"base64",
@@ -144,7 +145,9 @@ function scriptedModel(draft: AutomationDraft) {
 					expect(last?.role).toBe("user");
 					expect(content).toContain(firstObservation);
 					// One more tool call exhausts the parent turn budget while the second child is running.
-					return toolCall("before-pause", "ls", { path: "." });
+					return toolCall("before-pause", "tasks_update", {
+						tasks: [{ id: "count", title: workerTask, status: "in_progress" }],
+					});
 				case 10:
 					// No new model turn until the child result wakes the orchestrator.
 					expect(last?.role).toBe("user");
@@ -166,7 +169,7 @@ function scriptedModel(draft: AutomationDraft) {
 			const nudge = () => {
 				expect(content).toContain("Resume the current Guard review");
 				const system = JSON.stringify(body.messages.filter(({ role }) => role === "system"));
-				expect(system).toContain("The review is still open. Only continue_automation");
+				expect(system).toContain(nudgeText);
 			};
 			switch (++calls.guard) {
 				case 1:
@@ -186,7 +189,7 @@ function scriptedModel(draft: AutomationDraft) {
 					if (calls.guard === 6) {
 						return toolCall("guard-question", "ask_user", {
 							questions: [
-								{ question: guardQuestion, options: ["File names", guardAnswer], allowFreeText: false },
+								{ question: guardQuestion, options: ["File names", "File count"], allowFreeText: false },
 							],
 						});
 					}
@@ -205,11 +208,15 @@ function scriptedModel(draft: AutomationDraft) {
 					await canceledReview.promise;
 					return toolCall("late-stop", "stop_automation", { report: "Too late" });
 				case 7:
-					expect(last).toEqual({
-						role: "tool",
-						tool_call_id: "guard-question",
-						content: `**${guardQuestion}** → Selected: ${guardAnswer}`,
-					});
+					// Nobody answers a question during automation. The review ends there and the Guard is reminded.
+					nudge();
+					expect(body.messages).toContainEqual(
+						expect.objectContaining({
+							role: "tool",
+							tool_call_id: "guard-question",
+							content: "The questions closed without an answer.",
+						}),
+					);
 					return toolCall("guard-continue", "continue_automation", { feedback });
 				case 10:
 					nudge();
@@ -336,7 +343,7 @@ it("approves revised role tools and reviews two separately approved runs in the 
 		name: "Work inventory check",
 		cwd,
 		instructions,
-		orchestrator: { provider, model, tools: ["bash", fixtureTool, "ls", "subagent"] },
+		orchestrator: { provider, model, tools: ["bash", fixtureTool, "ls", "subagent", "tasks_update"] },
 		guard: { provider, model, tools: ["bash", "read", "ask_user"] },
 	};
 	const stub = scriptedModel(draft);
@@ -431,7 +438,7 @@ it("approves revised role tools and reviews two separately approved runs in the 
 	const main = page.getByRole("main");
 	const header = page.locator("header.session-bar");
 	const footer = page.locator("footer.dock");
-	const assertArchive = async (title: string, kind: "setup" | "role", live = false) => {
+	const assertArchive = async (title: string, kind: "setup" | "role") => {
 		await header.getByRole("link", { name: "← Automate", exact: true }).waitFor();
 		await header.getByText(title, { exact: true }).waitFor();
 		await footer.getByText("This transcript is read-only.", { exact: true }).waitFor();
@@ -439,9 +446,25 @@ it("approves revised role tools and reviews two separately approved runs in the 
 			expect(await button(footer, "read-only").isDisabled()).toBe(true);
 		} else {
 			await header.getByText("automation", { exact: true }).waitFor();
-			if (!live) await header.locator(".chip-idle").filter({ hasText: "read-only" }).waitFor();
+			await header.locator(".chip-idle").filter({ hasText: "read-only" }).waitFor();
 		}
 		expect(await composer.count()).toBe(0);
+	};
+	// A live role opens in the normal Session view: same header, transcript, and dock, but read-only.
+	const assertLiveRole = async (role: "Orchestrator" | "Guard") => {
+		await page.waitForURL(/#\/session\/[0-9a-f]+$/);
+		await header
+			.locator(".title")
+			.filter({ hasText: new RegExp(`^${role}`) })
+			.waitFor();
+		await header.getByRole("link", { name: "← automate", exact: true }).waitFor();
+		await footer
+			.getByText("The automation runs this session. It is read-only; stop the run from Automate.")
+			.waitFor();
+		expect(await button(footer, "read-only").isDisabled()).toBe(true);
+		expect(await composer.count()).toBe(0);
+		expect(await button(footer, "■ stop").count()).toBe(0);
+		expect(await page.getByRole("region", { name: "Question" }).count()).toBe(0);
 	};
 	await page.goto(`${base}/#/automate`, { waitUntil: "domcontentloaded" });
 	const proposal = (text: string) => page.getByRole("region", { name: "Automation draft" }).filter({ hasText: text });
@@ -546,14 +569,28 @@ it("approves revised role tools and reviews two separately approved runs in the 
 			.getByText(/2 running/)
 			.waitFor();
 		activeRun = (await list()).runs.find(({ id }) => id !== failed.id)!;
+		// Open follows the running Orchestrator into the normal Session view, read-only.
 		await button(active, "open").click();
-		await page.waitForURL(`${base}/${transcriptHash(activeRun.id, "work")}`);
-		await assertArchive("Orchestrator transcript", "role", true);
+		await assertLiveRole("Orchestrator");
+		const orchestratorUrl = page.url();
 		await expect.poll(() => stub.calls.background, { timeout: 15_000 }).toBe(2);
 		expect((await list()).runs.find(({ id }) => id !== failed.id)).toMatchObject({
 			status: "working",
 			guardFiles: [],
 		});
+		// Its subagents are listed like any session's, and each opens the existing drill-down with a live feed.
+		const subagents = footer.locator("details.subagents");
+		await subagents.getByText("subagents — 2 running · 0 done", { exact: true }).click();
+		// Parallel tasks are numbered in launch order; the first one is still streaming.
+		await subagents.getByRole("button").filter({ hasText: "Explore task 1/2" }).click();
+		await page.waitForURL(/\/subagent\//);
+		// The child's reply is still streaming: the provider holds the rest until the test releases it.
+		await main.getByText(firstObservation, { exact: true }).waitFor();
+		await footer
+			.getByText("This subagent belongs to an automation run. Its transcript is read-only.", { exact: true })
+			.waitFor();
+		expect(await page.locator("textarea").count()).toBe(0);
+		expect(await button(footer, "■ stop").count()).toBe(0);
 		stub.finishFirstBackground();
 		await expect.poll(() => parentPaused.mock.calls.length, { timeout: 15_000 }).toBe(1);
 		expect(parentPaused).toHaveBeenCalledWith(
@@ -566,34 +603,30 @@ it("approves revised role tools and reviews two separately approved runs in the 
 			guardFiles: [],
 			decisions: [],
 		});
+		await header.locator("a.back").click();
+		await page.waitForURL(orchestratorUrl);
+		await assertLiveRole("Orchestrator");
+		// The Orchestrator's own task list updates live, as in any session.
+		await footer.getByText("tasks — 0 of 1 done", { exact: true }).click();
+		await footer.locator("details.tasks li").filter({ hasText: workerTask }).waitFor();
+		await subagents.getByText("subagents — 1 running · 1 done", { exact: true }).waitFor();
 		stub.finishBackground();
 		await main.getByText(inventory, { exact: true }).waitFor();
-		await expect.poll(() => stub.calls.guard, { timeout: 15_000 }).toBe(6);
-
-		// The guard's question waits for the user to return to Automate and explicitly open the run.
-		await back.click();
-		const attentionCard = active.filter({ has: page.locator(".chip-attention") });
-		await runSummary(attentionCard, "reviewing").waitFor();
-		expect(page.url()).toBe(`${base}/#/automate`);
-		await button(attentionCard, "open").click();
-		await page.waitForURL(/#\/automate\/setup\//);
-		const wizard = main.getByRole("region", { name: "Question", exact: true });
-		await wizard.getByText(guardQuestion, { exact: true }).waitFor();
-		await wizard.getByText(guardAnswer, { exact: true }).click();
-		await button(wizard, "submit").click();
-		await wizard.waitFor({ state: "hidden" });
-		await back.click();
-		await workerTranscript.click();
+		// Nobody answers the Guard's question: its review ends, it is reminded, and it decides on its own.
+		await expect.poll(() => stub.calls.guard, { timeout: 15_000 }).toBe(7);
+		await main.locator(".entry.user").filter({ hasText: feedback }).waitFor();
 		await main.getByText(finalInventory, { exact: true }).waitFor();
+		expect(page.url()).toBe(orchestratorUrl);
 		expect(stub.calls.guard).toBe(7);
 		stub.finishWorker();
 		await back.click();
 		await runDetails(active, "reviewing").getByRole("link", { name: "Guard 2", exact: true }).waitFor();
 		await button(active, "open").click();
-		await page.waitForURL(`${base}/${transcriptHash(activeRun.id, "guard-1")}`);
-		await assertArchive("Guard 2 review", "role", true);
-		await main.getByText(conclusion, { exact: true }).waitFor();
+		await assertLiveRole("Guard");
 		expect((await list()).runs.find(({ id }) => id !== failed.id)?.status).toBe("reviewing");
+		// As in Fleet, a reply already in flight when the view opens appears in full when it completes.
+		stub.finishGuard();
+		await main.getByText(conclusion, { exact: true }).waitFor();
 	} finally {
 		stub.finishFirstBackground();
 		stub.finishBackground();
@@ -605,11 +638,19 @@ it("approves revised role tools and reviews two separately approved runs in the 
 	const completedDetails = runDetails(completedCard, "stopped");
 	await completedCard.locator(`.fleet-name-cell > .name:text-is("${setupTitle}")`).waitFor();
 	await openRunDetails(completedDetails, "stopped");
-	await completedDetails.getByText("Decision history", { exact: true }).click();
-	const accepted = completedDetails.locator(".automation-decisions li");
-	expect(await accepted.count()).toBe(2);
-	await accepted.nth(0).getByText(feedback, { exact: true }).waitFor();
-	await accepted.nth(1).getByText(conclusion, { exact: true }).waitFor();
+	// Decision history is its own page: each review shows the Orchestrator's final message and the Guard's decision.
+	await completedDetails.getByRole("link", { name: "Decision history", exact: true }).click();
+	await page.waitForURL(`${base}/${transcriptHash(activeRun.id, "decisions")}`);
+	await main.getByRole("heading", { name: "Decision history", exact: true }).waitFor();
+	const reviews = main.locator(".automation-decisions > li");
+	await expect.poll(() => reviews.count()).toBe(2);
+	await reviews.nth(0).getByText(inventory, { exact: true }).waitFor();
+	await reviews.nth(0).getByRole("heading", { name: "Guard: Continue", exact: true }).waitFor();
+	await reviews.nth(0).getByText(feedback, { exact: true }).waitFor();
+	await reviews.nth(1).getByText(finalInventory, { exact: true }).waitFor();
+	await reviews.nth(1).getByRole("heading", { name: "Guard: Stop", exact: true }).waitFor();
+	await reviews.nth(1).getByText(conclusion, { exact: true }).waitFor();
+	await back.click();
 	const finished = await list();
 	expect(finished.setups).toEqual([]);
 	expect(finished.runs).toHaveLength(2);
@@ -620,8 +661,8 @@ it("approves revised role tools and reviews two separately approved runs in the 
 		status: "stopped",
 		report: stop,
 		decisions: [
-			{ action: "continue", report: feedback },
-			{ action: "stop", report: stop },
+			{ action: "continue", report: feedback, work: { text: inventory } },
+			{ action: "stop", report: stop, work: { text: finalInventory } },
 		],
 	});
 	expect(run.setupFile).not.toBe(failed.setupFile);
@@ -679,7 +720,7 @@ it("approves revised role tools and reviews two separately approved runs in the 
 	await back.click();
 	await openSaved("Final report");
 	await main.getByRole("heading", { name: "Final report", exact: true }).waitFor();
-	await main.getByText(`Run ${run.id} · read-only`, { exact: true }).waitFor();
+	await main.getByText(`${draft.name} · ${run.id} · read-only`, { exact: true }).waitFor();
 	await main.getByRole("heading", { name: "Inventory review", exact: true }).waitFor();
 	await main.getByText(conclusion, { exact: true }).waitFor();
 	await back.click();
@@ -987,7 +1028,7 @@ it("recovers crashed Guard and Orchestrator processes without replacing their se
 						reply = { content: "Late prose from the dead Guard. STOP" };
 						break;
 					case 3:
-						expect(messages).toContain("The review is still open. Only continue_automation");
+						expect(messages).toContain(nudgeText);
 						expect(body.messages).toContainEqual(
 							expect.objectContaining({
 								role: "tool",

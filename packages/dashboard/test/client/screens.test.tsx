@@ -911,8 +911,38 @@ describe("automation inventory and saved records", () => {
 		}
 	});
 
-	it("opens each saved transcript and the run report without creating or hydrating a runtime", async () => {
-		const saved = { ...run("run/one", "/project", 0, "stopped"), endedAt: 62_000, report: "Saved final report body" };
+	it("opens each saved transcript, the run report, and its decision history without starting a runtime", async () => {
+		const base = run("run/one", "/project", 0, "stopped");
+		const saved: AutomationRun = {
+			...base,
+			endedAt: 62_000,
+			report: "Saved final report body",
+			decisions: [
+				{
+					...base.decisions[0],
+					work: {
+						text: "Orchestrator final words",
+						inputRequests: [
+							{ method: "ask", questions: [{ question: "Keep the cache?", options: ["Yes", "No"] }] },
+						],
+					},
+				},
+			],
+			underReview: { error: "Model failed" },
+		};
+		const expected: Record<string, string[]> = {
+			report: [saved.report!],
+			decisions: [
+				"Review 1",
+				"Orchestrator final words",
+				"Keep the cache?",
+				"Guard: Continue",
+				"more evidence needed",
+				"Review 2",
+				"Error: Model failed",
+				"The run ended before the Guard decided.",
+			],
+		};
 		vi.mocked(api.automations).mockResolvedValue(automationInventory([saved]));
 		vi.mocked(api.automationTranscript)
 			.mockClear()
@@ -925,7 +955,7 @@ describe("automation inventory and saved records", () => {
 		vi.mocked(api.hydrate).mockClear();
 		window.location.hash = "#automate";
 		const el = mount(() => <App />);
-		for (const ref of ["setup", "work", "guard-0", "guard-1", "report"]) {
+		for (const ref of ["setup", "work", "guard-0", "guard-1", "report", "decisions"]) {
 			const details = await vi.waitFor(() => {
 				const details = el.querySelector<HTMLDetailsElement>(".past-sessions .disk-row .fleet-name-cell > details");
 				expect(details).not.toBeNull();
@@ -935,11 +965,8 @@ describe("automation inventory and saved records", () => {
 			expect(details.open).toBe(true);
 			expect(details.textContent).toContain("Elapsed: 1m 2s");
 			details.querySelector<HTMLAnchorElement>(`a[href="#/automation/run%2Fone/${ref}"]`)!.click();
-			await vi.waitFor(() =>
-				expect(el.querySelector("main")?.textContent).toContain(
-					ref === "report" ? saved.report : `Saved ${ref} body`,
-				),
-			);
+			for (const text of expected[ref] ?? [`Saved ${ref} body`])
+				await vi.waitFor(() => expect(el.querySelector("main")?.textContent).toContain(text));
 			expect(el.querySelector("textarea")).toBeNull();
 			el.querySelector<HTMLAnchorElement>('a.back[href="#/automate"], main a[href="#/automate"]')!.click();
 		}
@@ -949,6 +976,72 @@ describe("automation inventory and saved records", () => {
 		expect(api.createRuntime).not.toHaveBeenCalled();
 		expect(api.setupAutomation).not.toHaveBeenCalled();
 		expect(api.hydrate).not.toHaveBeenCalled();
+	});
+
+	it("follows a live role into the read-only Session view, with its tasks and subagent feeds", async () => {
+		const live = run("live-run", "/p", 0, "working");
+		vi.mocked(api.automations).mockResolvedValue(automationInventory([live]));
+		const role = { ...runtimeInfo("orch-key", "/p"), automationRole: "orchestrator" as const };
+		const transcript = vi
+			.mocked(api.automationTranscript)
+			.mockClear()
+			.mockResolvedValue({ running: true, runtime: role });
+		const agent = {
+			agentId: "bg-1",
+			agentType: "Explore",
+			taskSummary: "scan the cache",
+			startedAt: new Date().toISOString(),
+			status: "running" as const,
+		};
+		vi.mocked(api.hydrate).mockImplementation(async (key: string) => ({
+			key,
+			automationRuntime: { cwd: "/p", settingsRevision: 0, automationRole: "orchestrator" },
+			state: {
+				...role.state,
+				isStreaming: true,
+				tasks: [{ id: "t1", title: "Index the cache", status: "in_progress" }],
+			},
+			messages: [{ role: "user", content: "Do the approved work" }],
+			backgroundAgents: [agent],
+			barrierSeq: 0,
+		}));
+		vi.mocked(api.subagentMessages).mockResolvedValue({
+			agent,
+			messages: [{ role: "assistant", content: [{ type: "text", text: "child feed text" }] }],
+		});
+		vi.mocked(api.subagentPending).mockClear();
+		// Let any navigation queued by an earlier test land before this one sets the route.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		window.location.hash = "#/automation/live-run/work";
+		const el = mount(() => <App />);
+		try {
+			await vi.waitFor(() => expect(window.location.hash).toBe("#/session/orch-key"));
+			expect(transcript).toHaveBeenCalledWith("live-run", "work", expect.anything());
+			await vi.waitFor(() => expect(el.textContent).toContain("tasks — 0 of 1 done"));
+			expect(el.querySelector(".session-bar .title")?.textContent).toMatch(/^Orchestrator/);
+			expect(el.textContent).toContain("subagents — 1 running · 0 done");
+			expect(el.textContent).toContain("● working");
+			expect(el.querySelector(".readonly-note")?.textContent).toContain("The automation runs this session");
+			expect(el.querySelector("textarea")).toBeNull();
+			expect(Array.from(el.querySelectorAll(".dock button")).some((button) => button.textContent === "■ stop")).toBe(
+				false,
+			);
+			expect(el.querySelector<HTMLButtonElement>(".model-switcher")?.disabled).toBe(true);
+			expect(el.querySelector<HTMLAnchorElement>("a.back")?.getAttribute("href")).toBe("#/automate");
+			el.querySelector<HTMLButtonElement>(".subagent-list .agent-chip")!.click();
+			await vi.waitFor(() => expect(window.location.hash).toBe("#/session/orch-key/subagent/bg-1"));
+			await vi.waitFor(() => expect(el.textContent).toContain("child feed text"));
+			expect(el.querySelector(".readonly-note")?.textContent).toContain("belongs to an automation run");
+			expect(el.querySelector("textarea")).toBeNull();
+			expect(Array.from(el.querySelectorAll(".dock button")).some((b) => /■ stop/.test(b.textContent ?? ""))).toBe(
+				false,
+			);
+			expect(api.subagentPending).not.toHaveBeenCalled();
+			expect(el.querySelector<HTMLAnchorElement>("a.back")?.textContent).toBe("← Orchestrator");
+		} finally {
+			vi.mocked(api.hydrate).mockReset();
+			vi.mocked(api.subagentMessages).mockReset();
+		}
 	});
 
 	it("keeps the read window across live refreshes and stops polling once the run is finished", async () => {

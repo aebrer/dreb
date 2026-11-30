@@ -3,7 +3,6 @@
  * non-OK response throws with the server's error message (no silent fallback).
  */
 
-import type { RpcSessionState } from "@dreb/coding-agent/rpc";
 import type { AutomationRun } from "../shared/automation.js";
 import type {
 	AgentTypeDto,
@@ -157,13 +156,12 @@ export const api = {
 		request<AutomationRun>(`/api/automations/${encodeURIComponent(id)}`, jsonWithMethod("PATCH", { name })),
 	deleteAutomation: (id: string) =>
 		request<{ ok: true }>(`/api/automations/${encodeURIComponent(id)}`, { method: "DELETE" }),
+	/** A live Orchestrator or Guard returns its runtime instead of the saved transcript. */
 	automationTranscript: (id: string, ref: string, signal?: AbortSignal) =>
-		request<{
-			messages: unknown[];
-			running: boolean;
-			title?: string;
-			streamMessage?: RpcSessionState["streamMessage"];
-		}>(`/api/automations/${encodeURIComponent(id)}/transcripts/${encodeURIComponent(ref)}`, { signal }),
+		request<
+			| { running: true; runtime: RuntimeInfoDto; messages?: undefined; title?: undefined }
+			| { running: boolean; runtime?: undefined; messages: unknown[]; title?: string }
+		>(`/api/automations/${encodeURIComponent(id)}/transcripts/${encodeURIComponent(ref)}`, { signal }),
 	createRuntime: (cwd: string, opts: { sessionPath?: string; firstPrompt?: string; automationSetup?: boolean } = {}) =>
 		request<RuntimeInfoDto>("/api/runtimes", json({ cwd, ...opts })),
 	stopRuntime: (key: string) => request<{ ok: true }>(`/api/runtimes/${key}`, { method: "DELETE" }),
