@@ -458,8 +458,10 @@ export class RuntimePool {
 		const key = randomBytes(6).toString("hex");
 		const args = ["--ui", "dashboard", ...this.baseArgs];
 		if (automation) {
-			// Automation keeps ordinary runtime settings and tools. Only transcript storage differs.
+			// Automation keeps ordinary runtime settings and tools. Only transcript storage differs,
+			// and an unattended role is named at spawn so its startup hooks never wait for a person.
 			if (automation.sessionDir) args.push("--session-dir", automation.sessionDir);
+			if (automation.role) args.push("--automation-role", automation.role);
 		}
 		if (sessionPath) args.push("--session", sessionPath);
 		const client = this.clientFactory({ cliPath: this.cliPath, cwd, args });

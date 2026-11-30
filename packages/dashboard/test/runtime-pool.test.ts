@@ -268,7 +268,12 @@ describe("RuntimePool", () => {
 		await pool.startAutomationChild("/tmp/work", "guard", spec, sessionDir);
 
 		const automationArgs = [...argsOf[0], "--session-dir", sessionDir];
-		expect(argsOf.slice(1)).toEqual([automationArgs, automationArgs, automationArgs]);
+		// Unattended roles are named at spawn, before extensions run session_start; setup is not.
+		expect(argsOf.slice(1)).toEqual([
+			automationArgs,
+			[...automationArgs, "--automation-role", "orchestrator"],
+			[...automationArgs, "--automation-role", "guard"],
+		]);
 		await pool.stopAll();
 	});
 

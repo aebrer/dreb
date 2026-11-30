@@ -282,6 +282,11 @@ export function AutomateScreen(props: { store: AppStore }): JSX.Element {
 		savedDetails: (session) => details(session.path),
 		canOpenSaved: (session) => latestBySetup().has(session.path),
 		openSaved,
+		deleteNote(session) {
+			const count = runs().filter((run) => run.setupFile === session.path).length;
+			if (!count) return undefined;
+			return `This also deletes ${count === 1 ? "its automation run" : `its ${count} automation runs`}: the decision history, the final report, and the Orchestrator and Guard transcripts.`;
+		},
 	};
 	return <FleetScreen store={props.store} inventory={inventory} />;
 }

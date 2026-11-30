@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { convertToLlm } from "../src/core/messages.js";
 import * as outputGuard from "../src/core/output-guard.js";
 import * as subagents from "../src/core/tools/subagent.js";
 import { RpcClient } from "../src/modes/rpc/rpc-client.js";
@@ -211,6 +212,136 @@ describe("settled automation turns", () => {
 			gate.resolve();
 			vi.useRealTimers();
 		}
+	});
+
+	/** Run the real RPC server and client over in-memory pipes; returns every line the server wrote. */
+	async function connectRpc(session: Harness["session"], options?: Parameters<typeof runRpcMode>[2]) {
+		const child = Object.assign(new ChildProcess(), {
+			stdin: new PassThrough(),
+			stdout: new PassThrough(),
+			stderr: new PassThrough(),
+		});
+		const lines: string[] = [];
+		vi.mocked(spawn).mockReturnValueOnce(child);
+		vi.spyOn(process, "stdin", "get").mockReturnValue(child.stdin as unknown as typeof process.stdin);
+		vi.spyOn(outputGuard, "takeOverStdout").mockImplementation(() => {});
+		vi.spyOn(outputGuard, "writeRawStdout").mockImplementation((line) => {
+			lines.push(line);
+			child.stdout.write(line);
+		});
+		void runRpcMode(session, undefined, options);
+		const client = new RpcClient();
+		await client.start();
+		return { client, lines };
+	}
+
+	it.each(["setup", "orchestrator", "guard"] as const)(
+		"configures a %s after ordinary startup warnings and extension context, and its first prompt carries them",
+		async (role) => {
+			harness = await createHarnessWithExtensions({
+				responses: ["worked with the context"],
+				extensionFactories: [
+					(api) => {
+						api.on("session_start", () => {
+							api.sendMessage({
+								customType: "project-context",
+								content: "Saved project context",
+								display: true,
+							});
+							api.sendMessage(
+								{ customType: "next-turn-context", content: "Queued project context", display: false },
+								{ deliverAs: "nextTurn" },
+							);
+						});
+					},
+				],
+			});
+			const { session } = harness;
+			// What sdk.ts queues for a skill without a description or a stale agentModels key.
+			session.warnInSession("Resource loading issues:\n- [warning] description is required (SKILL.md)");
+			vi.spyOn(session.modelRegistry, "find").mockReturnValue(fauxModel);
+			const { client } = await connectRpc(session, role === "setup" ? undefined : { automationRole: role });
+			try {
+				await client.configureAutomation(
+					role === "setup" ? { role } : { role, provider: fauxModel.provider, model: fauxModel.id, tools: ["ls"] },
+				);
+				expect(session.automationRole).toBe(role);
+				if (role === "setup") await client.promptAndWait("Plan the job");
+				else
+					await expect(client.automationTurn("Do the job")).resolves.toEqual({ text: "worked with the context" });
+				// What the production converter sends with the first prompt (the faux agent drops custom messages).
+				expect(harness.faux.callCount).toBe(1);
+				const sent = JSON.stringify(convertToLlm(session.messages));
+				for (const context of ["description is required", "Saved project context", "Queued project context"]) {
+					expect(sent).toContain(context);
+				}
+				expect(sent).toContain(role === "setup" ? "Plan the job" : "Do the job");
+			} finally {
+				await client.stop();
+			}
+		},
+	);
+
+	it.each(["orchestrator", "guard"] as const)(
+		"never sends a %s's session_start dialog to a person and reports it with the first turn",
+		async (role) => {
+			harness = await createHarnessWithExtensions({
+				responses: ["started anyway"],
+				extensionFactories: [
+					(api) => {
+						api.on("session_start", async (_event, ctx) => {
+							const proceed = await ctx.ui.confirm("Project setup", "Proceed?");
+							const target = await ctx.ui.select("Target environment", ["dev", "prod"]);
+							api.sendMessage({
+								customType: "startup-answers",
+								content: `confirm=${proceed} select=${target}`,
+								display: true,
+							});
+						});
+					},
+				],
+			});
+			const { session } = harness;
+			vi.spyOn(session.modelRegistry, "find").mockReturnValue(fauxModel);
+			const { client, lines } = await connectRpc(session, { automationRole: role });
+			try {
+				// Configuring would time out if session_start were still waiting for an answer.
+				await client.configureAutomation({
+					role,
+					provider: fauxModel.provider,
+					model: fauxModel.id,
+					tools: ["ls"],
+				});
+				await expect(client.automationTurn("Do the job")).resolves.toEqual({
+					text: "started anyway",
+					inputRequests: [
+						{ method: "confirm", title: "Project setup", message: "Proceed?" },
+						{ method: "select", title: "Target environment", options: ["dev", "prod"] },
+					],
+				});
+				expect(JSON.stringify(convertToLlm(session.messages))).toContain("confirm=false select=undefined");
+				expect(lines.filter((line) => line.includes('"extension_ui_request"'))).toEqual([]);
+				// The role named at spawn is the only one this session can be configured as.
+				await expect(client.configureAutomation({ role: "setup" })).rejects.toThrow(/already configured/);
+			} finally {
+				await client.stop();
+			}
+		},
+	);
+
+	it("refuses to configure a session as a different role than the one it started as", async () => {
+		harness = createHarness();
+		const { session } = harness;
+		vi.spyOn(session.modelRegistry, "find").mockReturnValue(fauxModel);
+		session.prepareUnattendedRole("guard");
+		const spec = { provider: fauxModel.provider, model: fauxModel.id, tools: ["ls"] };
+		await expect(session.configureAutomation({ role: "orchestrator", ...spec }, () => {})).rejects.toThrow(
+			/started as the automation guard, not the orchestrator/,
+		);
+		await expect(session.configureAutomation({ role: "setup" }, () => {})).rejects.toThrow(/not the setup/);
+		expect(() => session.prepareUnattendedRole("orchestrator")).toThrow(/already set/);
+		await expect(session.configureAutomation({ role: "guard", ...spec }, () => {})).resolves.toBeUndefined();
+		expect(session.automationRole).toBe("guard");
 	});
 
 	it("settles a tool-only wait with no children, without requiring an answer", async () => {

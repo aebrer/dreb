@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { setImmediate as settle } from "node:timers/promises";
 import type { AutomationTurnResult } from "@dreb/coding-agent/rpc";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AutomationBusy, AutomationInput, AutomationNotFound, AutomationRuns } from "../src/server/automation-runs.js";
+import { AutomationBusy, AutomationNotFound, AutomationRuns } from "../src/server/automation-runs.js";
 import type { AutomationDraft, AutomationRun } from "../src/shared/automation.js";
 
 let dir: string;
@@ -693,7 +693,7 @@ describe("AutomationRuns", () => {
 		await runs.close();
 	});
 
-	it("renames and deletes a finished run without mutating live or foreign runs", async () => {
+	it("deletes a finished run, but not a live run or another owner's run", async () => {
 		const work = child("work"),
 			guard = child("guard");
 		const start = vi.fn<Start>().mockResolvedValueOnce(work).mockResolvedValueOnce(guard);
@@ -701,17 +701,12 @@ describe("AutomationRuns", () => {
 		guard.turn.mockResolvedValue(stopped("All done"));
 		const runs = new AutomationRuns({ historyFile, start });
 		launch(runs);
-		expect(() => runs.rename(owner, id, "Renamed")).toThrow(AutomationBusy);
 		expect(() => runs.delete(owner, id)).toThrow(AutomationBusy);
 		await settle();
 		expect(runs.get(owner, id)).toMatchObject({ status: "stopped", report: "All done" });
 
-		expect(runs.rename(owner, id, "Renamed")).toMatchObject({ name: "Renamed" });
-		expect(history()[0]?.name).toBe("Renamed");
-		expect(() => runs.rename(owner, id, "  ")).toThrow(AutomationInput);
-		expect(() => runs.rename(owner, id, "x".repeat(81))).toThrow(AutomationInput);
-		expect(() => runs.rename("mallory", id, "x")).toThrow(AutomationNotFound);
 		expect(() => runs.delete("mallory", id)).toThrow(AutomationNotFound);
+		expect(history()).toHaveLength(1);
 		runs.delete(owner, id);
 		expect(runs.get(owner, id)).toBeUndefined();
 		expect(history()).toEqual([]);
@@ -721,11 +716,10 @@ describe("AutomationRuns", () => {
 		await reopened.close();
 	});
 
-	it.each(["rename", "delete"] as const)("does not publish or later save a failed history %s", async (edit) => {
+	it("does not publish or later save a failed history delete", async () => {
 		const target = {
 			id,
 			owner,
-			name: "Original name",
 			setupFile: join(dir, "setup.jsonl"),
 			draft: agreement("Check the project"),
 			status: "stopped",
@@ -745,15 +739,16 @@ describe("AutomationRuns", () => {
 		const backup = join(dir, "backup.json");
 		renameSync(historyFile, backup);
 		mkdirSync(historyFile);
-		expect(() => (edit === "rename" ? runs.rename(owner, id, "Not saved") : runs.delete(owner, id))).toThrow();
+		expect(() => runs.delete(owner, id)).toThrow();
 		expect(runs.get(owner, id)).toEqual(before);
 		rmSync(historyFile, { recursive: true });
 		renameSync(backup, historyFile);
-		runs.rename(owner, other.id, "Saved separately");
+		// A later successful save must not make the failed delete durable.
+		runs.delete(owner, other.id);
 		await runs.close();
 		const reopened = new AutomationRuns(options);
 		expect(reopened.get(owner, id)).toEqual(before);
-		expect(reopened.get(owner, other.id)?.name).toBe("Saved separately");
+		expect(reopened.get(owner, other.id)).toBeUndefined();
 		await reopened.close();
 	});
 

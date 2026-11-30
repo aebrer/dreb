@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { parseArgs, validateRpcFullMessageUpdates } from "../src/cli/args.js";
+import { parseArgs, validateAutomationRole, validateRpcFullMessageUpdates } from "../src/cli/args.js";
 
 describe("parseArgs", () => {
 	describe("--version flag", () => {
@@ -195,6 +195,29 @@ describe("parseArgs", () => {
 
 		test("no error when the flag is absent", () => {
 			expect(validateRpcFullMessageUpdates(parseArgs(["--mode", "json"]))).toBeUndefined();
+		});
+	});
+
+	describe("--automation-role flag", () => {
+		test("accepts an unattended role in RPC mode, including Dashboard runtimes", () => {
+			for (const role of ["orchestrator", "guard"]) {
+				const parsed = parseArgs(["--mode", "rpc", "--ui", "dashboard", "--automation-role", role]);
+				expect(parsed.automationRole).toBe(role);
+				expect(validateAutomationRole(parsed)).toBeUndefined();
+			}
+			expect(validateAutomationRole(parseArgs(["--mode", "rpc"]))).toBeUndefined();
+		});
+
+		test("rejects setup, unknown roles, and other modes", () => {
+			expect(validateAutomationRole(parseArgs(["--mode", "rpc", "--automation-role", "setup"]))).toBe(
+				'--automation-role must be orchestrator or guard, not "setup"',
+			);
+			expect(validateAutomationRole(parseArgs(["--automation-role", "guard"]))).toBe(
+				"--automation-role requires --mode rpc",
+			);
+			expect(validateAutomationRole(parseArgs(["-p", "hi", "--automation-role", "guard"]))).toBe(
+				"--automation-role requires --mode rpc",
+			);
 		});
 	});
 

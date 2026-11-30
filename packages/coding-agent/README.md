@@ -663,6 +663,7 @@ dreb config                    # Enable/disable package resources
 | `--mode json` | Output all events as JSON lines (see [docs/json.md](docs/json.md)) |
 | `--mode rpc` | RPC mode for process integration (see [docs/rpc.md](docs/rpc.md)) |
 | `--rpc-full-message-updates` | RPC only: emit legacy full `message_update` frames (cumulative `message`/`partial`) |
+| `--automation-role <role>` | RPC only: start as an unattended automation `orchestrator` or `guard`, so dialogs from startup extension hooks never wait for a person (see [docs/rpc.md](docs/rpc.md#automation_turn)) |
 | `--export <in> [out]` | Export session to HTML |
 
 In print mode, dreb also reads piped stdin and merges it into the initial prompt:

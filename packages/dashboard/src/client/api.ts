@@ -77,7 +77,7 @@ function json(body: unknown): RequestInit {
 	return { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
 }
 
-function jsonWithMethod(method: "PUT" | "PATCH" | "DELETE", body: unknown): RequestInit {
+function jsonWithMethod(method: "PUT" | "DELETE", body: unknown): RequestInit {
 	return { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
 }
 
@@ -140,22 +140,8 @@ export const api = {
 		}>("/api/automations", { signal }),
 	resumeAutomationSetup: (key: string, cwd?: string) =>
 		request<RuntimeInfoDto>(`/api/automations/setup/${encodeURIComponent(key)}/resume`, json({ cwd })),
-	setupAutomation: (cwd: string, firstPrompt?: string) =>
-		request<RuntimeInfoDto>("/api/automations/setup", json({ cwd, firstPrompt })),
-	resumeInventorySetup: (id: string, cwd: string) =>
-		request<RuntimeInfoDto>(`/api/automations/setup/${encodeURIComponent(id)}/open`, json({ cwd })),
-	renameInventorySetup: (id: string, name: string) =>
-		request<{ ok: true }>(`/api/automations/setup/${encodeURIComponent(id)}`, jsonWithMethod("PATCH", { name })),
-	deleteInventorySetup: (id: string) =>
-		request<{ ok: true }>(`/api/automations/setup/${encodeURIComponent(id)}`, { method: "DELETE" }),
-	resumeSavedAutomationSetup: (id: string, cwd?: string) =>
-		request<RuntimeInfoDto>(`/api/automations/${encodeURIComponent(id)}/resume-setup`, json({ cwd })),
 	stopAutomation: (id: string) =>
 		request<{ ok: true; warning?: string }>(`/api/automations/${encodeURIComponent(id)}/stop`, json({})),
-	renameAutomation: (id: string, name: string) =>
-		request<AutomationRun>(`/api/automations/${encodeURIComponent(id)}`, jsonWithMethod("PATCH", { name })),
-	deleteAutomation: (id: string) =>
-		request<{ ok: true }>(`/api/automations/${encodeURIComponent(id)}`, { method: "DELETE" }),
 	/** A live Orchestrator or Guard returns its runtime instead of the saved transcript. */
 	automationTranscript: (id: string, ref: string, signal?: AbortSignal) =>
 		request<

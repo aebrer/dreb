@@ -73,7 +73,9 @@ Screenshots of each screen are in the [dreb README](https://github.com/aebrer/dr
   revised draft. Submitting **Approve** without revision text on the full draft
   starts the run and closes setup. A run never waits for a person: an
   `ask_user` call or dialog ends the orchestrator's turn, and the guard answers
-  in its feedback; a guard that asks is reminded to decide.
+  in its feedback; a guard that asks is reminded to decide. This includes
+  dialogs that a project extension opens while a role starts. Startup warnings,
+  such as a skill without a description, never stop a role from starting.
   The real setup session remains the entry before and after approval. **Open**
   follows its current or latest conversation. A running Orchestrator or Guard
   opens in the normal Session view, read-only, with its tasks panel, subagents
@@ -82,7 +84,8 @@ Screenshots of each screen are in the [dreb README](https://github.com/aebrer/dr
   Orchestrator and Guard transcripts, a decision history page (each review with
   the Orchestrator's final message and the Guard's decision), and the final
   report. Use the normal Fleet history actions to resume, rename, or delete
-  the setup. While Dashboard stays up,
+  the setup; deleting it also deletes its finished runs and their Orchestrator
+  and Guard transcripts, and the confirmation says so. While Dashboard stays up,
   a crashed Guard can reopen its review; a crashed Orchestrator is reviewed
   before it can continue in the same session. A Dashboard restart marks active
   runs interrupted and does not replay them.

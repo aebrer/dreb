@@ -23,8 +23,7 @@ export interface SessionInfoDto {
 	name?: string;
 	created: string;
 	modified: string;
-	/** Absent for an automation run spanning several transcripts. */
-	messageCount?: number;
+	messageCount: number;
 	firstMessage: string;
 }
 

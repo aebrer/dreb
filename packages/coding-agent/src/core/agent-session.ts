@@ -1922,6 +1922,8 @@ export class AgentSession {
 	// =========================================================================
 
 	private _automation?: Automation;
+	/** Set before extensions start, so startup dialogs of an unattended role never wait for a person. */
+	private _unattendedRole?: "orchestrator" | "guard";
 	private _configuringAutomation = false;
 	private _promptsInFlight = 0;
 
@@ -1929,13 +1931,29 @@ export class AgentSession {
 		return this._automation?.role;
 	}
 
+	/**
+	 * Mark this session as an Orchestrator or Guard before `bindExtensions()` emits `session_start`.
+	 * Every dialog from then on resolves at once with no answer and is reported to the Guard with the
+	 * role's first turn. `configureAutomation()` must later configure the same role.
+	 */
+	prepareUnattendedRole(role: "orchestrator" | "guard"): void {
+		if (this._automation || this._unattendedRole) throw new Error("Automation role already set");
+		this._unattendedRole = role;
+		if (this._extensionRunner) this._bindExtensionUIContext(this._extensionRunner);
+	}
+
 	invalidateAutomationDraft(): void {
 		this._automation?.invalidateDraft();
 	}
 
+	/**
+	 * A role needs a new conversation with no work in progress. Startup context is not a
+	 * conversation: resource warnings and extension messages from `session_start` stay queued
+	 * or saved and reach the model with the first automation prompt, as in any other session.
+	 */
 	private _assertIdleForAutomation(resuming = false): void {
 		if (
-			(!resuming && this.messages.length) ||
+			(!resuming && this.messages.some((message) => message.role !== "custom")) ||
 			this._promptsInFlight ||
 			this.isStreaming ||
 			this.isRetrying ||
@@ -1945,7 +1963,6 @@ export class AgentSession {
 			this._agentEventsInFlight ||
 			this._recoveryPromise ||
 			this.pendingMessageCount ||
-			this._pendingNextTurnMessages.length ||
 			this._pendingBashMessages.length
 		) {
 			throw new Error("Automation requires a fresh idle session");
@@ -1959,6 +1976,9 @@ export class AgentSession {
 	): Promise<void> {
 		if (this._automation || this._configuringAutomation)
 			throw new Error("Automation already configured or configuring");
+		if (this._unattendedRole && options.role !== this._unattendedRole) {
+			throw new Error(`This session started as the automation ${this._unattendedRole}, not the ${options.role}`);
+		}
 		const resuming = options.resumeSessionId !== undefined;
 		if (resuming && (!this.sessionFile || options.resumeSessionId !== this.sessionId)) {
 			throw new Error("Automation resume requires the recorded session");
@@ -3633,7 +3653,7 @@ export class AgentSession {
 	/** Unattended roles get a UI that never waits for a person; every other session gets the host UI. */
 	private _bindExtensionUIContext(runner: ExtensionRunner): void {
 		runner.setUIContext(this._extensionUIContext);
-		if (this._automation?.restrictsTools) {
+		if (this._unattendedRole || this._automation?.restrictsTools) {
 			runner.setUIContext(unattendedUIContext(runner.getUIContext(), (request) => this._requestInput(request)));
 		}
 	}

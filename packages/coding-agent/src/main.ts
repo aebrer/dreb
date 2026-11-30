@@ -8,7 +8,7 @@
 import { clampThinkingLevel, type ImageContent, modelsAreEqual, supportsMax, supportsThinkingOff } from "@dreb/ai";
 import chalk from "chalk";
 import { createInterface } from "readline";
-import { type Args, parseArgs, printHelp, validateRpcFullMessageUpdates } from "./cli/args.js";
+import { type Args, parseArgs, printHelp, validateAutomationRole, validateRpcFullMessageUpdates } from "./cli/args.js";
 import { selectConfig } from "./cli/config-selector.js";
 import { processFileArguments } from "./cli/file-processor.js";
 import { buildInitialMessage } from "./cli/initial-message.js";
@@ -837,6 +837,11 @@ export async function main(args: string[]) {
 		log.error(chalk.red(`Error: ${rpcFullMessageUpdatesError}`));
 		process.exit(1);
 	}
+	const automationRoleError = validateAutomationRole(parsed);
+	if (automationRoleError) {
+		log.error(chalk.red(`Error: ${automationRoleError}`));
+		process.exit(1);
+	}
 
 	if (parsed.mode === "rpc" && parsed.fileArgs.length > 0) {
 		log.error(chalk.red("Error: @file arguments are not supported in RPC mode"));
@@ -985,7 +990,11 @@ export async function main(args: string[]) {
 
 	if (mode === "rpc") {
 		printTimings();
-		await runRpcMode(session, modelFallbackMessage, { fullMessageUpdates: parsed.rpcFullMessageUpdates });
+		await runRpcMode(session, modelFallbackMessage, {
+			fullMessageUpdates: parsed.rpcFullMessageUpdates,
+			// Validated above.
+			automationRole: parsed.automationRole as "orchestrator" | "guard" | undefined,
+		});
 	} else if (isInteractive) {
 		if (scopedModels.length > 0 && (parsed.verbose || !settingsManager.getQuietStartup())) {
 			const modelList = scopedModels

@@ -32,7 +32,7 @@ import {
 	MAX_SESSION_PREVIEW_CHARACTERS,
 } from "../shared/protocol.js";
 import type { AuthDecision, DashboardAuth } from "./auth.js";
-import { AutomationBusy, AutomationInput, AutomationNotFound, AutomationRuns } from "./automation-runs.js";
+import { AutomationBusy, AutomationNotFound, AutomationRuns } from "./automation-runs.js";
 import {
 	DASHBOARD_IMAGE_ID_PATTERN,
 	DashboardImageNotFoundError,
@@ -794,7 +794,6 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 	const automationError = (res: Response, err: unknown): void => {
 		if (err instanceof AutomationNotFound) res.status(404).json({ error: String(err) });
 		else if (err instanceof AutomationBusy) res.status(409).json({ error: String(err) });
-		else if (err instanceof AutomationInput) res.status(400).json({ error: String(err) });
 		else res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
 	};
 	const setupDir = (who: string) =>
@@ -855,22 +854,6 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 	app.post("/api/automations/:id/stop", (req, res) => {
 		try {
 			res.json(runs.stop(owner(req), req.params.id));
-		} catch (err) {
-			automationError(res, err);
-		}
-	});
-	app.patch("/api/automations/:id", (req, res) => {
-		const name = typeof req.body?.name === "string" ? req.body.name : "";
-		try {
-			res.json(runs.rename(owner(req), req.params.id, name));
-		} catch (err) {
-			automationError(res, err);
-		}
-	});
-	app.delete("/api/automations/:id", (req, res) => {
-		try {
-			runs.delete(owner(req), req.params.id);
-			res.json({ ok: true });
 		} catch (err) {
 			automationError(res, err);
 		}
@@ -1034,15 +1017,6 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 		return info;
 	}
 
-	app.post("/api/automations/setup", async (req, res) => {
-		try {
-			const cwd = typeof req.body?.cwd === "string" ? req.body.cwd : "";
-			const firstPrompt = typeof req.body?.firstPrompt === "string" ? req.body.firstPrompt : undefined;
-			res.status(201).json(await createSetup(owner(req), cwd, firstPrompt));
-		} catch (err) {
-			handleMemoryError(res, err);
-		}
-	});
 	async function resumeSetup(source: SetupSource, inputCwd?: unknown) {
 		if (inputCwd !== undefined && typeof inputCwd !== "string")
 			throw Object.assign(new Error("Expected an optional project path"), { status: 400 });
@@ -1066,98 +1040,6 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 			resumingSetups.delete(source.file);
 		}
 	}
-
-	async function inventorySetup(who: string, id: string) {
-		const session = (await savedSetups(who)).find((candidate) => candidate.id === id);
-		if (!session || !lstatSync(session.path, { throwIfNoEntry: false })?.isFile())
-			throw new AutomationNotFound("Unknown saved setup");
-		return session;
-	}
-
-	app.post("/api/automations/setup/:id/open", async (req, res) => {
-		const who = owner(req);
-		try {
-			const session = await inventorySetup(who, req.params.id);
-			res.status(201).json(
-				await resumeSetup(
-					{
-						owner: who,
-						cwd: session.cwd,
-						file: session.path,
-						sessionId: session.id,
-						hadMessages: session.messageCount > 0,
-						requireFile: true,
-					},
-					req.body?.cwd,
-				),
-			);
-		} catch (err) {
-			if (err instanceof AutomationNotFound) automationError(res, err);
-			else handleMemoryError(res, err);
-		}
-	});
-
-	app.patch("/api/automations/setup/:id", async (req, res) => {
-		try {
-			const session = await inventorySetup(owner(req), req.params.id);
-			const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
-			if (!name || name.length > 80) throw new AutomationInput("Setup name must be 1-80 characters");
-			if (await pool.findBySessionFile(session.path)) throw new AutomationBusy("Setup is still open");
-			await options.renameSession(session.path, name);
-			res.json({ ok: true });
-		} catch (err) {
-			automationError(res, err);
-		}
-	});
-
-	app.delete("/api/automations/setup/:id", async (req, res) => {
-		const who = owner(req);
-		try {
-			const session = await inventorySetup(who, req.params.id);
-			if (await pool.findBySessionFile(session.path)) throw new AutomationBusy("Setup is still open");
-			if (runs.list(who).some((run) => run.setupFile === session.path))
-				throw new AutomationBusy("A saved run still links to this setup");
-			await options.deleteSession(session.path);
-			res.json({ ok: true });
-		} catch (err) {
-			automationError(res, err);
-		}
-	});
-
-	app.post("/api/automations/:id/resume-setup", async (req, res) => {
-		const who = owner(req);
-		const run = runs.get(who, req.params.id);
-		if (!run) {
-			res.status(404).json({ error: "Unknown automation" });
-			return;
-		}
-		try {
-			if (!isAbsolute(run.setupFile) || !lstatSync(run.setupFile, { throwIfNoEntry: false })?.isFile()) {
-				res.status(409).json({ error: "Recorded setup transcript is missing or invalid" });
-				return;
-			}
-			const check = checkSessionFile(run.setupFile);
-			if (!check.ok || (run.setupSession && check.header.id !== run.setupSession.id)) {
-				res.status(409).json({ error: "Recorded setup transcript is missing or invalid" });
-				return;
-			}
-			res.status(201).json(
-				await resumeSetup(
-					{
-						owner: who,
-						cwd: run.setupSession?.cwd ?? check.header.cwd,
-						file: check.path,
-						sessionId: check.header.id,
-						hadMessages: true,
-						requireFile: true,
-					},
-					req.body?.cwd,
-				),
-			);
-		} catch (err) {
-			handleMemoryError(res, err);
-		}
-	});
 
 	app.post("/api/automations/setup/:key/resume", async (req, res) => {
 		const key = req.params.key;
@@ -1640,13 +1522,24 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 		}
 		(async () => {
 			const setup = ownedSetupPath(req, path);
+			const setupRuns = setup ? runs.list(setup.owner).filter((run) => run.setupFile === setup.file) : [];
 			if (
 				setup &&
-				((await pool.findBySessionFile(setup.file)) ||
-					runs.list(setup.owner).some((run) => run.setupFile === setup.file && run.endedAt === undefined))
+				((await pool.findBySessionFile(setup.file)) || setupRuns.some((run) => run.endedAt === undefined))
 			) {
 				res.status(409).json({ error: "Stop this automation before deleting its setup session." });
 				return;
+			}
+			// The setup chat is the automation, so deleting it also deletes its finished runs. Remove each
+			// run's role transcripts, then its record, before the setup itself: if any step fails, the setup
+			// row still lists what is left, and Delete can be tried again.
+			if (setup) {
+				for (const run of setupRuns) {
+					for (const file of [run.workFile, ...run.guardFiles]) {
+						if (file && existsSync(file)) await options.deleteSession(file);
+					}
+					runs.delete(setup.owner, run.id);
+				}
 			}
 			const result = await options.deleteSession(setup?.file ?? path);
 			log(`session deleted: ${path}`);

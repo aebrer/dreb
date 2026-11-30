@@ -177,7 +177,10 @@ Setup is a normal dreb session in the selected directory, with the project's
 settings, context, extensions, and tools. Its model and thinking controls use
 that session's model scope. The only additions are setup instructions and
 `automation_options` and `propose_automation`, the tools for drafting and
-requesting approval.
+requesting approval. Like any session, setup and both run roles start with the
+project's normal startup context. Resource warnings, such as a skill without a
+description or a long memory index, and messages that extensions add at startup
+reach the model with the first prompt. They never stop a role from starting.
 
 Each setup has a saved session from the start. Closing it moves it from live
 cards to Automate history automatically, even if it is empty or never launched
@@ -234,6 +237,10 @@ reviews the unanswered questions with the rest of the work evidence. Its
 `continue_automation` feedback is the answer, delivered in the same
 orchestrator session. If the guard asks a question the same way, nobody answers
 it, its turn ends, and the review stays open with the usual system reminder.
+This also applies to dialogs that a project extension opens while a role starts
+(`session_start`): Dashboard starts each orchestrator and guard process as that
+role, so those dialogs close the same way and reach the guard with the first
+turn's evidence.
 
 Each review starts a fresh guard session with the exact saved **Approved
 agreement**, prior decisions, and current review time and time zone. A separate
@@ -284,7 +291,11 @@ decision with its feedback or report. A review with no decision yet, or one the
 run ended before the Guard decided, is listed last.
 
 Setup history uses the same Fleet grouping and title, resume, rename, and
-delete controls. **Stop runtime** stops a live run. **Final report** shows the
+delete controls. The setup chat is the automation, so deleting its row also
+deletes its finished runs: their decision history, final reports, and
+Orchestrator and Guard transcripts. The confirmation says how many runs go with
+it. Delete is refused while a run is still working or reviewing.
+**Stop runtime** stops a live run. **Final report** shows the
 Markdown report, or the configuration error if the run could not start.
 Final report and decision history refresh while the run is live.
 

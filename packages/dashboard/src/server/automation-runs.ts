@@ -55,8 +55,6 @@ function model(value: unknown): boolean {
 export class AutomationNotFound extends Error {}
 /** The run exists but its current state forbids the operation (still live, already terminal). */
 export class AutomationBusy extends Error {}
-/** The caller supplied a rejected value; the request itself is malformed. */
-export class AutomationInput extends Error {}
 function validWork(value: unknown): boolean {
 	return (
 		value === undefined ||
@@ -91,7 +89,6 @@ function stored(value: unknown): value is StoredRun {
 	return (
 		typeof value.owner === "string" &&
 		typeof value.id === "string" &&
-		(value.name === undefined || (typeof value.name === "string" && !!value.name.trim())) &&
 		typeof value.setupFile === "string" &&
 		(value.setupSession === undefined ||
 			(object(value.setupSession) &&
@@ -421,11 +418,9 @@ export class AutomationRuns {
 	): AutomationRun {
 		if (this.closed) throw new Error("Automation service closed");
 		if (this.runs.has(id)) throw new Error("Automation already launched for this setup");
-		const name = draft.name?.trim();
 		const run: StoredRun = {
 			id,
 			owner,
-			...(name ? { name } : {}),
 			setupFile,
 			...(setupSession ? { setupSession: { ...setupSession } } : {}),
 			draft: structuredClone(draft),
@@ -451,18 +446,6 @@ export class AutomationRuns {
 			this.finish(live, "failed", `Automation failed to start: ${errorMessage(err)}`);
 		});
 		return snapshot(run);
-	}
-
-	rename(owner: string, id: string, name: string): AutomationRun {
-		const run = this.runs.get(id);
-		if (run?.owner !== owner) throw new AutomationNotFound("Automation not found");
-		if (this.live.has(id)) throw new AutomationBusy("Cannot rename a running automation");
-		const next = name.trim();
-		if (!next || next.length > 80) throw new AutomationInput("Automation name must be 1-80 characters");
-		const renamed = { ...run, name: next };
-		this.save([...this.runs.values()].map((row) => (row === run ? renamed : row)));
-		this.runs.set(id, renamed);
-		return snapshot(renamed);
 	}
 
 	delete(owner: string, id: string): void {

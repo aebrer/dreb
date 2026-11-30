@@ -149,6 +149,13 @@ or `{"method":"confirm","title":"Ship?","message":"Ship it now?"}`. Pass the
 orchestrator's requests to the next Guard review as evidence; the Guard's
 feedback answers them.
 
+Start each orchestrator or guard process with `--automation-role orchestrator`
+or `--automation-role guard`. The rule above then also covers dialogs that an
+extension opens while the session starts (`session_start`), before
+`configure_automation` arrives. Those dialogs are reported in the first turn's
+`data.inputRequests`. A process started with `--automation-role` can only be
+configured as that role.
+
 Start a fresh Guard session for each review. Supply the saved **Approved
 agreement**, review time, and prior decisions, with a separate evidence section
 for the work outcome, error, text, and transcript reference. The only authority
@@ -173,7 +180,10 @@ same Orchestrator session only after the Guard explicitly authorizes more work.
 
 Configure each role in a separate RPC session before its first prompt. Start
 setup in the selected project directory. Send `configure_automation` once on
-a fresh, idle session (`await client.configureAutomation(options)`). Setup
+a fresh, idle session (`await client.configureAutomation(options)`). A fresh
+session has no conversation yet. Startup context is allowed: resource warnings
+(for example, a skill without a description) and messages that extensions add
+in `session_start` reach the model with the first prompt, as in any session. Setup
 retains that project's normal settings, context, extensions, and tools, plus
 setup instructions and the setup-only `automation_options` and
 `propose_automation` tools:

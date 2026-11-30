@@ -22,8 +22,6 @@ vi.mock("../../src/client/api.js", () => ({
 	api: {
 		auth: vi.fn(async () => ({ mode: "local", needsPairing: false })),
 		automations: vi.fn(async () => ({ runs: [] })),
-		setupAutomation: vi.fn(),
-		resumeSavedAutomationSetup: vi.fn(),
 		stopAutomation: vi.fn(),
 		automationTranscript: vi.fn(),
 		extensionUiResponse: vi.fn(async () => ({ ok: true })),
@@ -911,6 +909,51 @@ describe("automation inventory and saved records", () => {
 		}
 	});
 
+	it("tells the owner that deleting a setup row also deletes its runs, then deletes it through Fleet", async () => {
+		const finished = { ...run("run-a", "/project", 0, "stopped"), endedAt: 1_000 };
+		const again = { ...run("run-b", "/project", 2_000, "failed"), endedAt: 3_000, setupFile: finished.setupFile };
+		const unlaunched = { ...run("bare", "/project", 4_000, "stopped"), endedAt: 5_000 };
+		const inventory = automationInventory([finished, again, unlaunched]);
+		vi.mocked(api.automations).mockResolvedValue({
+			...inventory,
+			// One setup launched two runs; the other setup never launched one.
+			runs: [finished, again],
+			diskSetups: [inventory.diskSetups![0], inventory.diskSetups![2]],
+		});
+		vi.mocked(api.deleteSession).mockClear();
+		const store = makeStore();
+		const { container: el, dispose } = mountDisposable(() => <AutomateScreen store={store} />);
+		try {
+			const rows = () => [...el.querySelectorAll<HTMLElement>(".past-sessions .disk-row")];
+			await vi.waitFor(() => expect(rows()).toHaveLength(2));
+			const deleteRow = async (name: string) => {
+				const row = rows().find((candidate) => candidate.textContent?.includes(name))!;
+				[...row.querySelectorAll<HTMLButtonElement>(".actions .btn")]
+					.find((b) => b.textContent === "delete")!
+					.click();
+				return vi.waitFor(() => {
+					const modal = el.querySelector<HTMLElement>(".modal");
+					expect(modal).not.toBeNull();
+					return modal!;
+				});
+			};
+			const bare = await deleteRow("bare");
+			expect(bare.textContent).not.toContain("automation run");
+			[...bare.querySelectorAll<HTMLButtonElement>(".btn")].find((b) => b.textContent === "cancel")!.click();
+			await vi.waitFor(() => expect(el.querySelector(".modal")).toBeNull());
+
+			const launched = await deleteRow("run-a");
+			expect(launched.textContent).toContain(
+				"This also deletes its 2 automation runs: the decision history, the final report, and the Orchestrator and Guard transcripts.",
+			);
+			launched.querySelector<HTMLButtonElement>(".btn-danger")!.click();
+			await vi.waitFor(() => expect(api.deleteSession).toHaveBeenCalledExactlyOnceWith(finished.setupFile));
+		} finally {
+			dispose();
+			store.stop();
+		}
+	});
+
 	it("opens each saved transcript, the run report, and its decision history without starting a runtime", async () => {
 		const base = run("run/one", "/project", 0, "stopped");
 		const saved: AutomationRun = {
@@ -950,7 +993,6 @@ describe("automation inventory and saved records", () => {
 				messages: [{ role: "user", content: `Saved ${ref} body` }],
 				running: false,
 			}));
-		vi.mocked(api.setupAutomation).mockClear();
 		vi.mocked(api.createRuntime).mockClear();
 		vi.mocked(api.hydrate).mockClear();
 		window.location.hash = "#automate";
@@ -974,7 +1016,6 @@ describe("automation inventory and saved records", () => {
 			["setup", "work", "guard-0", "guard-1"].map((ref) => [saved.id, ref]),
 		);
 		expect(api.createRuntime).not.toHaveBeenCalled();
-		expect(api.setupAutomation).not.toHaveBeenCalled();
 		expect(api.hydrate).not.toHaveBeenCalled();
 	});
 
@@ -1304,7 +1345,6 @@ describe("app store integration", () => {
 		open.click();
 		await vi.waitFor(() => expect(el.querySelector(".composer textarea")).not.toBeNull());
 		expect(window.location.hash).toBe("#/automate/setup/setup-key");
-		expect(api.setupAutomation).not.toHaveBeenCalled();
 	});
 
 	it("viewed session toasts render as banners instead of app-global toasts", async () => {

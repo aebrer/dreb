@@ -605,12 +605,16 @@ export function createAppStore() {
 		});
 	}
 
-	function restoreAutomationRuntime(snapshot: ActiveRuntimeSnapshotDto): void {
-		if (!snapshot.automationRuntime) return;
-		const previous = sessions[snapshot.key]?.automationRuntime;
+	function restoreAutomationRuntime(runtime: SessionRuntime | undefined): void {
+		if (!runtime) return;
+		const previous = sessions[runtime.key]?.automationRuntime;
 		// A delayed hydrate must not revert a model or thinking change the host already confirmed.
-		if (previous && (previous.settingsRevision ?? 0) > (snapshot.automationRuntime.settingsRevision ?? 0)) return;
-		rememberAutomationRuntime({ key: snapshot.key, state: snapshot.state, ...snapshot.automationRuntime });
+		if (previous && (previous.settingsRevision ?? 0) > (runtime.settingsRevision ?? 0)) return;
+		rememberAutomationRuntime(runtime);
+	}
+
+	function hydratedAutomationRuntime(snapshot: ActiveRuntimeSnapshotDto): SessionRuntime | undefined {
+		return snapshot.automationRuntime && { key: snapshot.key, state: snapshot.state, ...snapshot.automationRuntime };
 	}
 
 	function retainClosedSession(key: string, runtime?: SessionRuntime): void {
@@ -1149,7 +1153,7 @@ export function createAppStore() {
 		setFleetError(undefined);
 		if (snapshot.active) {
 			hydrateSnapshot(snapshot.active);
-			restoreAutomationRuntime(snapshot.active);
+			restoreAutomationRuntime(hydratedAutomationRuntime(snapshot.active));
 		} else if (activeRouteKey) {
 			// The authoritative resync Fleet already includes disk inventory and
 			// replaceFleet schedules any membership refresh it needs.
@@ -1421,7 +1425,7 @@ export function createAppStore() {
 			// fork or rewind. Preserve card-only enrichment on the surrounding card.
 			// Skip if a newer fleet_snapshot mutated the card while the HTTP request
 			// was in flight — the live snapshot must win.
-			restoreAutomationRuntime(snapshot);
+			restoreAutomationRuntime(hydratedAutomationRuntime(snapshot));
 			setHydratedRuntimeState(key, snapshot.state, generationAtHydrate, snapshot.barrierSeq);
 			for (const envelope of [...pending.queued].sort((a, b) => a.seq - b.seq)) {
 				if (envelope.seq > snapshot.barrierSeq) applyEnvelope(envelope);
@@ -1439,8 +1443,18 @@ export function createAppStore() {
 	 */
 	async function hydrateSubagent(key: string, agentId: string, signal?: AbortSignal): Promise<void> {
 		const hydrationGuard = captureHydrationGuard(key);
-		const { agent, messages } = await api.subagentMessages(key, agentId, signal);
+		// Automation roles are not Fleet members. After a reload or from a shared link, learn the
+		// parent's role from its runtime too, so an Orchestrator's or Guard's subagents stay
+		// read-only even when the subagent has not written its log yet.
+		const [parent, transcript] = await Promise.allSettled([
+			sessionRuntime(key) ? undefined : api.runtime(key, signal),
+			api.subagentMessages(key, agentId, signal),
+		]);
 		if (signal?.aborted || !hydrationGuardMatches(key, hydrationGuard)) return;
+		if (parent.status === "fulfilled" && parent.value?.automationRole) restoreAutomationRuntime(parent.value);
+		if (transcript.status === "rejected") throw transcript.reason;
+		if (parent.status === "rejected") throw parent.reason;
+		const { agent, messages } = transcript.value;
 		mutateSession(key, (session) => {
 			session.backgroundAgents[agentId] = agent;
 			let sub = session.subagents[agentId];

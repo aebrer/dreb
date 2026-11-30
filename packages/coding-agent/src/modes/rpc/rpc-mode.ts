@@ -1879,6 +1879,11 @@ export interface RpcModeOptions {
 	 * runtimes, which are always projected.
 	 */
 	fullMessageUpdates?: boolean;
+	/**
+	 * Start as an unattended automation role (`--automation-role`). Dialogs from startup
+	 * extension hooks then resolve at once instead of waiting for a person.
+	 */
+	automationRole?: "orchestrator" | "guard";
 }
 
 export async function runRpcMode(
@@ -1937,6 +1942,8 @@ export async function runRpcMode(
 	const createExtensionUIContext = (): ExtensionUIContext =>
 		createRpcExtensionUIContext(output, pendingExtensionRequests, () => void session.abort());
 
+	// An unattended role must not wait for a person even in `session_start`.
+	if (options.automationRole) session.prepareUnattendedRole(options.automationRole);
 	// Set up extensions with RPC-based UI context
 	await session.bindExtensions({
 		uiContext: createExtensionUIContext(),

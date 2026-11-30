@@ -46,6 +46,8 @@ export interface FleetInventory {
 	stop(runtime: RuntimeInfoDto): Promise<void>;
 	liveDetails?(runtime: RuntimeInfoDto): JSX.Element;
 	savedDetails?(session: SessionInfoDto): JSX.Element;
+	/** What else the delete confirmation removes along with this saved session. */
+	deleteNote?(session: SessionInfoDto): string | undefined;
 }
 
 const SORT_HELP: Record<FleetSortKey, string> = {
@@ -855,6 +857,7 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 						<p>
 							{`${session().name ?? session().firstMessage.slice(0, 80)} — ${session().messageCount} messages. The session file is moved to trash where supported.`}
 						</p>
+						<Show when={props.inventory?.deleteNote?.(session())}>{(note) => <p>{note()}</p>}</Show>
 						<Show when={deleteError()}>
 							<p class="pair-error" role="alert">
 								{deleteError()}

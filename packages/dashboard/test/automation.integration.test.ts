@@ -591,7 +591,16 @@ it("approves revised role tools and reviews two separately approved runs in the 
 			.waitFor();
 		expect(await page.locator("textarea").count()).toBe(0);
 		expect(await button(footer, "■ stop").count()).toBe(0);
+		// A reload or a shared link starts without the parent Session's state; it must stay read-only.
+		await page.reload({ waitUntil: "domcontentloaded" });
+		await footer
+			.getByText("This subagent belongs to an automation run. Its transcript is read-only.", { exact: true })
+			.waitFor();
+		expect(await page.locator("textarea").count()).toBe(0);
+		expect(await button(footer, "■ stop").count()).toBe(0);
 		stub.finishFirstBackground();
+		// The reloaded drill-down still follows the child live.
+		await main.getByText(firstObservation, { exact: true }).waitFor();
 		await expect.poll(() => parentPaused.mock.calls.length, { timeout: 15_000 }).toBe(1);
 		expect(parentPaused).toHaveBeenCalledWith(
 			expect.objectContaining({ runningAgentCount: 1, turnsUsed: 1, turnLimit: 1 }),
@@ -837,6 +846,7 @@ it("resumes a launched setup, revises the job, and launches the revised draft (o
 	);
 	const pool = new RuntimePool({ clientFactory: (options) => new RpcClient(options) });
 	onTestFinished(() => pool.stopAll());
+	const deletedPaths: string[] = [];
 	const app = createDashboardServer({
 		auth: new DashboardAuth(),
 		pool,
@@ -844,8 +854,10 @@ it("resumes a launched setup, revises the job, and launches the revised draft (o
 		automationHistoryFile: join(agentDir, "runs.json"),
 		staticDir: join(import.meta.dirname, "../dist/static"),
 		listAllSessions: async () => [],
-		deleteSession: async () => {
-			throw new Error("Unexpected delete");
+		// Record what the row's Delete removes; never touch a real trash.
+		deleteSession: async (path) => {
+			deletedPaths.push(path);
+			await rm(path);
 		},
 		renameSession: async (path, name) => {
 			const renamed = SessionManager.renameSession(path, name);
@@ -941,13 +953,22 @@ it("resumes a launched setup, revises the job, and launches the revised draft (o
 	expect(await runDetails(card, "stopped").count()).toBe(2);
 	expect(await past.locator(".disk-row").count()).toBe(1);
 	expect((await list()).runs.find((run) => run.id === second.id)?.report).toBe("Reviewed the worker error.");
-	// The row is for the whole setup. Removing only a run still uses the run endpoint.
-	const deleted = await page.request.delete(`${base}/api/automations/${encodeURIComponent(second.id)}`);
-	expect(deleted.ok(), await deleted.text()).toBe(true);
-	await page.reload({ waitUntil: "domcontentloaded" });
-	await firstDetails.waitFor();
-	expect(await secondDetails.count()).toBe(0);
-	expect((await list()).runs).toEqual([first]);
+	// The row is the whole automation: its Delete also removes both runs and their role transcripts.
+	const finishedRuns = (await list()).runs;
+	expect(finishedRuns.map((run) => run.id)).toEqual([first.id, second.id]);
+	await button(card, "delete").click();
+	const confirm = page.getByRole("dialog").filter({ hasText: renamedTitle });
+	await confirm
+		.getByText(
+			"This also deletes its 2 automation runs: the decision history, the final report, and the Orchestrator and Guard transcripts.",
+			{ exact: true },
+		)
+		.waitFor();
+	await button(confirm, "delete").click();
+	await card.waitFor({ state: "detached" });
+	expect(await page.locator(".disk-row").count()).toBe(0);
+	expect((await list()).runs).toEqual([]);
+	expect(deletedPaths).toEqual([...finishedRuns.flatMap((run) => [run.workFile, ...run.guardFiles]), first.setupFile]);
 	expect(workerCalls).toBe(2);
 
 	// A rejected guard configuration must be visible before either role starts work.

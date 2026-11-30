@@ -166,7 +166,7 @@ function RunRecordPage(props: { store: AppStore; runId: string; record: "report"
 					<a href="#/automate">← Automate</a>
 					<h1>{props.record === "report" ? "Final report" : "Decision history"}</h1>
 					<p class="muted small">
-						{run()?.name ?? run()?.draft.name ?? "Run"} · {props.runId} · read-only
+						{run()?.draft.name ?? "Run"} · {props.runId} · read-only
 					</p>
 					<Show when={!loading()} fallback={<p class="muted">Loading record…</p>}>
 						<Show when={run()}>

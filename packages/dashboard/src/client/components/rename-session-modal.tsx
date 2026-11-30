@@ -16,7 +16,7 @@ export function RenameSessionModal(props: {
 	/** Persist the trimmed name; a rejection is shown in the modal, which stays open. */
 	onRename: (name: string) => Promise<void>;
 	/** Produce a suggested title; aborted when the modal closes so a late result is dropped. */
-	onGenerate?: (signal: AbortSignal) => Promise<string>;
+	onGenerate: (signal: AbortSignal) => Promise<string>;
 	onClose: () => void;
 }): JSX.Element {
 	const [name, setName] = createSignal(props.session.name ?? "");
@@ -28,14 +28,13 @@ export function RenameSessionModal(props: {
 	onCleanup(() => generation?.abort());
 
 	async function generate(): Promise<void> {
-		const onGenerate = props.onGenerate;
-		if (!onGenerate || busy()) return;
+		if (busy()) return;
 		const controller = new AbortController();
 		generation = controller;
 		setGenerating(true);
 		setError(undefined);
 		try {
-			const title = await onGenerate(controller.signal);
+			const title = await props.onGenerate(controller.signal);
 			if (!controller.signal.aborted) setName(title);
 		} catch (err) {
 			if (!controller.signal.aborted) setError(`Failed to generate a title: ${errorMessage(err)}`);
@@ -101,20 +100,18 @@ export function RenameSessionModal(props: {
 					}}
 				/>
 			</div>
-			<Show when={props.onGenerate}>
-				<div class="rename-session-generate">
-					<button
-						type="button"
-						class="btn btn-small"
-						disabled={busy()}
-						aria-busy={generating()}
-						onClick={() => void generate()}
-					>
-						{generating() ? "generating…" : "auto-generate"}
-					</button>
-					<span class="muted small">suggests a title from the saved session log</span>
-				</div>
-			</Show>
+			<div class="rename-session-generate">
+				<button
+					type="button"
+					class="btn btn-small"
+					disabled={busy()}
+					aria-busy={generating()}
+					onClick={() => void generate()}
+				>
+					{generating() ? "generating…" : "auto-generate"}
+				</button>
+				<span class="muted small">suggests a title from the saved session log</span>
+			</div>
 			<Show when={error()}>
 				<p class="pair-error" role="alert">
 					{error()}

@@ -135,30 +135,23 @@ describe("automation transport", () => {
 		]);
 	});
 
-	it("creates setups with a project path and optional prompt, and manages saved setups by encoded id", async () => {
+	it("creates setups like Fleet sessions and resumes a closed setup by encoded key", async () => {
 		const fetchMock = vi.fn(async () => Response.json({}));
 		vi.stubGlobal("fetch", fetchMock);
 		const cwd = "/projects/one space";
 		const firstPrompt = "Draft a release plan";
-		const name = "Release setup";
-		const json = (method: string, body: object) => ({
-			method,
+		const json = (body: object) => ({
+			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify(body),
 		});
 
-		await api.setupAutomation(cwd, firstPrompt);
-		await api.setupAutomation(cwd);
-		await api.resumeInventorySetup("setup/one", cwd);
-		await api.renameInventorySetup("setup/one", name);
-		await api.deleteInventorySetup("setup/one");
+		await api.createRuntime(cwd, { firstPrompt, automationSetup: true });
+		await api.resumeAutomationSetup("key/one", cwd);
 
 		expect(fetchMock.mock.calls).toEqual([
-			["/api/automations/setup", json("POST", { cwd, firstPrompt })],
-			["/api/automations/setup", json("POST", { cwd })],
-			["/api/automations/setup/setup%2Fone/open", json("POST", { cwd })],
-			["/api/automations/setup/setup%2Fone", json("PATCH", { name })],
-			["/api/automations/setup/setup%2Fone", { method: "DELETE" }],
+			["/api/runtimes", json({ cwd, firstPrompt, automationSetup: true })],
+			["/api/automations/setup/key%2Fone/resume", json({ cwd })],
 		]);
 	});
 });
