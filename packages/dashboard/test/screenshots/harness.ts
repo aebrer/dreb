@@ -349,7 +349,7 @@ const AUTOMATE_READY = [
 	'#live-sessions-heading:text-is("live sessions")',
 	'#past-sessions-heading:text-is("past sessions")',
 	'article.session-card:has-text("Refresh the offline station cache") .chip-running:text-is("working")',
-	'article.session-card:has-text("Audit the recipe import"):has(.chip-attention) .chip-running:text-is("reviewing")',
+	'article.session-card:has-text("Audit the recipe import"):not(:has(.chip-attention)) .chip-running:text-is("reviewing")',
 	'article.session-card:has-text("Plan a firing log export") .chip-idle',
 	'.disk-row:has-text("Station cache review")',
 	'.disk-row:has-text("Firing log inventory")',

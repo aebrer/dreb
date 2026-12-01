@@ -183,9 +183,13 @@ export function automationShowcase(
 		runs,
 		runSessions: {
 			"refresh-station-cache": { ...working, lastAssistantText: "Verifying the cache against the station index." },
+			// The pantry projection waits on an ask_user in Fleet. A Guard never waits for a person,
+			// so the Automate card shows it reviewing instead.
 			"review-recipe-import": {
 				...reviewing,
-				lastAssistantText: "One duplicate needs a decision before review can finish.",
+				needsAttention: false,
+				lastAssistantText: "Checking the imported recipes against the ingredient list.",
+				state: { ...reviewing.state, isStreaming: true },
 			},
 		} satisfies Record<string, RuntimeInfoDto>,
 		setups: [setup],
