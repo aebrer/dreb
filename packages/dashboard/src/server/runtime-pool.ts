@@ -41,7 +41,7 @@ function formatRpcExit(info: RpcExitInfo): string {
 		: `RPC process exited (code ${info.code}, signal ${info.signal})`;
 }
 
-export type RuntimeEventListener = (key: string, event: Record<string, unknown>) => void;
+export type RuntimeEventListener = (key: string, event: Record<string, unknown>, owner?: string) => void;
 
 /** Listener for coalesced, synchronous fleet runtime snapshots. */
 export type FleetSnapshotListener = (event: FleetSnapshotEventDto) => void;
@@ -58,6 +58,9 @@ export interface DashboardRuntimeSnapshot {
 
 export interface RuntimeHandle {
 	key: string;
+	/** Interactive setup belongs to Automate, not the ordinary Fleet inventory. */
+	automationOwner?: string;
+	automationRole?: "orchestrator" | "guard";
 	cwd: string;
 	client: RpcClient;
 	/** Session start time (ms epoch) — stable tiebreak for deterministic fleet ordering. */
@@ -191,7 +194,9 @@ export class RuntimePool {
 	 * insertion order is retained intentionally; the UI owns presentation order.
 	 */
 	fleetSnapshot(): FleetRuntimeSnapshotDto[] {
-		return [...this.runtimes.values()].map((handle) => this.describeFleetRuntime(handle));
+		return this.list()
+			.filter((handle) => handle.automationOwner === undefined)
+			.map((handle) => this.describeFleetRuntime(handle));
 	}
 
 	list(): RuntimeHandle[] {
@@ -371,11 +376,93 @@ export class RuntimePool {
 		this.fleetSnapshotTimer.unref?.();
 	}
 
+	/**
+	 * Use the same runtime and event path as Fleet, scoped to the automation owner.
+	 * `compacted` runs after each automatic compaction ends in this role's session.
+	 */
+	async startAutomationChild(
+		cwd: string,
+		role: "orchestrator" | "guard",
+		spec: import("@dreb/coding-agent/rpc").AutomationDraft["guard"],
+		sessionDir?: string,
+		owner = "local",
+		compacted?: () => void,
+	) {
+		let closed = false;
+		const assertOpen = () => {
+			if (closed || this.closing) throw new Error("Automation session is closed");
+		};
+		const open = async (resume?: { file: string; id: string }) => {
+			assertOpen();
+			const handle = await this.create(cwd, resume?.file, { sessionDir, owner, role });
+			try {
+				assertOpen();
+				await handle.client.configureAutomation({ ...spec, role, ...(resume && { resumeSessionId: resume.id }) });
+				const { sessionFile: file, sessionId: id } = await handle.client.getState();
+				if (!file || !id) throw new Error("Automation requires a saved session");
+				if (resume && (file !== resume.file || id !== resume.id)) {
+					throw new Error("Automation reopened a different session");
+				}
+				assertOpen();
+				return { handle, file, id };
+			} catch (err) {
+				await this.stop(handle.key);
+				throw err;
+			}
+		};
+		const { handle: initial, file, id } = await open();
+		let handle = initial;
+		let reopening: Promise<void> | undefined;
+		// Follow the current handle, including one reopened after a crash.
+		const unsubscribe = compacted
+			? this.onEvent((key, event) => {
+					if (key === handle.key && event.type === "auto_compaction_end") compacted();
+				})
+			: undefined;
+		return {
+			file,
+			describe: async () => (handle.client.isConnected ? this.describe(handle) : undefined),
+			turn: async (message: string, feedback?: boolean, nudge?: boolean) => {
+				assertOpen();
+				if (!handle.client.isConnected) {
+					// Reopen only on the next requested turn. A crash in this turn must
+					// still reach the scheduler as an error, not replay work behind its back.
+					reopening ??= (async () => {
+						await this.stop(handle.key);
+						handle = (await open({ file, id })).handle;
+						if (closed) await this.stop(handle.key);
+					})().finally(() => {
+						reopening = undefined;
+					});
+					await reopening;
+				}
+				assertOpen();
+				return handle.client.automationTurn(message, feedback, nudge);
+			},
+			close: async () => {
+				closed = true;
+				unsubscribe?.();
+				// If a replacement is still opening, open() sees closed and disposes it.
+				await Promise.allSettled([this.stop(handle.key), reopening]);
+			},
+		};
+	}
+
 	/** Spawn a new runtime in `cwd`, optionally opening an existing session file. */
-	async create(cwd: string, sessionPath?: string): Promise<RuntimeHandle> {
+	async create(
+		cwd: string,
+		sessionPath?: string,
+		automation?: { sessionDir?: string; owner: string; role?: "orchestrator" | "guard" },
+	): Promise<RuntimeHandle> {
 		if (this.closing) throw new Error("Runtime pool is closing");
 		const key = randomBytes(6).toString("hex");
 		const args = ["--ui", "dashboard", ...this.baseArgs];
+		if (automation) {
+			// Automation keeps ordinary runtime settings and tools. Only transcript storage differs,
+			// and an unattended role is named at spawn so its startup hooks never wait for a person.
+			if (automation.sessionDir) args.push("--session-dir", automation.sessionDir);
+			if (automation.role) args.push("--automation-role", automation.role);
+		}
 		if (sessionPath) args.push("--session", sessionPath);
 		const client = this.clientFactory({ cliPath: this.cliPath, cwd, args });
 		const handle: RuntimeHandle = {
@@ -386,6 +473,8 @@ export class RuntimePool {
 			lastActivity: this.now(),
 			attention: new Map(),
 			settingsRevision: 0,
+			automationOwner: automation?.owner,
+			automationRole: automation?.role,
 			sessionFileFallback: sessionPath,
 			backgroundAgents: new Map(),
 		};
@@ -637,7 +726,8 @@ export class RuntimePool {
 
 		for (const listener of this.listeners) {
 			try {
-				listener(handle.key, event);
+				if (handle.automationOwner) listener(handle.key, event, handle.automationOwner);
+				else listener(handle.key, event);
 			} catch {
 				// A broken SSE subscriber must not break event distribution.
 			}
@@ -861,6 +951,7 @@ export class RuntimePool {
 			lastAssistantText,
 			createdAt: new Date(handle.createdAt).toISOString(),
 			lastActivity: new Date(handle.lastActivity).toISOString(),
+			...(handle.automationRole && { automationRole: handle.automationRole }),
 		};
 	}
 }

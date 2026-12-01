@@ -7,7 +7,8 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import type { AgentMessage, ThinkingLevel } from "@dreb/agent-core";
 import type { ImageContent } from "@dreb/ai";
-import type { SessionStats } from "../../core/agent-session.js";
+import type { ConfigureAutomationOptions, SessionStats } from "../../core/agent-session.js";
+import type { AutomationTurnResult } from "../../core/automation.js";
 import type { BashResult } from "../../core/bash-executor.js";
 import type { CompactionResult } from "../../core/compaction/index.js";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.js";
@@ -158,6 +159,11 @@ export class RpcClient {
 	private spawnError: Error | null = null;
 
 	constructor(private options: RpcClientOptions = {}) {}
+
+	/** Whether this client's child can still accept requests. A model error does not close it. */
+	get isConnected(): boolean {
+		return !this._dead && !!this.process?.stdin?.writable;
+	}
 
 	/**
 	 * Start the RPC agent process.
@@ -310,8 +316,7 @@ export class RpcClient {
 		});
 
 		this.process = null;
-		this._dead = true;
-		this.pendingRequests.clear();
+		this.failPendingRequests("RPC process stopped");
 	}
 
 	/**
@@ -355,6 +360,16 @@ export class RpcClient {
 	 */
 	async prompt(message: string, images?: ImageContent[]): Promise<void> {
 		await this.send({ type: "prompt", message, images });
+	}
+
+	async configureAutomation(options: ConfigureAutomationOptions): Promise<void> {
+		this.getData(await this.send({ type: "configure_automation", options }));
+	}
+
+	/** Run one automation turn and return the settled outcome and any Guard tool decision. */
+	async automationTurn(message: string, feedback?: boolean, nudge?: boolean): Promise<AutomationTurnResult> {
+		const response = await this.send({ type: "automation_turn", message, feedback, nudge }, null);
+		return this.getData<AutomationTurnResult>(response);
 	}
 
 	/**
@@ -975,7 +990,7 @@ export class RpcClient {
 		}
 	}
 
-	private async send(command: RpcCommandBody, timeoutMs = 30000): Promise<RpcResponse> {
+	private async send(command: RpcCommandBody, timeoutMs: number | null = 30000): Promise<RpcResponse> {
 		if (this._dead || !this.process?.stdin) {
 			// Surface the real spawn cause (e.g. uid/gid EPERM) if one was captured,
 			// rather than a generic message that hides why the process is gone.
@@ -988,10 +1003,13 @@ export class RpcClient {
 		const fullCommand = { ...command, id } as RpcCommand;
 
 		return new Promise((resolve, reject) => {
-			const timeout = setTimeout(() => {
-				this.pendingRequests.delete(id);
-				reject(new Error(`Timeout waiting for response to ${command.type}. Stderr: ${this.stderr}`));
-			}, timeoutMs);
+			const timeout =
+				timeoutMs === null
+					? undefined
+					: setTimeout(() => {
+							this.pendingRequests.delete(id);
+							reject(new Error(`Timeout waiting for response to ${command.type}. Stderr: ${this.stderr}`));
+						}, timeoutMs);
 
 			this.pendingRequests.set(id, {
 				resolve: (response) => {

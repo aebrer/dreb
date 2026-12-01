@@ -20,11 +20,25 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_OUT_DIR, parseCaptureArgs } from "./capture-args.js";
 import { createFixtureFileApi, createFixtureMemoryApi } from "./fixture-host-apis.js";
 import { createFixtureRpcClient, FixtureFailures, fixtureControls } from "./fixture-rpc-client.js";
-import { buildDashboardClient, runScreenshotHarness, ScreenshotHarnessError } from "./harness.js";
+import {
+	buildDashboardClient,
+	captureViewport,
+	runScreenshotHarness,
+	runSetupWalkthrough,
+	ScreenshotHarnessError,
+} from "./harness.js";
 import { findLeaks, leakNeedles } from "./leak-guard.js";
-import { buildScenario, FIXTURE_DIRECTORIES, FIXTURE_HOME, liveScenario, memoryEntryContent } from "./scenario.js";
+import {
+	buildScenario,
+	emptySetupScenario,
+	FIXTURE_DIRECTORIES,
+	FIXTURE_HOME,
+	FIXTURE_PROJECTS,
+	liveScenario,
+	memoryEntryContent,
+} from "./scenario.js";
 import { type SessionFixture, toJsonl } from "./session-builder.js";
-import { SHOTS, selectShots, shotViewport } from "./shots.js";
+import { SHOTS, selectShots } from "./shots.js";
 
 const REPO_ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
 const DASHBOARD_ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -50,7 +64,7 @@ async function pngSize(path: string): Promise<{ width: number; height: number }>
 function expectedPixels(name: string): { width: number; height: number } {
 	const shot = SHOTS.find((candidate) => candidate.name === name);
 	if (!shot) throw new Error(`unknown shot ${name}`);
-	const viewport = shotViewport(shot);
+	const viewport = captureViewport(shot);
 	return { width: viewport.width * viewport.deviceScaleFactor, height: viewport.height * viewport.deviceScaleFactor };
 }
 
@@ -128,6 +142,10 @@ describe("shot list", () => {
 	it("covers desktop and mobile, mostly dark with one light shot", () => {
 		expect(SHOTS.filter((shot) => shot.colorMode === "light")).toHaveLength(1);
 		expect(new Set(SHOTS.map((shot) => shot.viewport))).toEqual(new Set(["desktop", "mobile"]));
+	});
+
+	it.each(["desktop", "mobile"])("frames the %s Fleet and Automate pair at the same viewport", (viewport) => {
+		expect(expectedPixels(`automate-${viewport}-dark`)).toEqual(expectedPixels(`fleet-${viewport}-dark`));
 	});
 
 	it("rejects unknown shot names loudly", () => {
@@ -238,6 +256,29 @@ describe("fixture RPC runtime", () => {
 		expect(failures.messages).toEqual([expect.stringContaining("RpcClient.prompt()")]);
 	});
 
+	it("only accepts ordinary prompts on setup after configuration, and abort returns it to idle", async () => {
+		const dir = await tempDir("dreb-screenshot-setup-");
+		const setup = emptySetupScenario(dir);
+		const client = createFixtureRpcClient({
+			scenario: buildScenario(),
+			version: "9.9.9",
+			failures: new FixtureFailures(),
+			binding: { scenario: setup, paths: { sessionFile: () => join(dir, setup.session.fileName) } },
+		});
+		await client.start();
+		await expect(client.prompt("not configured")).rejects.toThrow(/configured setup session/);
+		await client.configureAutomation({ role: "setup" });
+		await expect(client.configureAutomation({ role: "setup" })).rejects.toThrow(/Expected one configureAutomation/);
+		await client.prompt("Check the cache.");
+		expect(await client.getMessages()).toEqual([
+			expect.objectContaining({ role: "user", content: "Check the cache." }),
+		]);
+		expect((await client.getState()).isStreaming).toBe(true);
+		await client.abort();
+		expect((await client.getState()).isStreaming).toBe(false);
+		expect((await client.getMessages()).at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+	});
+
 	it("rejects session reads on the session-less utility runtime but serves settings", async () => {
 		const failures = new FixtureFailures();
 		const client = createFixtureRpcClient({ scenario: buildScenario(), version: "9.9.9", failures });
@@ -344,6 +385,122 @@ describe("screenshot harness (offline smoke)", () => {
 	beforeAll(async () => {
 		clientDir = await tempDir("dreb-screenshot-client-");
 		await buildDashboardClient(clientDir);
+	}, 120_000);
+
+	it("walks through automation setup offline", async () => {
+		await runSetupWalkthrough(clientDir, async (page, dashboard) => {
+			const clickRequest = async (method: string, path: string, click: () => Promise<void>) => {
+				const [response] = await Promise.all([
+					page.waitForResponse(
+						(r) => r.url() === `${dashboard.baseUrl}${path}` && r.request().method() === method,
+					),
+					click(),
+				]);
+				expect(response.ok(), `${method} ${path}: ${response.status()}`).toBe(true);
+				return response;
+			};
+			const inventory = await clickRequest("GET", "/api/automations", () =>
+				page.getByRole("link", { name: "automate", exact: true }).click(),
+			);
+			expect(await inventory.json()).toMatchObject({ runs: [], setups: [], diskSetups: [] });
+			await page.getByRole("heading", { name: "automate", exact: true }).waitFor();
+			await page.getByText("No sessions yet.", { exact: true }).waitFor();
+			await page.getByRole("button", { name: "+ new automation", exact: true }).click();
+			const dialog = page.getByRole("dialog", { name: "new automation", exact: true });
+			const cwd = dialog.getByLabel("project path", { exact: true });
+			const start = dialog.getByRole("button", { name: "start automation", exact: true });
+			expect(await start.isDisabled()).toBe(true);
+			await dialog.getByText("recent projects", { exact: true }).waitFor();
+			await dialog.getByRole("button", { name: "~/code/tidewatch", exact: true }).click();
+			expect(await cwd.inputValue()).toBe(FIXTURE_PROJECTS.tidewatch);
+			await cwd.fill(dashboard.setupCwd);
+			const firstPrompt = "Help me check the station cache.";
+			await dialog.getByLabel("first prompt (optional)", { exact: true }).fill(firstPrompt);
+			const setup = await clickRequest("POST", "/api/runtimes", () => start.click());
+			expect(setup.request().postDataJSON()).toEqual({
+				cwd: dashboard.setupCwd,
+				firstPrompt,
+				automationSetup: true,
+			});
+			const { key } = await setup.json();
+			expect(typeof key).toBe("string");
+			await dialog.waitFor({ state: "hidden" });
+			await page.waitForURL(`${dashboard.baseUrl}/#/automate`);
+			const open = page
+				.getByRole("region", { name: "live sessions", exact: true })
+				.getByRole("article")
+				.getByRole("button", { name: "open", exact: true });
+			const setupUrl = `${dashboard.baseUrl}/#/automate/setup/${key}`;
+			await open.click();
+			await page.waitForURL(setupUrl);
+			await page.getByRole("link", { name: "← automate", exact: true }).click();
+			await open.click();
+			await page.waitForURL(setupUrl);
+			const turns = dashboard.setupTurns(key);
+			const composer = page.locator(".composer textarea");
+			const working = page.locator(".working");
+			const stop = page.locator(".status-line").getByRole("button", { name: /stop/i });
+			const send = async (text: string) => {
+				await composer.fill(text);
+				await clickRequest("POST", `/api/runtimes/${key}/prompt`, () => page.locator(".composer .send").click());
+				await page.locator(".entry.user").getByText(text, { exact: true }).waitFor();
+				await working.waitFor();
+			};
+			const idle = async () => {
+				await working.waitFor({ state: "hidden" });
+				await stop.waitFor({ state: "hidden" });
+				expect(await composer.isEditable()).toBe(true);
+			};
+
+			await page.locator(".entry.user").getByText(firstPrompt, { exact: true }).waitFor();
+			await working.waitFor();
+			expect(await page.locator(".entry.assistant").count()).toBe(0);
+			turns.delta("Which stations");
+			const assistant = page.locator(".entry.assistant");
+			await assistant.getByText("Which stations", { exact: true }).waitFor();
+			turns.delta(" should we check?");
+			await assistant.getByText("Which stations should we check?", { exact: true }).waitFor();
+			turns.finish("stop");
+			await idle();
+
+			await send("Check the coastal stations."); // No assistant output: Stop must still work.
+			await clickRequest("POST", `/api/runtimes/${key}/abort`, () => stop.click());
+			await idle();
+			await send("Try the harbor station.");
+			turns.finish("error", "Fixture provider unavailable");
+			await assistant.getByRole("alert").filter({ hasText: "Fixture provider unavailable" }).waitFor();
+			await idle();
+			await send("Retry the harbor station.");
+			turns.delta("Ready to continue.");
+			turns.finish("stop");
+			await assistant.getByText("Ready to continue.", { exact: true }).waitFor();
+			await idle();
+
+			await page.setViewportSize({ width: 320, height: 640 });
+			await send("Show the full automation draft.");
+			const longDraft = [
+				"```",
+				"Instructions:",
+				...Array.from({ length: 50 }, (_, i) => `Step ${i + 1}: ${"long-without-spaces".repeat(15)}`),
+				"END OF DRAFT",
+				"```",
+			].join("\n");
+			turns.approvalQuestion(longDraft);
+			const wizard = page.getByRole("region", { name: "Automation draft" });
+			await wizard.getByText(/END OF DRAFT/).waitFor();
+			expect(await page.getByRole("dialog").count()).toBe(0);
+			const changes = wizard.getByRole("textbox", { name: "Or describe the changes you want" });
+			await changes.scrollIntoViewIfNeeded();
+			expect(await changes.isVisible()).toBe(true);
+			expect(await wizard.getByRole("button", { name: "submit", exact: true }).isDisabled()).toBe(true);
+			await wizard.getByText("Approve", { exact: true }).scrollIntoViewIfNeeded();
+			expect(await wizard.getByText("Approve", { exact: true }).isVisible()).toBe(true);
+			expect(await page.evaluate<boolean>("document.documentElement.scrollWidth <= innerWidth")).toBe(true);
+			await clickRequest("POST", `/api/runtimes/${key}/abort`, () =>
+				wizard.getByRole("button", { name: /stop agent/i }).click(),
+			);
+			await idle();
+		});
 	}, 120_000);
 
 	it("renders every shot from fixtures without host data, errors, or stray requests", async () => {

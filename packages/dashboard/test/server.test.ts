@@ -1,10 +1,14 @@
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { type IncomingMessage, request, type Server, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { readSessionTranscript } from "@dreb/coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDashboardSessionLister } from "../src/index.js";
 import { DashboardAuth, MemoryPairingStorage, type TailscaleIdentity } from "../src/server/auth.js";
+import { AutomationRuns } from "../src/server/automation-runs.js";
 import { DashboardImageService } from "../src/server/dashboard-images.js";
 import { EventHub, formatSseFrame } from "../src/server/event-hub.js";
 import { FilePairingStorage } from "../src/server/pairing-storage.js";
@@ -17,7 +21,8 @@ import {
 	MAX_SSE_BUFFERED_BYTES,
 	parseDeviceCookie,
 } from "../src/server/server.js";
-import { MAX_SESSION_PREVIEW_CHARACTERS } from "../src/shared/protocol.js";
+import type { AutomationRun } from "../src/shared/automation.js";
+import { MAX_SESSION_PREVIEW_CHARACTERS, type RuntimeInfoDto } from "../src/shared/protocol.js";
 import { makeFakeClient } from "./runtime-pool.test.js";
 
 const servers: Server[] = [];
@@ -32,6 +37,8 @@ afterEach(async () => {
 
 interface TestServerOptions {
 	auth?: DashboardAuth;
+	automationHistoryFile?: string;
+	automationSessionDir?: string;
 	listAllSessions?: () => Promise<DashboardSessionInfoSource[]>;
 	deleteSession?: (path: string) => Promise<unknown>;
 	renameSession?: (path: string, name: string) => Promise<unknown>;
@@ -134,6 +141,8 @@ async function startServer(options: TestServerOptions = {}) {
 	});
 	const app = createDashboardServer({
 		auth: options.auth ?? new DashboardAuth(),
+		automationHistoryFile: options.automationHistoryFile,
+		automationSessionDir: options.automationSessionDir,
 		pool,
 		listAllSessions: options.listAllSessions ?? (async () => []),
 		deleteSession: options.deleteSession ?? (async () => ({ method: "trash" })),
@@ -158,6 +167,764 @@ async function startServer(options: TestServerOptions = {}) {
 	if (address === null || typeof address === "string") throw new Error("no port");
 	return { base: `http://127.0.0.1:${address.port}`, pool, clients, clientCwds, app };
 }
+
+/** Start a setup chat exactly as Automate does: Fleet's runtime route with `automationSetup`. */
+function createAutomationSetup(base: string, cwd: string) {
+	return fetch(`${base}/api/runtimes`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ cwd, automationSetup: true }),
+	});
+}
+
+/** The owner's saved-setup directory, where Automate lists and reopens setup chats. */
+function ownerSetupDir(automationSessionDir: string, owner = "local") {
+	return join(automationSessionDir, "setups", createHash("sha256").update(owner).digest("hex"));
+}
+
+function savedAutomation(dir: string, status: AutomationRun["status"] = "failed") {
+	return {
+		id: "saved-run",
+		owner: "local",
+		setupFile: join(dir, "setup.jsonl"),
+		setupSession: { id: "saved-setup", cwd: dir },
+		draft: {
+			name: "Saved job",
+			cwd: dir,
+			instructions: "List the project",
+			orchestrator: { provider: "test", model: "worker", tools: ["ls"] },
+			guard: { provider: "test", model: "guard", tools: ["read"] },
+		},
+		status,
+		startedAt: 1,
+		compactions: 0,
+		decisions: [],
+		guardFiles: [],
+	};
+}
+
+it.each([false, true])("serves Fleet if startup history repair cannot be saved (mixed rows: %s)", async (mixed) => {
+	const dir = await createTempProject();
+	const automationHistoryFile = join(dir, "history.json");
+	const rows = [savedAutomation(dir, "working"), ...(mixed ? [{}] : [])];
+	const original = JSON.stringify(rows);
+	await writeFile(automationHistoryFile, original);
+	const repair = vi.spyOn(AutomationRuns.prototype as unknown as { save(): void }, "save").mockImplementation(() => {
+		throw Object.assign(new Error("No space left"), { code: "ENOSPC" });
+	});
+	const logger = vi.fn();
+	try {
+		const { base, app } = await startServer({ automationHistoryFile, logger });
+		expect((await fetch(`${base}/api/fleet/live`)).status).toBe(200);
+		const inventory = (await (await fetch(`${base}/api/automations`)).json()) as {
+			runs: AutomationRun[];
+			setups: unknown[];
+			saveIssue?: string;
+		};
+		expect(inventory.runs).toEqual([expect.objectContaining({ id: "saved-run", status: "interrupted" })]);
+		expect(inventory.setups).toEqual([]);
+		expect(logger).toHaveBeenCalledWith(expect.stringContaining("Could not save repaired automation history"));
+		// Recovered-in-memory records are announced, because a restart would lose them again.
+		expect(inventory.saveIssue).toContain("out of date after a restart");
+		expect(repair).toHaveBeenCalledOnce();
+		// A second boot reads the canonical path, not the archive. Keep that source even if
+		// the first host never gets another chance to save.
+		expect(await readFile(automationHistoryFile, "utf8")).toBe(original);
+		await app.closeDashboard();
+	} finally {
+		repair.mockRestore();
+	}
+	const restarted = await startServer({ automationHistoryFile });
+	const recovered = (await (await fetch(`${restarted.base}/api/automations`)).json()) as { runs: AutomationRun[] };
+	expect(recovered.runs).toEqual([expect.objectContaining({ id: "saved-run", status: "interrupted" })]);
+	if (mixed) {
+		const archive = (await readdir(dir)).find((name) => name.startsWith("history.json.corrupt-"));
+		expect(archive).toBeDefined();
+		expect(await readFile(join(dir, archive!), "utf8")).toBe(original);
+	}
+});
+
+it("leaves unreadable history untouched and recovers it on the next healthy boot", async () => {
+	const dir = await createTempProject();
+	const automationHistoryFile = join(dir, "history.json");
+	const run = savedAutomation(dir);
+	const original = JSON.stringify([run]);
+	await writeFile(automationHistoryFile, original);
+	const reader = vi
+		.spyOn(AutomationRuns.prototype as unknown as { readHistory(path: string): string }, "readHistory")
+		.mockImplementationOnce(() => {
+			throw Object.assign(new Error("Temporary read failure"), { code: "EACCES" });
+		});
+	const blocked = await startServer({ automationHistoryFile });
+	reader.mockRestore();
+	expect((await fetch(`${blocked.base}/api/fleet/live`)).status).toBe(200);
+	expect(await (await fetch(`${blocked.base}/api/automations`)).json()).toMatchObject({
+		runs: [],
+		historyIssue: expect.stringContaining("left in place"),
+	});
+	expect((await createAutomationSetup(blocked.base, dir)).status).toBe(503);
+	expect(await readFile(automationHistoryFile, "utf8")).toBe(original);
+	await blocked.app.closeDashboard();
+	const recovered = await startServer({ automationHistoryFile });
+	expect(await (await fetch(`${recovered.base}/api/automations`)).json()).toMatchObject({
+		runs: [expect.objectContaining({ id: run.id })],
+	});
+	await recovered.app.closeDashboard();
+});
+
+it("prevents a competing Dashboard from loading or writing the history while another owns it", async () => {
+	const dir = await createTempProject();
+	const automationHistoryFile = join(dir, "history.json");
+	const first = new AutomationRuns({
+		historyFile: automationHistoryFile,
+		start: async () => ({
+			file: join(dir, "work.jsonl"),
+			turn: () => new Promise<import("@dreb/coding-agent/rpc").AutomationTurnResult>(() => {}),
+			close: async () => {},
+		}),
+	});
+	const { draft, setupFile } = savedAutomation(dir);
+	first.launch("local", "live", setupFile, draft);
+	await vi.waitFor(() => expect(first.get("local", "live")?.workFile).toBeDefined());
+	const original = await readFile(automationHistoryFile, "utf8");
+	const duplicate = await startServer({ automationHistoryFile });
+	expect((await fetch(`${duplicate.base}/api/fleet/live`)).status).toBe(200);
+	expect(await (await fetch(`${duplicate.base}/api/automations`)).json()).toMatchObject({
+		runs: [],
+		historyIssue: expect.stringContaining("Another Dashboard"),
+	});
+	expect((await createAutomationSetup(duplicate.base, dir)).status).toBe(503);
+	expect(await readFile(automationHistoryFile, "utf8")).toBe(original);
+	expect(first.get("local", "live")?.status).toBe("working");
+	await duplicate.app.closeDashboard();
+	await first.close();
+	const restarted = await startServer({ automationHistoryFile });
+	expect(await (await fetch(`${restarted.base}/api/automations`)).json()).toMatchObject({
+		runs: [expect.objectContaining({ id: "live", status: "interrupted" })],
+	});
+	await restarted.app.closeDashboard();
+});
+
+it.each(["another Dashboard holds it", "it cannot be read"])(
+	"refuses to delete a setup while the automation history is unavailable because %s",
+	async (cause) => {
+		const locked = cause.startsWith("another");
+		const dir = await createTempProject();
+		const automationHistoryFile = join(dir, "history.json");
+		const automationSessionDir = join(dir, "automation-sessions");
+		const setupDir = ownerSetupDir(automationSessionDir);
+		await mkdir(setupDir, { recursive: true });
+		const setupFile = join(setupDir, "setup.jsonl");
+		await writeFile(
+			setupFile,
+			`${JSON.stringify({ type: "session", version: 3, id: "saved-setup", cwd: dir, timestamp: new Date().toISOString() })}\n`,
+		);
+		const workFile = join(dir, "work.jsonl");
+		await writeFile(workFile, "{}\n");
+		let first: AutomationRuns | undefined;
+		let restoreReader = () => {};
+		if (locked) {
+			// The other Dashboard is running this setup's automation right now.
+			const other = new AutomationRuns({
+				historyFile: automationHistoryFile,
+				start: async () => ({
+					file: workFile,
+					turn: () => new Promise<import("@dreb/coding-agent/rpc").AutomationTurnResult>(() => {}),
+					close: async () => {},
+				}),
+			});
+			first = other;
+			other.launch("local", "live", setupFile, savedAutomation(dir).draft);
+			await vi.waitFor(() => expect(other.get("local", "live")?.workFile).toBe(workFile));
+		} else {
+			await writeFile(automationHistoryFile, JSON.stringify([{ ...savedAutomation(dir), setupFile, workFile }]));
+			const reader = vi
+				.spyOn(AutomationRuns.prototype as unknown as { readHistory(path: string): string }, "readHistory")
+				.mockImplementationOnce(() => {
+					throw Object.assign(new Error("Temporary read failure"), { code: "EACCES" });
+				});
+			restoreReader = () => reader.mockRestore();
+		}
+		const deleteSession = vi.fn(async () => ({ method: "trash" }));
+		const blocked = await startServer({ automationHistoryFile, automationSessionDir, deleteSession });
+		restoreReader();
+		const response = await fetch(`${blocked.base}/api/sessions`, {
+			method: "DELETE",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ path: setupFile }),
+		});
+		expect(response.status).toBe(503);
+		expect(((await response.json()) as { error: string }).error).toContain(
+			locked ? "Another Dashboard" : "Could not read automation history",
+		);
+		expect(deleteSession).not.toHaveBeenCalled();
+		await blocked.app.closeDashboard();
+		await first?.close();
+		// Once the history is available again, the setup still lists its run, and nothing was removed.
+		const recovered = await startServer({ automationHistoryFile, automationSessionDir });
+		const inventory = (await (await fetch(`${recovered.base}/api/automations`)).json()) as {
+			runs: AutomationRun[];
+			diskSetups: Array<{ path: string }>;
+		};
+		expect(inventory.runs).toEqual([expect.objectContaining({ setupFile, workFile })]);
+		expect(inventory.diskSetups.map((session) => session.path)).toEqual([setupFile]);
+		await expect(readFile(workFile)).resolves.toBeDefined();
+		await recovered.app.closeDashboard();
+	},
+);
+
+it("reopens a saved setup row after Dashboard restart and deduplicates later opens", async () => {
+	const dir = await createTempProject();
+	const automationSessionDir = join(dir, "automation-sessions");
+	const setupDir = ownerSetupDir(automationSessionDir);
+	await mkdir(setupDir, { recursive: true });
+	const run = { ...savedAutomation(dir), setupFile: join(setupDir, "setup.jsonl") };
+	const automationHistoryFile = join(dir, "history.json");
+	await writeFile(automationHistoryFile, JSON.stringify([run]));
+	const header = {
+		type: "session",
+		version: 3,
+		id: run.setupSession.id,
+		cwd: dir,
+		timestamp: new Date().toISOString(),
+	};
+	const message = {
+		type: "message",
+		id: "m1",
+		parentId: null,
+		message: { role: "user", content: "Setup request", timestamp: 1 },
+	};
+	await writeFile(run.setupFile, `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`);
+	const auth = new DashboardAuth();
+	const { base, pool, clients } = await startServer({ automationHistoryFile, automationSessionDir, auth });
+	const create = pool.create.bind(pool);
+	const spawn = vi.spyOn(pool, "create").mockImplementation(async (cwd, path, automation) => {
+		const handle = await create(cwd, path, automation);
+		vi.mocked(handle.client.getState).mockResolvedValue({
+			...(await handle.client.getState()),
+			sessionId: header.id,
+			sessionFile: path,
+			messageCount: 1,
+		});
+		handle.client.configureAutomation = vi.fn(async () => {});
+		return handle;
+	});
+	const read = await fetch(`${base}/api/automations/${run.id}/transcripts/setup`);
+	expect(read.status).toBe(200);
+	expect(spawn).not.toHaveBeenCalled();
+	// The Automate row reopens its setup through Fleet's resume route.
+	const resume = () =>
+		fetch(`${base}/api/runtimes`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ cwd: dir, sessionPath: run.setupFile }),
+		});
+	const other = vi.spyOn(auth, "authenticate").mockResolvedValue({
+		allowed: true,
+		mode: "remote",
+		identity: { loginName: "other@example.test" } as TailscaleIdentity,
+	} as Awaited<ReturnType<DashboardAuth["authenticate"]>>);
+	expect((await resume()).status).toBe(404);
+	other.mockRestore();
+	const response = await resume();
+	expect(response.status).toBe(201);
+	const reopened = (await response.json()) as RuntimeInfoDto;
+	expect(reopened.state).toMatchObject({ sessionId: header.id, sessionFile: run.setupFile, messageCount: 1 });
+	expect(clients[0].configureAutomation).toHaveBeenCalledWith({ role: "setup", resumeSessionId: header.id });
+	const again = await resume();
+	expect(again.status).toBe(201);
+	expect(await again.json()).toMatchObject({ key: reopened.key });
+	expect(spawn).toHaveBeenCalledOnce();
+	for (const path of ["new-session", "fork", "resume", "import"]) {
+		expect((await fetch(`${base}/api/runtimes/${reopened.key}/${path}`, { method: "POST" })).status).toBe(409);
+	}
+	await pool.stopAll();
+});
+
+it("projects saved automation screenshots and scopes cached image bytes to the run owner and record", async () => {
+	const dir = await createTempProject();
+	const run = savedAutomation(dir);
+	const automationHistoryFile = join(dir, "history.json");
+	await writeFile(automationHistoryFile, JSON.stringify([run]));
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+	const message = {
+		type: "message",
+		message: { role: "user", content: [{ type: "image", data: png, mimeType: "image/png" }] },
+	};
+	await writeFile(run.setupFile, `${JSON.stringify(message)}\n`);
+	const auth = new DashboardAuth();
+	const { base, clients } = await startServer({ automationHistoryFile, auth });
+	const transcript = `${base}/api/automations/${run.id}/transcripts/setup`;
+	const result = await fetch(transcript);
+	expect(result.status).toBe(200);
+	const body = await result.text();
+	expect(body).not.toContain(png);
+	const [image] = JSON.parse(body).messages[0].content;
+	expect(image).toMatchObject({ type: "image_reference", mimeType: "image/png" });
+	const original = `${transcript}/images/${image.id}/original`;
+	const ownerImage = await fetch(original);
+	expect(ownerImage.status).toBe(200);
+	expect(Buffer.from(await ownerImage.arrayBuffer())).toEqual(Buffer.from(png, "base64"));
+	expect((await fetch(original.replace("/setup/", "/guard-0/"))).status).toBe(404);
+	vi.spyOn(auth, "authenticate").mockResolvedValue({
+		allowed: true,
+		mode: "remote",
+		identity: { loginName: "other@example.test" } as TailscaleIdentity,
+	} as Awaited<ReturnType<DashboardAuth["authenticate"]>>);
+	expect((await fetch(transcript)).status).toBe(404);
+	expect((await fetch(original)).status).toBe(404);
+	expect(clients).toHaveLength(0);
+});
+
+describe("closed automation setup resume", () => {
+	async function fixture() {
+		const dir = await createTempProject();
+		const auth = new DashboardAuth();
+		const automationSessionDir = join(dir, "automation-sessions");
+		const { base, pool, clients } = await startServer({ auth, automationSessionDir });
+		const setupOptions = {
+			owner: "local",
+			sessionDir: ownerSetupDir(automationSessionDir),
+		};
+		const create = pool.create.bind(pool);
+		const spawn = vi.spyOn(pool, "create").mockImplementation(async (cwd, path, automation) => {
+			const handle = await create(cwd, path, automation);
+			const client = handle.client;
+			const transcript = path ? readSessionTranscript(path) : undefined;
+			const sessionId = transcript?.header.id ?? `setup-${clients.length}`;
+			const state = {
+				...(await client.getState()),
+				sessionId,
+				sessionFile: path ?? join(dir, `${sessionId}.jsonl`),
+				messageCount: transcript?.messages.length ?? 0,
+			};
+			vi.mocked(client.getState).mockResolvedValue(state);
+			client.configureAutomation = vi.fn(async () => {});
+			return handle;
+		});
+		const post = (url: string, body: object) =>
+			fetch(base + url, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+			});
+		const resume = (key: string, body = {}) => post(`/api/automations/setup/${key}/resume`, body);
+		const stop = async (key: string) =>
+			expect((await fetch(`${base}/api/runtimes/${key}`, { method: "DELETE" })).status).toBe(200);
+		const created = await createAutomationSetup(base, dir);
+		expect(created.status).toBe(201);
+		const {
+			key,
+			state: { sessionFile: file },
+		} = (await created.json()) as RuntimeInfoDto;
+		if (!file) throw new Error("Missing setup path");
+		return { dir, auth, base, pool, spawn, clients, resume, stop, key, file, setupOptions };
+	}
+
+	it("only accepts a stopped setup from its owner, with no client-selected source file", async () => {
+		const { auth, spawn, resume, stop, key, file } = await fixture();
+		expect((await resume(key)).status).toBe(409);
+		await stop(key);
+		vi.spyOn(auth, "authenticate").mockResolvedValueOnce({
+			allowed: true,
+			mode: "remote",
+			identity: { loginName: "other" },
+			pairing: { id: "device", identity: "other", createdAt: "", expiresAt: "" },
+		});
+		expect((await resume(key)).status).toBe(404);
+		expect((await resume("unknown")).status).toBe(404);
+		expect((await resume(key, { sessionPath: file })).status).toBe(400);
+		expect((await resume(key, { cwd: 123 })).status).toBe(400);
+		expect(spawn).toHaveBeenCalledTimes(1);
+	});
+
+	it("serializes resume, cleans up a failed configuration and allows retry of an unwritten setup", async () => {
+		const { dir, pool, clients, spawn, resume, stop, key, setupOptions } = await fixture();
+		await stop(key);
+		const realCreate = spawn.getMockImplementation()!;
+		const gate = Promise.withResolvers<void>();
+		spawn.mockImplementationOnce(async (...args) => {
+			const handle = await realCreate(...args);
+			handle.client.configureAutomation = vi.fn(() => gate.promise);
+			return handle;
+		});
+		const pending = resume(key);
+		await waitUntil(() => clients.length === 2 && vi.mocked(clients[1].configureAutomation).mock.calls.length > 0);
+		expect((await resume(key)).status).toBe(409);
+		gate.reject(new Error("configuration failed"));
+		expect((await pending).status).toBe(500);
+		expect(clients[1].stop).toHaveBeenCalledOnce();
+		expect(pool.list()).toEqual([]);
+		const retry = await resume(key, { cwd: dir });
+		expect(retry.status).toBe(201);
+		const reopened = (await retry.json()) as RuntimeInfoDto;
+		expect(spawn).toHaveBeenLastCalledWith(dir, undefined, setupOptions);
+		expect(clients[2].configureAutomation).toHaveBeenCalledWith({ role: "setup" });
+		expect((await resume(key)).status).toBe(404);
+		// The new file, not the abandoned empty path, is the only valid approval source.
+		const child = vi.spyOn(pool, "startAutomationChild").mockRejectedValue(new Error("offline fixture"));
+		const approval = { type: "automation_approved", draft: { cwd: dir, orchestrator: {}, guard: {} } };
+		clients[2].emit({ ...approval, setupFile: join(dir, "setup-1.jsonl") });
+		expect(child).not.toHaveBeenCalled();
+		clients[2].emit({ ...approval, setupFile: reopened.state.sessionFile });
+		expect(child).toHaveBeenCalledOnce();
+	});
+
+	it("requires a genuine saved transcript and lets a resumed setup launch a fresh run", async () => {
+		const { base, dir, pool, key, file, clients, spawn, resume, setupOptions } = await fixture();
+		const child = vi.spyOn(pool, "startAutomationChild").mockRejectedValue(new Error("offline fixture"));
+		const approval = {
+			type: "automation_approved",
+			setupFile: file,
+			draft: { cwd: dir, orchestrator: {}, guard: {} },
+		};
+		clients[0].emit({ type: "message_start" });
+		clients[0].emit(approval);
+		expect(child).toHaveBeenCalledOnce();
+		// The host closes the launched setup automatically; it stays resumable from its transcript.
+		await waitUntil(() => pool.get(key) === undefined);
+		expect((await resume(key)).status).toBe(409);
+		await writeFile(file, JSON.stringify({ type: "session", id: "someone-else" }));
+		expect((await resume(key)).status).toBe(409);
+		expect(spawn).toHaveBeenCalledTimes(1);
+		const header = {
+			type: "session",
+			version: 3,
+			id: "setup-1",
+			cwd: dir,
+			timestamp: new Date().toISOString(),
+		};
+		await writeFile(file, JSON.stringify(header));
+		expect((await resume(key)).status).toBe(500); // Same header, but no longer contains the conversation.
+		const turn = {
+			type: "message",
+			id: "m1",
+			parentId: null,
+			message: { role: "user", content: "Setup request", timestamp: 1 },
+		};
+		await writeFile(file, `${JSON.stringify(header)}\n${JSON.stringify(turn)}\n`);
+		const reopened = await resume(key);
+		expect(reopened.status).toBe(201);
+		expect(await reopened.json()).toMatchObject({
+			cwd: dir,
+			state: { sessionFile: file, sessionId: "setup-1", messageCount: 1 },
+		});
+		expect(spawn).toHaveBeenLastCalledWith(dir, file, setupOptions);
+		expect(clients[2].configureAutomation).toHaveBeenCalledWith({ role: "setup", resumeSessionId: "setup-1" });
+		// A resumed setup is a new generation. Approving a revised draft there must launch a new
+		// run carrying that revision, not collide with the run the first generation launched.
+		const revised = { ...approval, draft: { cwd: dir, instructions: "Revised terms", orchestrator: {}, guard: {} } };
+		clients[2].emit(revised);
+		await vi.waitFor(async () => expect(child).toHaveBeenCalledTimes(2));
+		const listed = (await (await fetch(`${base}/api/automations`)).json()) as {
+			runs: { id: string; draft: { instructions?: string } }[];
+		};
+		const first = listed.runs.find((run) => run.id === key);
+		const second = listed.runs.find((run) => run.id !== key);
+		expect(listed.runs).toHaveLength(2);
+		expect(first?.draft.instructions).toBeUndefined();
+		expect(second?.draft.instructions).toBe("Revised terms");
+	});
+
+	it("opens a live role through its runtime and its saved transcript once the run ends", async () => {
+		const { base, dir, pool, key, file, clients } = await fixture();
+		const workFile = join(dir, "work.jsonl");
+		await writeFile(
+			workFile,
+			`${JSON.stringify({ type: "session", version: 3, id: "work-1", cwd: dir, timestamp: new Date().toISOString() })}\n${JSON.stringify(
+				{
+					type: "message",
+					id: "m1",
+					parentId: null,
+					message: { role: "user", content: "Go", timestamp: 1 },
+				},
+			)}\n`,
+		);
+		const runtime = {
+			key: "work-runtime",
+			cwd: dir,
+			state: { sessionFile: workFile },
+			backgroundAgents: [],
+			needsAttention: false,
+			createdAt: new Date(0).toISOString(),
+			lastActivity: new Date(0).toISOString(),
+			automationRole: "orchestrator",
+		} as unknown as RuntimeInfoDto;
+		const work = vi.fn(() => new Promise<never>(() => {}));
+		vi.spyOn(pool, "startAutomationChild")
+			.mockResolvedValueOnce({ file: workFile, describe: async () => runtime, turn: work, close: async () => {} })
+			.mockResolvedValueOnce({
+				file: join(dir, "guard.jsonl"),
+				describe: async () => undefined,
+				turn: async () => ({}),
+				close: async () => {},
+			});
+		clients[0].emit({
+			type: "automation_approved",
+			setupFile: file,
+			draft: { name: "Job", cwd: dir, instructions: "Go", orchestrator: {}, guard: {} },
+		});
+		await vi.waitFor(() => expect(work).toHaveBeenCalledOnce());
+		const transcript = `${base}/api/automations/${key}/transcripts/work`;
+		expect(await (await fetch(transcript)).json()).toEqual({ running: true, runtime });
+		expect((await fetch(`${base}/api/automations/${key}/stop`, { method: "POST" })).status).toBe(200);
+		expect(await (await fetch(transcript)).json()).toMatchObject({
+			running: false,
+			messages: [expect.objectContaining({ role: "user", content: "Go" })],
+		});
+	});
+
+	it("confirms Stop when saving the final report fails and preserves the last accepted findings", async () => {
+		const { base, dir, pool, key, file, clients } = await fixture();
+		const close = vi.fn(async () => {});
+		const pending = Promise.withResolvers<import("@dreb/coding-agent/rpc").AutomationTurnResult>();
+		const work = vi.fn().mockResolvedValueOnce({ text: "I wrote the index." }).mockReturnValue(pending.promise);
+		const describeChild = vi.fn(async () => {
+			throw new Error("This fixture does not describe live children");
+		});
+		const child = vi
+			.spyOn(pool, "startAutomationChild")
+			.mockResolvedValueOnce({
+				file: join(dir, "work.jsonl"),
+				describe: describeChild,
+				turn: work,
+				close,
+			})
+			.mockResolvedValueOnce({
+				file: join(dir, "guard.jsonl"),
+				describe: describeChild,
+				turn: async () => ({ decision: { action: "continue", report: "Verify the index." } }),
+				close: async () => {},
+			});
+		clients[0].emit({
+			type: "automation_approved",
+			setupFile: file,
+			draft: { name: "Job", cwd: dir, instructions: "Go", orchestrator: {}, guard: {} },
+		});
+		await vi.waitFor(() => expect(work).toHaveBeenCalledTimes(2));
+		const save = vi
+			.spyOn(AutomationRuns.prototype as unknown as { save(): void }, "save")
+			.mockImplementationOnce(() => {
+				throw new Error("No space left");
+			});
+		try {
+			const result = await fetch(`${base}/api/automations/${key}/stop`, { method: "POST" });
+			expect(result.status).toBe(200);
+			expect(await result.json()).toMatchObject({ ok: true, warning: expect.stringContaining("Work stopped") });
+			expect(save).toHaveBeenCalledOnce();
+		} finally {
+			save.mockRestore();
+			pending.resolve({ text: "Too late" });
+		}
+		const inventory = (await (await fetch(`${base}/api/automations`)).json()) as {
+			runs: AutomationRun[];
+			saveIssue?: string;
+		};
+		expect(inventory.runs[0]).toMatchObject({
+			status: "stopped",
+			report: expect.stringContaining("Verify the index."),
+		});
+		expect(inventory.runs[0].report).toContain("Stopped by user.");
+		// The same failure is visible to anyone who opens Automate, not only to this Stop response.
+		expect(inventory.saveIssue).toContain("out of date after a restart");
+		expect(close).toHaveBeenCalledOnce();
+		expect(child).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([false, true])(
+		"deletes a finished setup row with every role transcript, and only that automation (agent directory through a symlink: %s)",
+		async (linked) => {
+			const dir = await createTempProject();
+			let root = dir;
+			if (linked) {
+				await mkdir(join(dir, "real"));
+				await symlink(join(dir, "real"), join(dir, "link"));
+				root = join(dir, "link");
+			}
+			const deleteSession = vi.fn(async (path: string) => {
+				await rm(path);
+				return { method: "trash" };
+			});
+			const { base, pool, clients } = await startServer({
+				automationSessionDir: join(root, "automation-sessions"),
+				deleteSession,
+			});
+			const create = pool.create.bind(pool);
+			vi.spyOn(pool, "create").mockImplementation(async (cwd, path, automation) => {
+				const handle = await create(cwd, path, automation);
+				// Like the real child, a new setup saves its transcript in the session directory it was given.
+				const sessionDir = automation?.sessionDir;
+				if (!sessionDir) throw new Error("Setup started without a session directory");
+				const sessionId = `setup-${clients.length}`;
+				const sessionFile = join(sessionDir, `${sessionId}.jsonl`);
+				await mkdir(sessionDir, { recursive: true });
+				await writeFile(
+					sessionFile,
+					`${JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: dir, timestamp: new Date().toISOString() })}\n`,
+				);
+				vi.mocked(handle.client.getState).mockResolvedValue({
+					...(await handle.client.getState()),
+					sessionId,
+					sessionFile,
+					messageCount: 0,
+				});
+				handle.client.configureAutomation = vi.fn(async () => {});
+				return handle;
+			});
+			const setups: string[] = [];
+			for (let i = 0; i < 3; i++) {
+				const created = await createAutomationSetup(base, dir);
+				expect(created.status).toBe(201);
+				setups.push(((await created.json()) as RuntimeInfoDto).state.sessionFile!);
+			}
+			const work = Promise.withResolvers<void>();
+			const roleFiles: string[] = [];
+			vi.spyOn(pool, "startAutomationChild").mockImplementation(async (_cwd, role) => {
+				const file = join(dir, `${role}-${roleFiles.length}.jsonl`);
+				roleFiles.push(file);
+				await writeFile(file, "{}\n");
+				return {
+					file,
+					describe: async () => undefined,
+					turn: async () => {
+						if (role === "guard") return { decision: { action: "stop", report: "All done" } };
+						await work.promise;
+						return { text: "Done" };
+					},
+					close: async () => {},
+				};
+			});
+			for (const [index, setupFile] of setups.entries()) {
+				clients[index].emit({
+					type: "automation_approved",
+					setupFile,
+					draft: { name: `Job ${index}`, cwd: dir, instructions: "Go", orchestrator: {}, guard: {} },
+				});
+			}
+			const listRuns = async () =>
+				((await (await fetch(`${base}/api/automations`)).json()) as { runs: AutomationRun[] }).runs;
+			const runOf = (runs: AutomationRun[], setupFile: string) => runs.find((run) => run.setupFile === setupFile)!;
+			// Each run is in its first work turn, with its first Guard started and waiting for review.
+			await vi.waitFor(() => expect(roleFiles).toHaveLength(6));
+			const remove = (path: string) =>
+				fetch(`${base}/api/sessions`, {
+					method: "DELETE",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ path }),
+				});
+			expect((await remove(setups[0])).status).toBe(409);
+			expect(deleteSession).not.toHaveBeenCalled();
+
+			// The owner stops one run before any review, then the others finish.
+			const early = runOf(await listRuns(), setups[2]);
+			expect((await fetch(`${base}/api/automations/${early.id}/stop`, { method: "POST" })).status).toBe(200);
+			work.resolve();
+			await vi.waitFor(async () =>
+				expect((await listRuns()).map((run) => run.status)).toEqual(["stopped", "stopped", "stopped"]),
+			);
+			const finished = await listRuns();
+			const [deleted, kept, stopped] = setups.map((setupFile) => runOf(finished, setupFile));
+			expect(deleted.guardFiles).toHaveLength(1);
+			expect(stopped.guardFiles).toEqual([]);
+			expect((await remove(setups[0])).status).toBe(200);
+			// Role transcripts, then the run record, then the setup chat itself.
+			expect(deleteSession.mock.calls.map(([path]) => path)).toEqual([
+				deleted.workFile,
+				...deleted.guardFiles,
+				setups[0],
+			]);
+			// The stopped run's Guard never reviewed, and its transcript goes with the run too.
+			deleteSession.mockClear();
+			expect((await remove(setups[2])).status).toBe(200);
+			const stoppedFiles = deleteSession.mock.calls.map(([path]) => path);
+			expect(stoppedFiles).toEqual([stopped.workFile, expect.stringContaining("guard-"), setups[2]]);
+			expect(await listRuns()).toEqual([kept]);
+			expect((await fetch(`${base}/api/automations/${deleted.id}/transcripts/work`)).status).toBe(404);
+			const remaining = roleFiles.filter((file) => existsSync(file));
+			expect(remaining.sort()).toEqual([kept.workFile!, ...kept.guardFiles].sort());
+			await expect(readFile(setups[1])).resolves.toBeDefined();
+			// Relaunch was removed: run history never starts work by itself.
+			expect((await fetch(`${base}/api/automations/${kept.id}/relaunch`, { method: "POST" })).status).toBe(404);
+		},
+	);
+
+	it("waits for a Guard that was still starting at Stop, then deletes its transcript with the setup", async () => {
+		const dir = await createTempProject();
+		const deleteSession = vi.fn(async (path: string) => {
+			await rm(path);
+			return { method: "trash" };
+		});
+		const { base, pool, clients } = await startServer({
+			automationSessionDir: join(dir, "automation-sessions"),
+			deleteSession,
+		});
+		const create = pool.create.bind(pool);
+		vi.spyOn(pool, "create").mockImplementation(async (cwd, path, automation) => {
+			const handle = await create(cwd, path, automation);
+			const sessionDir = automation?.sessionDir;
+			if (!sessionDir) throw new Error("Setup started without a session directory");
+			const sessionFile = join(sessionDir, "setup.jsonl");
+			await mkdir(sessionDir, { recursive: true });
+			await writeFile(
+				sessionFile,
+				`${JSON.stringify({ type: "session", version: 3, id: "setup", cwd: dir, timestamp: new Date().toISOString() })}\n`,
+			);
+			vi.mocked(handle.client.getState).mockResolvedValue({
+				...(await handle.client.getState()),
+				sessionId: "setup",
+				sessionFile,
+				messageCount: 0,
+			});
+			handle.client.configureAutomation = vi.fn(async () => {});
+			return handle;
+		});
+		const created = await createAutomationSetup(base, dir);
+		expect(created.status).toBe(201);
+		const setupFile = ((await created.json()) as RuntimeInfoDto).state.sessionFile!;
+		const workFile = join(dir, "orchestrator.jsonl");
+		const guardFile = join(dir, "guard.jsonl");
+		const guardStarting = Promise.withResolvers<void>();
+		const turns = vi.fn(async () => ({}));
+		vi.spyOn(pool, "startAutomationChild").mockImplementation(async (_cwd, role) => {
+			const file = role === "orchestrator" ? workFile : guardFile;
+			// Like a real role, configuration saves the transcript before the start finishes.
+			await writeFile(file, "{}\n");
+			if (role === "guard") await guardStarting.promise;
+			return { file, describe: async () => undefined, turn: turns, close: async () => {} };
+		});
+		clients[0].emit({
+			type: "automation_approved",
+			setupFile,
+			draft: { name: "Job", cwd: dir, instructions: "Go", orchestrator: {}, guard: {} },
+		});
+		await vi.waitFor(() => expect(existsSync(guardFile)).toBe(true));
+		const [run] = ((await (await fetch(`${base}/api/automations`)).json()) as { runs: AutomationRun[] }).runs;
+		expect((await fetch(`${base}/api/automations/${run.id}/stop`, { method: "POST" })).status).toBe(200);
+
+		// Delete right away, while the first Guard is still starting.
+		let deleted = false;
+		const deletion = fetch(`${base}/api/sessions`, {
+			method: "DELETE",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ path: setupFile }),
+		}).then((res) => {
+			deleted = true;
+			return res;
+		});
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(deleted).toBe(false);
+		expect(deleteSession).not.toHaveBeenCalled();
+
+		guardStarting.resolve();
+		expect((await deletion).status).toBe(200);
+		expect(deleteSession.mock.calls.map(([path]) => path)).toEqual([workFile, guardFile, setupFile]);
+		expect(((await (await fetch(`${base}/api/automations`)).json()) as { runs: AutomationRun[] }).runs).toEqual([]);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect([workFile, guardFile, setupFile].filter((file) => existsSync(file))).toEqual([]);
+		// Stop came first, so neither role ever got a turn.
+		expect(turns).not.toHaveBeenCalled();
+	});
+});
 
 describe("dashboard server — auth middleware", () => {
 	it("allows loopback requests with a loopback Host", async () => {

@@ -387,9 +387,9 @@ export function SettingsScreen(props: {
 			setSaved(true);
 			setTimeout(() => setSaved(false), 2000);
 		} catch (err) {
-			// RPC validation errors surface verbatim — no silent retry.
-			setError(err instanceof Error ? err.message : String(err));
+			// Refetch clears the shared error signal. Restore the save error after rollback.
 			await refetch();
+			setError(err instanceof Error ? err.message : String(err));
 		}
 	}
 

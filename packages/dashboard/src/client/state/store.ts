@@ -28,6 +28,7 @@ import {
 	extensionUiRequestFromEvent,
 	messagesToEntries,
 	resolveUiRequest as resolveReducerUiRequest,
+	type SessionRuntime,
 	type SessionViewState,
 	syncCompactionStatusEntry,
 	type Toast,
@@ -36,7 +37,9 @@ import {
 
 export type Route =
 	| { screen: "fleet" }
-	| { screen: "session"; key: string }
+	| { screen: "automate" }
+	| { screen: "automation"; runId: string; ref: string }
+	| { screen: "session"; key: string; automationSetup?: boolean }
 	| { screen: "subagent"; key: string; agentId: string }
 	| { screen: "files"; path?: string }
 	| { screen: "memories" }
@@ -50,6 +53,22 @@ function parseHash(): Route {
 	if (head === "session" && rest[0]) {
 		if (rest[1] === "subagent" && rest[2]) return { screen: "subagent", key: rest[0], agentId: rest[2] };
 		return { screen: "session", key: rest[0] };
+	}
+	if (head === "automate") {
+		if (rest[0] === "setup" && rest[1]) return { screen: "session", key: rest[1], automationSetup: true };
+		return { screen: "automate" };
+	}
+	if (
+		head === "automation" &&
+		rest.length === 2 &&
+		rest[0] &&
+		/^(setup|work|guard-\d+|report|decisions)$/.test(rest[1])
+	) {
+		try {
+			return { screen: "automation", runId: decodeURIComponent(rest[0]), ref: rest[1] };
+		} catch {
+			return { screen: "automate" };
+		}
 	}
 	if (head === "files") return { screen: "files", path: rest.length ? decodeURIComponent(rest.join("/")) : undefined };
 	if (head === "memories") return { screen: "memories" };
@@ -72,8 +91,12 @@ export function routeToHash(route: Route): string {
 	switch (route.screen) {
 		case "fleet":
 			return "#/";
+		case "automate":
+			return "#/automate";
+		case "automation":
+			return `#/automation/${encodeURIComponent(route.runId)}/${encodeURIComponent(route.ref)}`;
 		case "session":
-			return `#/session/${route.key}`;
+			return route.automationSetup ? `#/automate/setup/${route.key}` : `#/session/${route.key}`;
 		case "subagent":
 			return `#/session/${route.key}/subagent/${route.agentId}`;
 		case "files":
@@ -164,6 +187,14 @@ function restoreSnapshotOutcomeState(session: SessionViewState, messages: any[],
 	);
 }
 
+export function findSessionRuntime(
+	key: string,
+	sessions: Record<string, SessionViewState>,
+	fleet: FleetDto,
+): SessionRuntime | undefined {
+	return sessions[key]?.automationRuntime ?? fleet.runtimes.find((runtime) => runtime.key === key);
+}
+
 export function createAppStore() {
 	// sessions: reactive source of truth; reducer mutations are applied through
 	// Solid's produce so text deltas touch only the mutated leaf.
@@ -242,9 +273,11 @@ export function createAppStore() {
 
 	window.addEventListener("hashchange", syncRouteFromHash);
 
-	function navigate(next: Route): void {
+	/** `replace` swaps the current history entry, so Back skips a route that only redirects. */
+	function navigate(next: Route, options?: { replace?: boolean }): void {
 		releaseClosedRoute(route(), next);
-		window.location.hash = routeToHash(next);
+		if (options?.replace) window.location.replace(routeToHash(next));
+		else window.location.hash = routeToHash(next);
 	}
 
 	function currentRevision(key: string): number {
@@ -561,7 +594,30 @@ export function createAppStore() {
 		);
 	}
 
-	function retainClosedSession(key: string, runtime?: RuntimeInfoDto): void {
+	function sessionRuntime(key: string): SessionRuntime | undefined {
+		return findSessionRuntime(key, sessions, fleet());
+	}
+
+	/** Automation runtimes are not Fleet members; their Session keeps the runtime metadata instead. */
+	function rememberAutomationRuntime({ key, cwd, state, settingsRevision, automationRole }: SessionRuntime): void {
+		mutateSession(key, (session) => {
+			session.automationRuntime = { key, cwd, state, settingsRevision, ...(automationRole && { automationRole }) };
+		});
+	}
+
+	function restoreAutomationRuntime(runtime: SessionRuntime | undefined): void {
+		if (!runtime) return;
+		const previous = sessions[runtime.key]?.automationRuntime;
+		// A delayed hydrate must not revert a model or thinking change the host already confirmed.
+		if (previous && (previous.settingsRevision ?? 0) > (runtime.settingsRevision ?? 0)) return;
+		rememberAutomationRuntime(runtime);
+	}
+
+	function hydratedAutomationRuntime(snapshot: ActiveRuntimeSnapshotDto): SessionRuntime | undefined {
+		return snapshot.automationRuntime && { key: snapshot.key, state: snapshot.state, ...snapshot.automationRuntime };
+	}
+
+	function retainClosedSession(key: string, runtime?: SessionRuntime): void {
 		clearHydrationTransaction(key);
 		bumpHydrationGeneration(key);
 		const runtimeSessionFile = runtime?.state.sessionFile;
@@ -570,7 +626,12 @@ export function createAppStore() {
 			: undefined;
 		mutateSession(key, (session) => {
 			const previous = session.closed;
+			const automationRole = session.automationRuntime?.automationRole ?? previous?.automationRole;
+			const isSetup = (!!session.automationRuntime && !automationRole) || previous?.automationSetup;
+			delete session.automationRuntime;
 			session.closed = {
+				...(isSetup ? { automationSetup: true } : {}),
+				...(automationRole && { automationRole }),
 				...(runtime?.cwd || previous?.cwd ? { cwd: previous?.cwd ?? runtime?.cwd } : {}),
 				...(historicalCwd || previous?.historicalCwd
 					? { historicalCwd: previous?.historicalCwd ?? historicalCwd }
@@ -597,8 +658,8 @@ export function createAppStore() {
 	}
 
 	/** Apply the same idempotent local transition for SSE and directly confirmed stops. */
-	function removeRuntime(key: string, capturedRuntime?: RuntimeInfoDto, refreshInventory = true): Promise<void> {
-		const runtime = capturedRuntime ?? fleet().runtimes.find((candidate) => candidate.key === key);
+	function removeRuntime(key: string, capturedRuntime?: SessionRuntime, refreshInventory = true): Promise<void> {
+		const runtime = capturedRuntime ?? sessionRuntime(key);
 		const alreadyRemoved = removedRuntimeKeys.has(key);
 		removedRuntimeKeys.add(key);
 		pendingRuntimeSettings.delete(key);
@@ -621,7 +682,7 @@ export function createAppStore() {
 	}
 
 	async function stopRuntime(key: string): Promise<void> {
-		const capturedRuntime = fleet().runtimes.find((runtime) => runtime.key === key);
+		const capturedRuntime = sessionRuntime(key);
 		try {
 			await api.stopRuntime(key);
 		} catch (error) {
@@ -666,7 +727,9 @@ export function createAppStore() {
 		});
 		let runtime: RuntimeInfoDto;
 		try {
-			runtime = await api.createRuntime(cwd, { sessionPath: sessionFile });
+			runtime = closed.automationSetup
+				? await api.resumeAutomationSetup(key, cwd)
+				: await api.createRuntime(cwd, { sessionPath: sessionFile });
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			if (!sessions[key]?.closed) return;
@@ -676,6 +739,11 @@ export function createAppStore() {
 				session.closed.resumeError = message;
 				session.closed.bannerDismissed = false;
 			});
+			return;
+		}
+		if (closed.automationSetup) {
+			rememberAutomationRuntime(runtime);
+			navigate({ screen: "session", key: runtime.key, automationSetup: true });
 			return;
 		}
 		upsertRuntime(runtime);
@@ -778,6 +846,22 @@ export function createAppStore() {
 		}));
 	}
 
+	/** Setup and ordinary Session controls apply exactly the state returned by the same RPC mutation. */
+	function applyConfirmedSettings(key: string, patch: Partial<SessionStateDto>, revision: number): void {
+		const setup = sessions[key]?.automationRuntime;
+		if (setup) {
+			if ((setup.settingsRevision ?? 0) < revision)
+				rememberAutomationRuntime({ ...setup, state: { ...setup.state, ...patch }, settingsRevision: revision });
+			return;
+		}
+		mutateFleet((current) => ({
+			...current,
+			runtimes: current.runtimes.map((candidate) =>
+				candidate.key === key ? { ...candidate, state: { ...candidate.state, ...patch } } : candidate,
+			),
+		}));
+	}
+
 	/** Patch model and model-aware thinking state until a snapshot reaches this confirmed mutation's revision. */
 	function setRuntimeModel(
 		key: string,
@@ -812,22 +896,8 @@ export function createAppStore() {
 			pendingRuntimeSettings.set(key, pending);
 		}
 		if ((runtime?.settingsRevision ?? 0) >= result.settingsRevision) return;
-		mutateFleet((current) => ({
-			...current,
-			runtimes: current.runtimes.map((candidate) =>
-				candidate.key === key
-					? {
-							...candidate,
-							state: {
-								...candidate.state,
-								model: result.model,
-								thinkingLevel: result.thinkingLevel,
-								availableThinkingLevels: [...result.availableThinkingLevels],
-							},
-						}
-					: candidate,
-			),
-		}));
+		const { settingsRevision, ...patch } = result;
+		applyConfirmedSettings(key, patch, settingsRevision);
 	}
 
 	/** Patch thinking state until a snapshot reaches this confirmed mutation's revision. */
@@ -846,12 +916,7 @@ export function createAppStore() {
 			pendingRuntimeSettings.set(key, pending);
 		}
 		if ((runtime?.settingsRevision ?? 0) >= settingsRevision) return;
-		mutateFleet((current) => ({
-			...current,
-			runtimes: current.runtimes.map((candidate) =>
-				candidate.key === key ? { ...candidate, state: { ...candidate.state, thinkingLevel } } : candidate,
-			),
-		}));
+		applyConfirmedSettings(key, { thinkingLevel }, settingsRevision);
 	}
 
 	function mergeRuntimeStats(
@@ -1083,13 +1148,12 @@ export function createAppStore() {
 		const barrierSeq = pending.barrierSeq;
 		authoritativeBarrierSeq = barrierSeq;
 		const activeRouteKey = routedSessionKey();
-		const previousRuntime = activeRouteKey
-			? fleet().runtimes.find((runtime) => runtime.key === activeRouteKey)
-			: undefined;
+		const previousRuntime = activeRouteKey ? sessionRuntime(activeRouteKey) : undefined;
 		replaceFleet(snapshot.fleet);
 		setFleetError(undefined);
 		if (snapshot.active) {
 			hydrateSnapshot(snapshot.active);
+			restoreAutomationRuntime(hydratedAutomationRuntime(snapshot.active));
 		} else if (activeRouteKey) {
 			// The authoritative resync Fleet already includes disk inventory and
 			// replaceFleet schedules any membership refresh it needs.
@@ -1361,6 +1425,7 @@ export function createAppStore() {
 			// fork or rewind. Preserve card-only enrichment on the surrounding card.
 			// Skip if a newer fleet_snapshot mutated the card while the HTTP request
 			// was in flight — the live snapshot must win.
+			restoreAutomationRuntime(hydratedAutomationRuntime(snapshot));
 			setHydratedRuntimeState(key, snapshot.state, generationAtHydrate, snapshot.barrierSeq);
 			for (const envelope of [...pending.queued].sort((a, b) => a.seq - b.seq)) {
 				if (envelope.seq > snapshot.barrierSeq) applyEnvelope(envelope);
@@ -1378,8 +1443,22 @@ export function createAppStore() {
 	 */
 	async function hydrateSubagent(key: string, agentId: string, signal?: AbortSignal): Promise<void> {
 		const hydrationGuard = captureHydrationGuard(key);
-		const { agent, messages } = await api.subagentMessages(key, agentId, signal);
-		if (signal?.aborted || !hydrationGuardMatches(key, hydrationGuard)) return;
+		// Automation roles are not Fleet members. After a reload or from a shared link, learn the
+		// parent's role from its runtime too, so an Orchestrator's or Guard's subagents stay
+		// read-only even when the subagent has not written its log yet.
+		const [parent, transcript] = await Promise.allSettled([
+			sessionRuntime(key) ? undefined : api.runtime(key, signal),
+			api.subagentMessages(key, agentId, signal),
+		]);
+		if (signal?.aborted || !hydrationIdentityMatches(key, hydrationGuard)) return;
+		// Live events during the requests make the transcript stale, not the parent's role. Decide
+		// freshness first: restoring the role is itself a session mutation and bumps the revision.
+		const transcriptFresh = hydrationGuardMatches(key, hydrationGuard);
+		if (parent.status === "fulfilled" && parent.value?.automationRole) restoreAutomationRuntime(parent.value);
+		if (parent.status === "rejected") throw parent.reason;
+		if (!transcriptFresh) return;
+		if (transcript.status === "rejected") throw transcript.reason;
+		const { agent, messages } = transcript.value;
 		mutateSession(key, (session) => {
 			session.backgroundAgents[agentId] = agent;
 			let sub = session.subagents[agentId];
@@ -1412,6 +1491,7 @@ export function createAppStore() {
 		dismissClosedBanner,
 		dismissStatusBanner,
 		upsertRuntime,
+		rememberAutomationRuntime,
 		setRuntimeModel,
 		setRuntimeThinkingLevel,
 		resyncing,

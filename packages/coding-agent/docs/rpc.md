@@ -110,6 +110,127 @@ Response:
 
 The `images` field is optional. Each image uses `ImageContent` format: `{"type": "image", "data": "base64-encoded-data", "mimeType": "image/png"}`.
 
+#### automation_turn
+
+Run one turn on an `orchestrator` or `guard` session after
+[`configure_automation`](#configure_automation) succeeds. Unlike `prompt`, this
+command replies **after** the turn settles, including automatic retry,
+compaction, and background work started by approved tools. Events still
+stream. An `agent_end` event does not mean the work is settled. For example,
+the parent turn limit can pause an orchestrator while a subagent is still
+running. Wait for the matching response before starting the review or the next
+work turn.
+
+```json
+{"id":"turn-1","type":"automation_turn","message":"Summarize the changes."}
+```
+
+```json
+{"id":"turn-1","type":"response","command":"automation_turn","success":true,"data":{"text":"The changes are ready for review."}}
+```
+
+The initial message is sent without prompt-template or skill expansion. Set
+`"feedback": true` for the next turn of the **same orchestrator session**. Its
+message is a user-role message labeled **Instructions from the Guard**. It is
+not a human reply. An empty or tool-only turn can return `data: {}`. A turn
+error is reported as `data.error` alongside any available `data.text`. A
+rejected command (such as overlapping turns) returns `success: false`.
+
+An orchestrator or guard never waits for a person. In these sessions,
+`ask_user` and every extension dialog (`select`, `confirm`, `input`, `editor`,
+`custom`) resolve at once with no answer: `ask_user` reports that the questions
+closed without an answer, `confirm` returns `false`, and the others return
+nothing. No `extension_ui_request` is sent for them, and the agent loop stops
+before its next model request. Display-only calls such as `notify` and
+`setStatus` still reach the host. The turn still waits for running background
+work. `data.inputRequests` lists each unanswered dialog in order, for example
+`{"method":"ask","questions":[{"question":"Keep the cache?","options":["Yes","No"]}]}`
+or `{"method":"confirm","title":"Ship?","message":"Ship it now?"}`. Pass the
+orchestrator's requests to the next Guard review as evidence; the Guard's
+feedback answers them.
+
+Start each orchestrator or guard process with `--automation-role orchestrator`
+or `--automation-role guard`. The rule above then also covers dialogs that an
+extension opens while the session starts (`session_start`), before
+`configure_automation` arrives. Those dialogs are reported in the first turn's
+`data.inputRequests`. A process started with `--automation-role` can only be
+configured as that role.
+
+Start a fresh Guard session for each review. Supply the saved **Approved
+agreement**, review time, and prior decisions, with a separate evidence section
+for the work outcome, error, text, and transcript reference. The only authority
+is `data.decision`, returned when the Guard calls `stop_automation(report)`
+or `continue_automation(feedback)`. Its shape is `{"action":"stop","report":"…"}`
+or `{"action":"continue","report":"…"}` (the latter carries feedback).
+Never infer a decision from `data.text`. If there is no decision, keep the
+review open. Dashboard surfaces the blockage and retries the same Guard session
+with backoff. Set `"nudge": true` on a Guard turn to add the reminder to that
+turn's system prompt. Pass the original review message again as a fallback if
+no user message reached the session on the first attempt.
+
+`await client.automationTurn(message, feedback?, nudge?)` returns the settled
+result. It has no client-side timeout and rejects if the RPC process exits.
+
+If the Guard's RPC process exits, reopen its recorded session, configure it
+again, and retry with the system nudge. If the Orchestrator's process exits,
+pass that error to the next review instead of replaying the turn. Reopen the
+same Orchestrator session only after the Guard explicitly authorizes more work.
+
+#### configure_automation
+
+Configure each role in a separate RPC session before its first prompt. Start
+setup in the selected project directory. Send `configure_automation` once on
+a fresh, idle session (`await client.configureAutomation(options)`). A fresh
+session has no conversation yet. Startup context is allowed: resource warnings
+(for example, a skill without a description) and messages that extensions add
+in `session_start` reach the model with the first prompt, as in any session. Setup
+retains that project's normal settings, context, extensions, and tools, plus
+setup instructions and the setup-only `automation_options` and
+`propose_automation` tools:
+
+```json
+{"id":"setup-1","type":"configure_automation","options":{"role":"setup"}}
+```
+
+To reopen a saved session for any role, load its transcript and pass its
+recorded ID as `options.resumeSessionId` with the same role. The session must
+be idle and the ID must match the loaded session. For the Orchestrator or
+Guard, pass the original approved model and tools again. Successful
+configuration saves the session identity even before its first prompt.
+
+Use ordinary [`prompt`](#prompt) turns for setup. `automation_options` returns
+the available `tools` for each role and a shared `defaultTools` list to choose
+from when drafting. `suggest_next` stays available but is not a default for
+either role. The inline proposal shows the job and both exact tool lists.
+Submitting revision text sends it back to setup for a new draft. An empty
+answer ends the turn without asking the model to guess. Only setup can emit
+`automation_approved`: submitting **Approve** alone on the current draft emits
+`{"type":"automation_approved","draft":...,"setupFile":...}`. The draft contains
+`name` (a short job title), `instructions`, `cwd`, `orchestrator`, and `guard`;
+`setupFile` identifies the setup transcript. Revision text, dismissal, and
+chat text do not emit this event.
+
+Start both work and review sessions in the approved `cwd` so their tools come
+from that project's normal registry. Copy each role's exact `provider`,
+`model`, and `tools` from the approved draft into `options` alongside `role`.
+Each role gets its exact approved project tools. Guard also gets the two
+built-in decision tools; they are not part of the approved grant. Either role can use any normal tool
+available in that project, including `bash`, `subagent`, and project extension
+tools, if the user selected it. For example, if the guard's approved list is
+`read` and `bash`:
+
+```json
+{"id":"guard-1","type":"configure_automation","options":{"role":"guard","provider":"anthropic","model":"claude-opus-5-5","tools":["read","bash"]}}
+```
+
+Wait for a `success: true` response. Unavailable models, missing credentials,
+and invalid tool selections return `success: false` with an error.
+`client.configureAutomation(options)` rejects on failure. The host must surface
+the error before sending work, without dropping or substituting tools. Once
+configured, use [`automation_turn`](#automation_turn) for work or review. See
+[Automate](dashboard.md#automate) for approval and the host-controlled review
+loop.
+
 #### steer
 
 Queue a steering message while the agent is running. It is delivered after the current assistant turn finishes executing its tool calls, before the next LLM call. Skill commands and prompt templates are expanded. Extension commands are not allowed (use `prompt` instead).

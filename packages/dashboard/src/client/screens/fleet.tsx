@@ -5,10 +5,10 @@
  * Screen-local name/path search and live-only attention filtering. "+ new session" modal.
  */
 
-import { createMemo, createSignal, For, type JSX, Show } from "solid-js";
-import type { RuntimeInfoDto, SessionInfoDto } from "../../shared/protocol.js";
+import { createMemo, createSignal, For, type JSX, mergeProps, Show } from "solid-js";
+import type { FleetDto, RuntimeInfoDto, SessionInfoDto } from "../../shared/protocol.js";
 import { api } from "../api.js";
-import { Modal, relativeTime, Topbar } from "../components/common.js";
+import { FleetCard, Modal, relativeTime, Topbar } from "../components/common.js";
 import { FleetSortHeader, FleetSortReset, fleetColumnSort } from "../components/fleet-sort-headers.js";
 import { RenameSessionModal } from "../components/rename-session-modal.js";
 import { ResumeSessionModal, runtimeProjectChoices } from "../components/resume-session-modal.js";
@@ -33,6 +33,23 @@ import type { AppStore } from "../state/store.js";
 
 export { fleetGroupKey } from "../state/fleet-sorting.js";
 
+export interface FleetInventory {
+	state(): FleetDto;
+	/** Called after a successful mutation; the caller owns initial loading and polling. */
+	refresh(): Promise<void>;
+	error(): string | undefined;
+	banner?: JSX.Element;
+	path(runtime: RuntimeInfoDto): string | undefined;
+	canOpenSaved(session: SessionInfoDto): boolean;
+	openSaved(session: SessionInfoDto): void;
+	open(runtime: RuntimeInfoDto): void;
+	stop(runtime: RuntimeInfoDto): Promise<void>;
+	liveDetails?(runtime: RuntimeInfoDto): JSX.Element;
+	savedDetails?(session: SessionInfoDto): JSX.Element;
+	/** What else the delete confirmation removes along with this saved session. */
+	deleteNote?(session: SessionInfoDto): string | undefined;
+}
+
 const SORT_HELP: Record<FleetSortKey, string> = {
 	default:
 		"Live cards keep a stable project/start order; past sessions are newest first. Session sidebars always stay stable.",
@@ -55,38 +72,79 @@ function SessionTime(props: { value: string; label: string }): JSX.Element {
 	);
 }
 
-function SessionCard(props: { store: AppStore; runtime: RuntimeInfoDto }): JSX.Element {
+function errorMessage(err: unknown): string {
+	return err instanceof Error ? err.message : String(err);
+}
+
+function SessionCard(props: {
+	store: AppStore;
+	runtime: RuntimeInfoDto;
+	saved?: SessionInfoDto;
+	inventory?: FleetInventory;
+	refreshAfterMutation: () => Promise<void>;
+}): JSX.Element {
 	const status = () => sessionCardStatus(props.store, props.runtime);
+	const [stopping, setStopping] = createSignal(false);
+	const [error, setError] = createSignal<string>();
+
+	function open(): void {
+		if (!props.inventory) {
+			props.store.navigate({ screen: "session", key: props.runtime.key });
+			return;
+		}
+		setError(undefined);
+		try {
+			props.inventory.open(props.runtime);
+		} catch (err) {
+			setError(`Failed to open session: ${errorMessage(err)}`);
+		}
+	}
+
+	async function stop(): Promise<void> {
+		if (!props.inventory) {
+			await api.stopRuntime(props.runtime.key);
+			await props.store.removeRuntime(props.runtime.key);
+			return;
+		}
+		if (stopping()) return;
+		setStopping(true);
+		setError(undefined);
+		try {
+			await props.inventory.stop(props.runtime);
+			await props.refreshAfterMutation();
+		} catch (err) {
+			setError(`Failed to stop runtime: ${errorMessage(err)}`);
+		} finally {
+			setStopping(false);
+		}
+	}
+
 	return (
-		<article class="session-card" classList={{ attention: status() === "attention", error: status() === "error" }}>
-			<SessionCardSummary store={props.store} runtime={props.runtime} />
+		<FleetCard status={status()}>
+			<SessionCardSummary store={props.store} runtime={props.runtime} saved={props.saved} />
+			{props.inventory?.liveDetails?.(props.runtime)}
 			<div class="session-actions">
-				<button
-					type="button"
-					class="btn btn-small btn-primary"
-					onClick={() => props.store.navigate({ screen: "session", key: props.runtime.key })}
-				>
+				<button type="button" class="btn btn-small btn-primary" onClick={open}>
 					open
 				</button>
-				<button
-					type="button"
-					class="btn btn-small btn-danger"
-					onClick={async () => {
-						await api.stopRuntime(props.runtime.key);
-						await props.store.removeRuntime(props.runtime.key);
-					}}
-				>
+				<button type="button" class="btn btn-small btn-danger" disabled={stopping()} onClick={stop}>
 					stop runtime
 				</button>
 			</div>
-		</article>
+			<Show when={error()}>
+				<p class="pair-error" role="alert">
+					{error()}
+				</p>
+			</Show>
+		</FleetCard>
 	);
 }
 
 function NewSessionModal(props: {
-	store: AppStore;
+	automation: boolean;
 	initialCwd?: string;
 	recentProjects: string[];
+	onCreate: (cwd: string, firstPrompt?: string) => Promise<void>;
 	onClose: () => void;
 }): JSX.Element {
 	const [cwd, setCwd] = createSignal(props.initialCwd ?? "");
@@ -95,33 +153,34 @@ function NewSessionModal(props: {
 	const [busy, setBusy] = createSignal(false);
 
 	async function create() {
+		if (busy() || !cwd()) return;
 		setBusy(true);
 		setError(undefined);
 		try {
-			const runtime = await api.createRuntime(cwd(), {
-				firstPrompt: firstPrompt() || undefined,
-			});
-			props.store.upsertRuntime(runtime);
-			await props.store.refreshDiskSessions();
+			await props.onCreate(cwd(), firstPrompt() || undefined);
 			props.onClose();
 		} catch (err) {
-			setError(err instanceof Error ? err.message : String(err));
+			setError(errorMessage(err));
 		} finally {
 			setBusy(false);
 		}
 	}
 
+	const canDismiss = () => !props.automation || !busy();
+	const close = () => {
+		if (canDismiss()) props.onClose();
+	};
 	return (
 		<Modal
-			title="new session"
-			onDismiss={props.onClose}
+			title={props.automation ? "new automation" : "new session"}
+			onDismiss={close}
 			actions={
 				<>
-					<button type="button" class="btn btn-small" onClick={props.onClose}>
+					<button type="button" class="btn btn-small" disabled={!canDismiss()} onClick={close}>
 						cancel
 					</button>
 					<button type="button" class="btn btn-small btn-primary" disabled={busy() || !cwd()} onClick={create}>
-						{busy() ? "starting…" : "start session"}
+						{busy() ? "starting…" : props.automation ? "start automation" : "start session"}
 					</button>
 				</>
 			}
@@ -160,13 +219,28 @@ function NewSessionModal(props: {
 				/>
 			</div>
 			<Show when={error()}>
-				<p class="pair-error">{error()}</p>
+				<p class="pair-error" role={props.automation ? "alert" : undefined}>
+					{error()}
+				</p>
 			</Show>
 		</Modal>
 	);
 }
 
-export function FleetScreen(props: { store: AppStore }): JSX.Element {
+export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory }): JSX.Element {
+	const fleet = () => props.inventory?.state() ?? props.store.fleet();
+	// The shared summary uses Fleet to look up a live runtime's historical directory.
+	const inventoryStore = mergeProps(props.store, { fleet });
+	const screen = () => (props.inventory ? "automate" : "fleet");
+	const fileOf = (runtime: RuntimeInfoDto) => props.inventory?.path(runtime) ?? runtime.state.sessionFile;
+	const savedByFile = createMemo(() => new Map(fleet().diskSessions.map((session) => [session.path, session])));
+	const backingSession = (runtime: RuntimeInfoDto) => {
+		const path = fileOf(runtime);
+		return path && path !== runtime.state.sessionFile ? savedByFile().get(path) : undefined;
+	};
+	const [refreshError, setRefreshError] = createSignal<string>();
+	const loadError = () => (props.inventory ? (props.inventory.error() ?? refreshError()) : props.store.fleetError());
+	const fleetStatsError = () => (props.inventory ? undefined : props.store.fleetStatsError());
 	const [newSessionCwd, setNewSessionCwd] = createSignal<string | undefined>();
 	const [showNewSession, setShowNewSession] = createSignal(false);
 	const [confirmDelete, setConfirmDelete] = createSignal<SessionInfoDto>();
@@ -198,49 +272,89 @@ export function FleetScreen(props: { store: AppStore }): JSX.Element {
 
 	const liveRuntimes = createMemo(() => {
 		retainFocusAcrossReorder();
-		const fleet = props.store.fleet();
-		const localName = (runtime: RuntimeInfoDto) => props.store.sessions[runtime.key]?.sessionName;
+		const state = fleet();
+		const localName = (runtime: RuntimeInfoDto) => {
+			const backing = backingSession(runtime);
+			return backing ? diskSessionDisplayName(backing) : props.store.sessions[runtime.key]?.sessionName;
+		};
 		return sortFleetRuntimes(
-			filterFleetRuntimes(fleet.runtimes, query(), attentionOnly(), localName),
-			fleet.diskSessions,
+			filterFleetRuntimes(state.runtimes, query(), attentionOnly(), localName),
+			state.diskSessions,
 			fleetSort(),
 			(runtime) => runtimeDisplayName(runtime, localName(runtime)),
+			props.inventory ? fileOf : undefined,
 		);
 	});
-	const liveByKey = createMemo(() => new Map(liveRuntimes().map((runtime) => [runtime.key, runtime])));
+	const liveKey = (runtime: RuntimeInfoDto) => props.inventory?.path(runtime) ?? runtime.key;
+	const liveByKey = createMemo(() => new Map(liveRuntimes().map((runtime) => [liveKey(runtime), runtime])));
 	const diskGroups = createMemo(() => {
 		retainFocusAcrossReorder();
-		const fleet = props.store.fleet();
+		const state = fleet();
 		// Filter before grouping so each group follows its first matching member.
 		// Always exclude ALL live files, including runtimes hidden by either filter.
-		return sortFleetDiskGroups(filterFleetDiskSessions(fleet.diskSessions, query()), fleet.runtimes, fleetSort());
+		return sortFleetDiskGroups(
+			filterFleetDiskSessions(state.diskSessions, query()),
+			state.runtimes,
+			fleetSort(),
+			fileOf,
+		);
 	});
 	const diskByProject = createMemo(() => new Map(diskGroups()));
 	// Visible counterpart to the screen-reader help: says why some cards sit last.
 	// Counts only the live cards currently shown, so it agrees with active filters.
 	const unknownLiveCreation = createMemo(() => {
 		if (fleetSort().key !== "created") return 0;
-		return countUnknownOriginalCreation(liveRuntimes(), props.store.fleet().diskSessions);
+		return countUnknownOriginalCreation(liveRuntimes(), fleet().diskSessions, fileOf);
 	});
 	const matchingPastCount = createMemo(() => diskGroups().reduce((total, [, sessions]) => total + sessions.length, 0));
 	const hasPastSessions = createMemo(() => {
-		const fleet = props.store.fleet();
-		const liveFiles = new Set(fleet.runtimes.map((runtime) => runtime.state.sessionFile).filter(Boolean));
-		return fleet.diskSessions.some((session) => !liveFiles.has(session.path));
+		const state = fleet();
+		const liveFiles = new Set(state.runtimes.map(fileOf).filter(Boolean));
+		return state.diskSessions.some((session) => !liveFiles.has(session.path));
 	});
 
 	const counts = createMemo(() => {
-		const fleet = props.store.fleet();
+		const state = fleet();
 		return {
-			live: fleet.runtimes.length,
-			attention: fleet.runtimes.filter((r) => r.needsAttention).length,
-			disk: fleet.diskSessions.length,
+			live: state.runtimes.length,
+			attention: state.runtimes.filter((r) => r.needsAttention).length,
+			disk: state.diskSessions.length,
 		};
 	});
 
-	const recentProjects = createMemo(() => runtimeProjectChoices(props.store.fleet()));
+	const recentProjects = createMemo(() => {
+		const normal = props.store.fleet();
+		if (!props.inventory) return runtimeProjectChoices(normal);
+		const current = props.inventory.state();
+		return runtimeProjectChoices({
+			runtimes: [...current.runtimes, ...normal.runtimes],
+			diskSessions: [...current.diskSessions, ...normal.diskSessions],
+		});
+	});
 
-	createFleetStatsRefresh(props.store, () => true);
+	if (!props.inventory) createFleetStatsRefresh(props.store, () => !props.inventory);
+
+	// A failed post-mutation refresh must not turn a successful action into a retry.
+	async function refreshAfterMutation(): Promise<void> {
+		const inventory = props.inventory;
+		try {
+			if (inventory) {
+				await inventory.refresh();
+				setRefreshError(undefined);
+			} else {
+				await props.store.refreshDiskSessions();
+			}
+		} catch (err) {
+			if (inventory) setRefreshError(errorMessage(err));
+			// Normal Fleet reports refresh failures through the store's fleet error.
+		}
+	}
+
+	async function createSession(cwd: string, firstPrompt?: string): Promise<void> {
+		const runtime = await api.createRuntime(cwd, { firstPrompt, ...(props.inventory && { automationSetup: true }) });
+		if (!props.inventory) props.store.upsertRuntime(runtime);
+		await refreshAfterMutation();
+	}
 
 	function resumeIn(session: SessionInfoDto, cwd: string): Promise<void> {
 		const existing = resumeRequests.get(session.path);
@@ -250,11 +364,14 @@ export function FleetScreen(props: { store: AppStore }): JSX.Element {
 			.then(async () => {
 				setResumeError(undefined);
 				const runtime = await api.createRuntime(cwd, { sessionPath: session.path });
-				props.store.upsertRuntime(runtime);
-				// Runtime creation is authoritative. Inventory refresh failure is surfaced
-				// separately and must not make a successful resume retryable.
-				void props.store.refreshDiskSessions().catch(() => {});
-				props.store.navigate({ screen: "session", key: runtime.key });
+				if (props.inventory) props.store.rememberAutomationRuntime(runtime);
+				else props.store.upsertRuntime(runtime);
+				void refreshAfterMutation();
+				props.store.navigate({
+					screen: "session",
+					key: runtime.key,
+					...(props.inventory && { automationSetup: true }),
+				});
 			})
 			.finally(() => resumeRequests.delete(session.path));
 		resumeRequests.set(session.path, request);
@@ -274,14 +391,13 @@ export function FleetScreen(props: { store: AppStore }): JSX.Element {
 		try {
 			await api.deleteSession(session.path);
 		} catch (err) {
-			setDeleteError(`Failed to delete session: ${err instanceof Error ? err.message : String(err)}`);
+			setDeleteError(`Failed to delete session: ${errorMessage(err)}`);
 			return;
 		} finally {
 			setDeleteBusy(false);
 		}
 		setConfirmDelete(undefined);
-		// Inventory refresh failures surface through the fleet error banner.
-		void props.store.refreshDiskSessions().catch(() => {});
+		void refreshAfterMutation();
 	}
 
 	async function resume(session: SessionInfoDto): Promise<void> {
@@ -299,17 +415,18 @@ export function FleetScreen(props: { store: AppStore }): JSX.Element {
 				setResumeSession({ ...session, cwdAvailable: false, resolvedCwd: undefined });
 				return;
 			}
-			setResumeError(`Failed to resume session: ${err instanceof Error ? err.message : String(err)}`);
+			setResumeError(`Failed to resume session: ${errorMessage(err)}`);
 		}
 	}
 
 	return (
 		<div class="screen-fill">
-			<Topbar store={props.store} active="fleet" />
+			<Topbar store={props.store} active={screen()} />
+			{props.inventory?.banner}
 			<main class="container" ref={fleetMain}>
 				<div class="fleet-head">
 					<div>
-						<h1>fleet</h1>
+						<h1>{screen()}</h1>
 						<div class="fleet-counts muted small">
 							<fieldset class="fleet-live-filters" aria-label="Filter live sessions">
 								<button
@@ -342,7 +459,7 @@ export function FleetScreen(props: { store: AppStore }): JSX.Element {
 							setShowNewSession(true);
 						}}
 					>
-						+ new session
+						{props.inventory ? "+ new automation" : "+ new session"}
 					</button>
 				</div>
 
@@ -381,25 +498,28 @@ export function FleetScreen(props: { store: AppStore }): JSX.Element {
 					{SORT_HELP[fleetSort().key]}
 				</output>
 
-				<Show when={props.store.fleetError()}>
-					<div class="settings-error" role="alert">
-						Fleet could not be loaded: {props.store.fleetError()}
-					</div>
+				<Show when={loadError()}>
+					{(error) => (
+						<div class="settings-error" role="alert">
+							{props.inventory ? "Automation inventory could not be loaded:" : "Fleet could not be loaded:"}{" "}
+							{error()}
+						</div>
+					)}
 				</Show>
-				<Show when={props.store.fleetStatsError()}>
+				<Show when={fleetStatsError()}>
 					<div class="settings-error" role="alert">
-						Fleet stats could not be refreshed: {props.store.fleetStatsError()}
+						Fleet stats could not be refreshed: {fleetStatsError()}
 					</div>
 				</Show>
 
 				<Show
-					when={counts().live > 0 || counts().disk > 0 || props.store.fleetError()}
+					when={counts().live > 0 || counts().disk > 0 || loadError()}
 					fallback={
 						<div class="empty-state">
 							<p>No sessions yet.</p>
 							<p style={{ "margin-top": "8px" }}>
 								<button type="button" class="btn btn-primary" onClick={() => setShowNewSession(true)}>
-									+ create your first session
+									{props.inventory ? "+ create your first automation" : "+ create your first session"}
 								</button>
 							</p>
 						</div>
@@ -433,10 +553,18 @@ export function FleetScreen(props: { store: AppStore }): JSX.Element {
 								</p>
 							</Show>
 							<div class="session-grid">
-								<For each={liveRuntimes().map((runtime) => runtime.key)}>
+								<For each={liveRuntimes().map(liveKey)}>
 									{(key) => (
 										<Show when={liveByKey().get(key)}>
-											{(runtime) => <SessionCard store={props.store} runtime={runtime()} />}
+											{(runtime) => (
+												<SessionCard
+													store={props.inventory ? inventoryStore : props.store}
+													runtime={runtime()}
+													saved={backingSession(runtime())}
+													inventory={props.inventory}
+													refreshAfterMutation={refreshAfterMutation}
+												/>
+											)}
 										</Show>
 									)}
 								</For>
@@ -459,7 +587,9 @@ export function FleetScreen(props: { store: AppStore }): JSX.Element {
 								</p>
 							</Show>
 							<Show when={resumeError()}>
-								<p class="pair-error">{resumeError()}</p>
+								<p class="pair-error" role={props.inventory ? "alert" : undefined}>
+									{resumeError()}
+								</p>
 							</Show>
 							<Show when={diskGroups().length === 0}>
 								<p class="muted">No past sessions match this search.</p>
@@ -558,6 +688,7 @@ export function FleetScreen(props: { store: AppStore }): JSX.Element {
 																		<span class="name" classList={{ muted: !session().name }}>
 																			{diskSessionDisplayName(session())}
 																		</span>
+																		{props.inventory?.savedDetails?.(session())}
 																		<Show when={session().cwdAvailable === false}>
 																			<span class="meta disk-path-status">
 																				original path unavailable
@@ -587,6 +718,15 @@ export function FleetScreen(props: { store: AppStore }): JSX.Element {
 																	</td>
 																	<td headers="fleet-actions-column" class="fleet-actions-cell">
 																		<span class="actions">
+																			<Show when={props.inventory?.canOpenSaved(session())}>
+																				<button
+																					type="button"
+																					class="btn btn-small"
+																					onClick={() => props.inventory?.openSaved(session())}
+																				>
+																					open
+																				</button>
+																			</Show>
 																			<button
 																				type="button"
 																				class="btn btn-small"
@@ -665,9 +805,10 @@ export function FleetScreen(props: { store: AppStore }): JSX.Element {
 
 			<Show when={showNewSession()}>
 				<NewSessionModal
-					store={props.store}
+					automation={!!props.inventory}
 					initialCwd={newSessionCwd()}
 					recentProjects={recentProjects()}
+					onCreate={createSession}
 					onClose={() => setShowNewSession(false)}
 				/>
 			</Show>
@@ -681,8 +822,7 @@ export function FleetScreen(props: { store: AppStore }): JSX.Element {
 						onRename={async (name) => {
 							await api.renameDiskSession(session.path, name);
 							setRenameTarget(undefined);
-							// Inventory refresh failures surface through the fleet error banner.
-							void props.store.refreshDiskSessions().catch(() => {});
+							void refreshAfterMutation();
 						}}
 					/>
 				)}
@@ -715,9 +855,9 @@ export function FleetScreen(props: { store: AppStore }): JSX.Element {
 						}
 					>
 						<p>
-							{session().name ?? session().firstMessage.slice(0, 80)} — {session().messageCount} messages. The
-							session file is moved to trash where supported.
+							{`${session().name ?? session().firstMessage.slice(0, 80)} — ${session().messageCount} messages. The session file is moved to trash where supported.`}
 						</p>
+						<Show when={props.inventory?.deleteNote?.(session())}>{(note) => <p>{note()}</p>}</Show>
 						<Show when={deleteError()}>
 							<p class="pair-error" role="alert">
 								{deleteError()}

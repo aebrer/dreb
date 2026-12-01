@@ -3,6 +3,7 @@
  * non-OK response throws with the server's error message (no silent fallback).
  */
 
+import type { AutomationRun } from "../shared/automation.js";
 import type {
 	AgentTypeDto,
 	AuthStatusDto,
@@ -101,6 +102,11 @@ export function dashboardImageUrl(
 	return `${scope}/${id}/${variant}`;
 }
 
+export function automationImageUrl(id: string, ref: string, imageId: string, variant: "preview" | "original") {
+	if (!DASHBOARD_IMAGE_ID_PATTERN.test(imageId)) return undefined;
+	return `/api/automations/${encodeURIComponent(id)}/transcripts/${encodeURIComponent(ref)}/images/${imageId}/${variant}`;
+}
+
 export const api = {
 	auth: (signal?: AbortSignal) => request<AuthStatusResponse>("/api/auth", { signal }),
 	connectionDiagnostic: (summary: ClientConnectionDiagnosticDto) =>
@@ -123,7 +129,26 @@ export const api = {
 		const suffix = query.size ? `?${query}` : "";
 		return request<DashboardResyncDto>(`/api/resync${suffix}`, { signal });
 	},
-	createRuntime: (cwd: string, opts: { sessionPath?: string; firstPrompt?: string } = {}) =>
+	automations: (signal?: AbortSignal) =>
+		request<{
+			runs: AutomationRun[];
+			setups?: RuntimeInfoDto[];
+			diskSetups?: import("../shared/protocol.js").SessionInfoDto[];
+			runSessions?: Record<string, RuntimeInfoDto>;
+			historyIssue?: string;
+			saveIssue?: string;
+		}>("/api/automations", { signal }),
+	resumeAutomationSetup: (key: string, cwd?: string) =>
+		request<RuntimeInfoDto>(`/api/automations/setup/${encodeURIComponent(key)}/resume`, json({ cwd })),
+	stopAutomation: (id: string) =>
+		request<{ ok: true; warning?: string }>(`/api/automations/${encodeURIComponent(id)}/stop`, json({})),
+	/** A live Orchestrator or Guard returns its runtime instead of the saved transcript. */
+	automationTranscript: (id: string, ref: string, signal?: AbortSignal) =>
+		request<
+			| { running: true; runtime: RuntimeInfoDto; messages?: undefined; title?: undefined }
+			| { running: boolean; runtime?: undefined; messages: unknown[]; title?: string }
+		>(`/api/automations/${encodeURIComponent(id)}/transcripts/${encodeURIComponent(ref)}`, { signal }),
+	createRuntime: (cwd: string, opts: { sessionPath?: string; firstPrompt?: string; automationSetup?: boolean } = {}) =>
 		request<RuntimeInfoDto>("/api/runtimes", json({ cwd, ...opts })),
 	stopRuntime: (key: string) => request<{ ok: true }>(`/api/runtimes/${key}`, { method: "DELETE" }),
 	runtime: (key: string, signal?: AbortSignal) => request<RuntimeInfoDto>(`/api/runtimes/${key}`, { signal }),

@@ -58,6 +58,37 @@ Screenshots of each screen are in the [dreb README](https://github.com/aebrer/dr
   activity/subagent text, and past-session labels wrap within cards or rows
   rather than spilling off-screen. Accessible table headings, keyboard sorting
   buttons, and 44px touch targets are preserved. `+ new session` anywhere.
+- **[Automate](../coding-agent/docs/dashboard.md#automate)** — reuses Fleet's
+  counts, search, filters, sorting, live cards, and expandable project groups
+  with familiar actions, but keeps setups and runs out of Fleet. **New automation**
+  uses Fleet's new-session picker: enter a project path, select a recent project,
+  or use the group's **+ new** to prefill the path. The first prompt is optional.
+  Starting setup leaves you on Automate; open its live card to chat. It uses the
+  selected project's normal settings, context, extensions, and tools, plus the
+  setup instructions and draft tools. Closed setups are saved automatically and
+  can be resumed from history, even after a restart and even if they never launched
+  a run. In chat, choose the exact model and tool list for each role from the
+  job project's normal registry. Setup leaves `suggest_next` out of both lists
+  unless you ask for it. Type and submit changes in the draft form to get a
+  revised draft. Submitting **Approve** without revision text on the full draft
+  starts the run and closes setup. A run never waits for a person: an
+  `ask_user` call or dialog ends the orchestrator's turn, and the guard answers
+  in its feedback; a guard that asks is reminded to decide. This includes
+  dialogs that a project extension opens while a role starts. Startup warnings,
+  such as a skill without a description, never stop a role from starting.
+  The real setup session remains the entry before and after approval. **Open**
+  follows its current or latest conversation. A running Orchestrator or Guard
+  opens in the normal Session view, read-only, with its tasks panel, subagents
+  panel, and live subagent feeds; a finished one opens its saved transcript.
+  **Run details** shows a live compaction count and links to setup, the
+  Orchestrator and Guard transcripts, a decision history page (each review with
+  the Orchestrator's final message and the Guard's decision), and the final
+  report. Use the normal Fleet history actions to resume, rename, or delete
+  the setup; deleting it also deletes its finished runs and their Orchestrator
+  and Guard transcripts, and the confirmation says so. While Dashboard stays up,
+  a crashed Guard can reopen its review; a crashed Orchestrator is reviewed
+  before it can continue in the same session. A Dashboard restart marks active
+  runs interrupted and does not replay them.
 - **Session view** — full chat parity: markdown streaming transcript, tool
   cards with sanitized inline PNG/JPEG/GIF/WebP result images, thinking blocks,
   inline provider/API failures with partial output preserved, compaction summaries,

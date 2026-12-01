@@ -131,9 +131,9 @@ describe("Anthropic thinking display payload", () => {
 	});
 
 	it("never sets display on budget-based models even when thinkingDisplay is requested", async () => {
-		// claude-sonnet-4-5 is a reasoning model that uses budget-based (type: "enabled")
+		// claude-opus-4-5 is a reasoning model that uses budget-based (type: "enabled")
 		// thinking, NOT adaptive — thinkingDisplay must be gated out for it.
-		const model = findModel("anthropic", "claude-sonnet-4-5")! as Model<"anthropic-messages">;
+		const model = findModel("anthropic", "claude-opus-4-5")! as Model<"anthropic-messages">;
 		const payload = await capturePayload(model, { thinkingDisplay: "summarized" });
 
 		expect(payload.thinking?.type).toBe("enabled");
@@ -141,7 +141,7 @@ describe("Anthropic thinking display payload", () => {
 	});
 
 	it("keeps dated Claude 3.7 IDs on budget-based thinking", async () => {
-		const base = findModel("anthropic", "claude-sonnet-4-5")! as Model<"anthropic-messages">;
+		const base = findModel("anthropic", "claude-opus-4-5")! as Model<"anthropic-messages">;
 		const payload = await capturePayload(
 			{ ...base, id: "claude-3-7-sonnet-20250219" },
 			{

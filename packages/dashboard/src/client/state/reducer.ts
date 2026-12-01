@@ -13,6 +13,7 @@ import {
 	type ContextUsageDto,
 	type DashboardImageReferenceDto,
 	MAX_COMPLETED_BACKGROUND_AGENTS,
+	type RuntimeInfoDto,
 	type SubagentArbitrationDto,
 } from "../../shared/protocol.js";
 
@@ -107,6 +108,9 @@ export interface StatusLineEntry {
 }
 
 export interface ClosedSessionViewState {
+	automationSetup?: boolean;
+	/** An Orchestrator or Guard session; the automation owns it, so it cannot be resumed. */
+	automationRole?: "orchestrator" | "guard";
 	/** Effective runtime directory captured before the runtime closed. */
 	cwd?: string;
 	/** Historical directory recorded by the active session, when known. */
@@ -124,6 +128,8 @@ export interface AskUiQuestion {
 	options?: string[];
 	/** Offer a free-text field (defaults true). */
 	allowFreeText?: boolean;
+	freeTextLabel?: string;
+	required?: boolean;
 	/** Render options as checkboxes instead of radios. */
 	multiSelect?: boolean;
 	/** Use a multi-line text area for free text. */
@@ -166,6 +172,8 @@ export function extensionUiRequestFromEvent(event: any): ExtensionUiRequest | un
 			title: typeof q?.title === "string" ? q.title : undefined,
 			options: Array.isArray(q?.options) ? (q.options as any[]).map((o) => String(o)) : undefined,
 			allowFreeText: typeof q?.allowFreeText === "boolean" ? q.allowFreeText : undefined,
+			freeTextLabel: typeof q?.freeTextLabel === "string" ? q.freeTextLabel : undefined,
+			required: typeof q?.required === "boolean" ? q.required : undefined,
 			multiSelect: typeof q?.multiSelect === "boolean" ? q.multiSelect : undefined,
 			multiline: typeof q?.multiline === "boolean" ? q.multiline : undefined,
 		}));
@@ -193,7 +201,11 @@ export interface SessionTaskItem {
 	status: "pending" | "in_progress" | "completed";
 }
 
+export type SessionRuntime = Pick<RuntimeInfoDto, "key" | "cwd" | "state" | "settingsRevision" | "automationRole">;
+
 export interface SessionViewState {
+	/** Automation runtime metadata belongs to its Session, not to a Fleet card. */
+	automationRuntime?: SessionRuntime;
 	key: string;
 	entries: TranscriptEntry[];
 	streaming: boolean;

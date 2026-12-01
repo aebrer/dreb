@@ -7,7 +7,7 @@ import { SettingsManager } from "../src/core/settings-manager.js";
 import { ModelSelectorComponent } from "../src/modes/interactive/components/model-selector.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
 
-const currentModel = findModel("anthropic", "sonnet-4-5")!;
+const currentModel = findModel("anthropic", "opus-4-5")!;
 const malformedTarget = findModel("openai", "gpt-4o-mini")!;
 
 beforeAll(() => {

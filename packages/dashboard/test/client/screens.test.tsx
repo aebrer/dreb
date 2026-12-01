@@ -21,6 +21,9 @@ vi.mock("../../src/client/api.js", () => ({
 	},
 	api: {
 		auth: vi.fn(async () => ({ mode: "local", needsPairing: false })),
+		automations: vi.fn(async () => ({ runs: [] })),
+		stopAutomation: vi.fn(),
+		automationTranscript: vi.fn(),
 		extensionUiResponse: vi.fn(async () => ({ ok: true })),
 		fleet: vi.fn(async () => ({ runtimes: [], diskSessions: [] })),
 		sessions: vi.fn(async () => ({ sessions: [] })),
@@ -271,6 +274,7 @@ import {
 	type TranscriptRenderItem,
 	transcriptRenderItems,
 } from "../../src/client/components/transcript.js";
+import { AutomateScreen } from "../../src/client/screens/automate.js";
 import { FilesScreen } from "../../src/client/screens/files.js";
 import { FleetScreen, fleetGroupKey } from "../../src/client/screens/fleet.js";
 import { MemoriesScreen } from "../../src/client/screens/memories.js";
@@ -312,6 +316,7 @@ import {
 	type UserEntry,
 } from "../../src/client/state/reducer.js";
 import { createAppStore } from "../../src/client/state/store.js";
+import type { AutomationRun } from "../../src/shared/automation.js";
 import {
 	type CommandDto,
 	type FleetDto,
@@ -755,6 +760,378 @@ function toolEntryFromEvents(params: {
 	return entry;
 }
 
+describe("automation inventory and saved records", () => {
+	afterEach(() => {
+		vi.mocked(api.automations).mockReset().mockResolvedValue({ runs: [] });
+		vi.mocked(api.automationTranscript).mockReset();
+	});
+
+	function run(id: string, cwd: string, startedAt: number, status: AutomationRun["status"]): AutomationRun {
+		const model = { provider: "test", model: "offline", tools: [] };
+		return {
+			id,
+			draft: { name: id, cwd, instructions: id, orchestrator: model, guard: model },
+			status,
+			startedAt,
+			compactions: 2,
+			decisions: [{ action: "continue", report: "more evidence needed", at: startedAt }],
+			setupFile: `${cwd}/${id}-setup.jsonl`,
+			workFile: `${cwd}/${id}-work.jsonl`,
+			guardFiles: [`${cwd}/${id}-guard-a.jsonl`, `${cwd}/${id}-guard-b.jsonl`],
+		};
+	}
+
+	function automationInventory(runs: AutomationRun[]): Awaited<ReturnType<typeof api.automations>> {
+		return {
+			runs,
+			diskSetups: runs.map((r) => ({
+				id: `setup-${r.id}`,
+				path: r.setupFile,
+				cwd: r.draft.cwd,
+				name: r.draft.name,
+				messageCount: 2,
+				firstMessage: "Original setup message",
+				created: new Date(r.startedAt).toISOString(),
+				modified: new Date(r.endedAt ?? r.startedAt).toISOString(),
+			})),
+			runSessions: Object.fromEntries(
+				runs
+					.filter((r) => !r.endedAt)
+					.map((r) => {
+						const runtime = runtimeInfo(r.id, r.draft.cwd);
+						runtime.createdAt = new Date(r.startedAt).toISOString();
+						runtime.state.sessionFile = r.status === "reviewing" ? r.guardFiles.at(-1) : r.workFile;
+						return [r.id, runtime];
+					}),
+			),
+		};
+	}
+
+	it("serializes inventory polls and keeps the shared Fleet default order", async () => {
+		vi.useFakeTimers();
+		const live = [
+			run("z", "/z", 0, "working"),
+			run("c", "/a", 2, "reviewing"),
+			run("b", "/a", 1, "working"),
+			run("a", "/a", 1, "working"),
+		];
+		const past = [
+			{ ...run("old-z", "/z", 0, "failed"), endedAt: 4 },
+			{ ...run("old-a", "/a", 1, "interrupted"), endedAt: 2 },
+			{ ...run("old-b", "/a", 0, "stopped"), endedAt: 3 },
+		];
+		const first = Promise.withResolvers<Awaited<ReturnType<typeof api.automations>>>();
+		const inventory = vi.mocked(api.automations).mockClear();
+		inventory
+			.mockReturnValueOnce(first.promise)
+			.mockResolvedValue(automationInventory([...past, ...live].reverse().map((r) => ({ ...r, compactions: 4 }))));
+		const stop = vi.mocked(api.stopAutomation).mockClear().mockResolvedValueOnce({ ok: true });
+		const store = makeStore();
+		const { container: el, dispose } = mountDisposable(() => <AutomateScreen store={store} />);
+		try {
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(inventory).toHaveBeenCalledTimes(1);
+			first.resolve(automationInventory([...live, ...past]));
+			await vi.advanceTimersByTimeAsync(0);
+			const names = (parent: ParentNode) =>
+				Array.from(parent.querySelectorAll(".session-title .name"), (e) => e.textContent);
+			const history = () =>
+				Array.from(el.querySelectorAll(".past-sessions tbody"), (group) => [
+					group.querySelector("h3")?.textContent,
+					Array.from(group.querySelectorAll(".disk-row .name"), (name) => name.textContent),
+				]);
+			const active = el.querySelector(".live-sessions")!;
+			const liveOrder = ["a", "b", "c", "z"];
+			// Live cards stay in cwd/start/id order; history rows and groups are newest activity first.
+			const pastOrder = [
+				["/z", ["old-z"]],
+				["/a", ["old-b", "old-a"]],
+			];
+			expect(names(active)).toEqual(liveOrder);
+			expect(el.querySelector(".past-sessions article")).toBeNull();
+			expect(history()).toEqual(pastOrder);
+			const card = active.querySelector("article")!;
+			expect(card.textContent).toContain("Compactions: 2 · Guard decisions: 1");
+			expect(card.textContent).toContain("Latest: continue — more evidence needed");
+			const liveDetails = card.querySelector<HTMLDetailsElement>("details")!;
+			const savedDetails = el.querySelector<HTMLDetailsElement>(".past-sessions .disk-row details")!;
+			expect(liveDetails.open).toBe(true);
+			expect(savedDetails.open).toBe(false);
+			liveDetails.querySelector("summary")!.click();
+			savedDetails.querySelector("summary")!.click();
+			expect(liveDetails.open).toBe(false);
+			expect(savedDetails.open).toBe(true);
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect(inventory).toHaveBeenCalledTimes(2);
+			expect(active.querySelector("article")).toBe(card);
+			expect(liveDetails.open).toBe(false);
+			expect(savedDetails.open).toBe(true);
+			expect(card.textContent).toContain("Compactions: 4");
+			expect(names(active)).toEqual(liveOrder);
+			expect(history()).toEqual(pastOrder);
+			Array.from(card.querySelectorAll("button"))
+				.find((button) => button.textContent === "stop runtime")!
+				.click();
+			expect(stop).toHaveBeenCalledExactlyOnceWith("a");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(inventory).toHaveBeenCalledTimes(3);
+		} finally {
+			dispose();
+			store.stop();
+		}
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(inventory).toHaveBeenCalledTimes(3);
+		expect(inventory.mock.lastCall?.[0]?.aborted).toBe(true);
+	});
+
+	it("warns when automation history could not be saved and stays dismissed while unchanged", async () => {
+		vi.useFakeTimers();
+		const stale =
+			"Dashboard could not save automation history. Run records and final reports may be out of date after a restart.";
+		const recovered = "Automation history is behind again after the store failed a second time.";
+		const inventory = vi.mocked(api.automations).mockClear().mockResolvedValue({ runs: [], saveIssue: stale });
+		const store = makeStore();
+		const { container: el, dispose } = mountDisposable(() => <AutomateScreen store={store} />);
+		try {
+			const banners = () => Array.from(el.querySelectorAll(".banner.warning"));
+			await vi.waitFor(() => expect(banners()).toHaveLength(1));
+			expect(banners()[0].textContent).toContain("out of date after a restart");
+			banners()[0].querySelector<HTMLElement>(".banner-dismiss")!.click();
+			// Polling keeps reporting the same fault; it does not reopen a dismissed warning.
+			await vi.advanceTimersByTimeAsync(9_000);
+			expect(banners()).toHaveLength(0);
+			inventory.mockResolvedValue({ runs: [], saveIssue: recovered });
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect(banners().map((banner) => banner.textContent)).toEqual([expect.stringContaining("second time")]);
+		} finally {
+			dispose();
+			store.stop();
+		}
+	});
+
+	it("tells the owner that deleting a setup row also deletes its runs, then deletes it through Fleet", async () => {
+		const finished = { ...run("run-a", "/project", 0, "stopped"), endedAt: 1_000 };
+		const again = { ...run("run-b", "/project", 2_000, "failed"), endedAt: 3_000, setupFile: finished.setupFile };
+		const unlaunched = { ...run("bare", "/project", 4_000, "stopped"), endedAt: 5_000 };
+		const inventory = automationInventory([finished, again, unlaunched]);
+		vi.mocked(api.automations).mockResolvedValue({
+			...inventory,
+			// One setup launched two runs; the other setup never launched one.
+			runs: [finished, again],
+			diskSetups: [inventory.diskSetups![0], inventory.diskSetups![2]],
+		});
+		vi.mocked(api.deleteSession).mockClear();
+		const store = makeStore();
+		const { container: el, dispose } = mountDisposable(() => <AutomateScreen store={store} />);
+		try {
+			const rows = () => [...el.querySelectorAll<HTMLElement>(".past-sessions .disk-row")];
+			await vi.waitFor(() => expect(rows()).toHaveLength(2));
+			const deleteRow = async (name: string) => {
+				const row = rows().find((candidate) => candidate.textContent?.includes(name))!;
+				[...row.querySelectorAll<HTMLButtonElement>(".actions .btn")]
+					.find((b) => b.textContent === "delete")!
+					.click();
+				return vi.waitFor(() => {
+					const modal = el.querySelector<HTMLElement>(".modal");
+					expect(modal).not.toBeNull();
+					return modal!;
+				});
+			};
+			const bare = await deleteRow("bare");
+			expect(bare.textContent).not.toContain("automation run");
+			[...bare.querySelectorAll<HTMLButtonElement>(".btn")].find((b) => b.textContent === "cancel")!.click();
+			await vi.waitFor(() => expect(el.querySelector(".modal")).toBeNull());
+
+			const launched = await deleteRow("run-a");
+			expect(launched.textContent).toContain(
+				"This also deletes its 2 automation runs: the decision history, the final report, and the Orchestrator and Guard transcripts.",
+			);
+			launched.querySelector<HTMLButtonElement>(".btn-danger")!.click();
+			await vi.waitFor(() => expect(api.deleteSession).toHaveBeenCalledExactlyOnceWith(finished.setupFile));
+		} finally {
+			dispose();
+			store.stop();
+		}
+	});
+
+	it("opens each saved transcript, the run report, and its decision history without starting a runtime", async () => {
+		const base = run("run/one", "/project", 0, "stopped");
+		const saved: AutomationRun = {
+			...base,
+			endedAt: 62_000,
+			report: "Saved final report body",
+			decisions: [
+				{
+					...base.decisions[0],
+					work: {
+						text: "Orchestrator final words",
+						inputRequests: [
+							{ method: "ask", questions: [{ question: "Keep the cache?", options: ["Yes", "No"] }] },
+						],
+					},
+				},
+			],
+			underReview: { error: "Model failed" },
+		};
+		const expected: Record<string, string[]> = {
+			report: [saved.report!],
+			decisions: [
+				"Review 1",
+				"Orchestrator final words",
+				"Keep the cache?",
+				"Guard: Continue",
+				"more evidence needed",
+				"Review 2",
+				"Error: Model failed",
+				"The run ended before the Guard decided.",
+			],
+		};
+		vi.mocked(api.automations).mockResolvedValue(automationInventory([saved]));
+		vi.mocked(api.automationTranscript)
+			.mockClear()
+			.mockImplementation(async (_, ref) => ({
+				messages: [{ role: "user", content: `Saved ${ref} body` }],
+				running: false,
+			}));
+		vi.mocked(api.createRuntime).mockClear();
+		vi.mocked(api.hydrate).mockClear();
+		window.location.hash = "#automate";
+		const el = mount(() => <App />);
+		for (const ref of ["setup", "work", "guard-0", "guard-1", "report", "decisions"]) {
+			const details = await vi.waitFor(() => {
+				const details = el.querySelector<HTMLDetailsElement>(".past-sessions .disk-row .fleet-name-cell > details");
+				expect(details).not.toBeNull();
+				return details!;
+			});
+			details.querySelector("summary")!.click();
+			expect(details.open).toBe(true);
+			expect(details.textContent).toContain("Elapsed: 1m 2s");
+			details.querySelector<HTMLAnchorElement>(`a[href="#/automation/run%2Fone/${ref}"]`)!.click();
+			for (const text of expected[ref] ?? [`Saved ${ref} body`])
+				await vi.waitFor(() => expect(el.querySelector("main")?.textContent).toContain(text));
+			expect(el.querySelector("textarea")).toBeNull();
+			el.querySelector<HTMLAnchorElement>('a.back[href="#/automate"], main a[href="#/automate"]')!.click();
+		}
+		expect(vi.mocked(api.automationTranscript).mock.calls.map(([id, ref]) => [id, ref])).toEqual(
+			["setup", "work", "guard-0", "guard-1"].map((ref) => [saved.id, ref]),
+		);
+		expect(api.createRuntime).not.toHaveBeenCalled();
+		expect(api.hydrate).not.toHaveBeenCalled();
+	});
+
+	it("follows a live role into the read-only Session view, with its tasks and subagent feeds", async () => {
+		const live = run("live-run", "/p", 0, "working");
+		vi.mocked(api.automations).mockResolvedValue(automationInventory([live]));
+		const role = { ...runtimeInfo("orch-key", "/p"), automationRole: "orchestrator" as const };
+		const transcript = vi
+			.mocked(api.automationTranscript)
+			.mockClear()
+			.mockResolvedValue({ running: true, runtime: role });
+		const agent = {
+			agentId: "bg-1",
+			agentType: "Explore",
+			taskSummary: "scan the cache",
+			startedAt: new Date().toISOString(),
+			status: "running" as const,
+		};
+		vi.mocked(api.hydrate).mockImplementation(async (key: string) => ({
+			key,
+			automationRuntime: { cwd: "/p", settingsRevision: 0, automationRole: "orchestrator" },
+			state: {
+				...role.state,
+				isStreaming: true,
+				tasks: [{ id: "t1", title: "Index the cache", status: "in_progress" }],
+			},
+			messages: [{ role: "user", content: "Do the approved work" }],
+			backgroundAgents: [agent],
+			barrierSeq: 0,
+		}));
+		vi.mocked(api.subagentMessages).mockResolvedValue({
+			agent,
+			messages: [{ role: "assistant", content: [{ type: "text", text: "child feed text" }] }],
+		});
+		vi.mocked(api.subagentPending).mockClear();
+		// Let any navigation queued by an earlier test land before this one sets the route.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		window.location.hash = "#/automation/live-run/work";
+		const el = mount(() => <App />);
+		try {
+			await vi.waitFor(() => expect(window.location.hash).toBe("#/session/orch-key"));
+			expect(transcript).toHaveBeenCalledWith("live-run", "work", expect.anything());
+			await vi.waitFor(() => expect(el.textContent).toContain("tasks — 0 of 1 done"));
+			expect(el.querySelector(".session-bar .title")?.textContent).toMatch(/^Orchestrator/);
+			expect(el.textContent).toContain("subagents — 1 running · 0 done");
+			expect(el.textContent).toContain("● working");
+			expect(el.querySelector(".readonly-note")?.textContent).toContain("The automation runs this session");
+			expect(el.querySelector("textarea")).toBeNull();
+			expect(Array.from(el.querySelectorAll(".dock button")).some((button) => button.textContent === "■ stop")).toBe(
+				false,
+			);
+			expect(el.querySelector<HTMLButtonElement>(".model-switcher")?.disabled).toBe(true);
+			expect(el.querySelector<HTMLAnchorElement>("a.back")?.getAttribute("href")).toBe("#/automate");
+			el.querySelector<HTMLButtonElement>(".subagent-list .agent-chip")!.click();
+			await vi.waitFor(() => expect(window.location.hash).toBe("#/session/orch-key/subagent/bg-1"));
+			await vi.waitFor(() => expect(el.textContent).toContain("child feed text"));
+			expect(el.querySelector(".readonly-note")?.textContent).toContain("belongs to an automation run");
+			expect(el.querySelector("textarea")).toBeNull();
+			expect(Array.from(el.querySelectorAll(".dock button")).some((b) => /■ stop/.test(b.textContent ?? ""))).toBe(
+				false,
+			);
+			expect(api.subagentPending).not.toHaveBeenCalled();
+			expect(el.querySelector<HTMLAnchorElement>("a.back")?.textContent).toBe("← Orchestrator");
+		} finally {
+			vi.mocked(api.hydrate).mockReset();
+			vi.mocked(api.subagentMessages).mockReset();
+		}
+	});
+
+	it("keeps the read window across live refreshes and stops polling once the run is finished", async () => {
+		vi.useFakeTimers();
+		const live = run("live-run", "/p", 0, "working");
+		vi.mocked(api.automations).mockResolvedValue(automationInventory([live]));
+		const oldest = "oldest message in the record";
+		let payload: unknown[] = [
+			{ role: "user", content: oldest },
+			...Array.from({ length: 159 }, (_, i) => ({ role: "user", content: `message ${i}` })),
+		];
+		const transcript = vi
+			.mocked(api.automationTranscript)
+			.mockClear()
+			.mockImplementation(async () => ({ messages: payload, running: true }));
+		// Arrive the way a user does: the Automate card links to each saved record.
+		window.location.hash = "#/automate";
+		const el = mount(() => <App />);
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			el.querySelector<HTMLAnchorElement>('article a[href="#/automation/live-run/work"]')!.click();
+			await vi.waitFor(() => expect(transcript).toHaveBeenCalledTimes(1));
+			const showEarlier = () =>
+				Array.from(el.querySelectorAll("button")).find((b) => b.textContent?.startsWith("show earlier"));
+			// The window shows the newest 150; the oldest record is behind the fold.
+			expect(showEarlier()?.textContent).toMatch(/10 hidden/);
+			expect(el.textContent).not.toContain(oldest);
+			showEarlier()!.click();
+			expect(el.textContent).toContain(oldest);
+			// Twenty new messages arrive while reading. The refresh must keep the widened window:
+			// a reset to the newest 150 would hide 160 - 150 + 20 = 30 records again.
+			payload = [...payload, ...Array.from({ length: 20 }, (_, i) => ({ role: "user", content: `newest ${i}` }))];
+			await vi.advanceTimersByTimeAsync(1_500);
+			await vi.waitFor(() => expect(transcript).toHaveBeenCalledTimes(2));
+			expect(el.textContent).toContain("newest 19");
+			expect(showEarlier()?.textContent).toMatch(/^show earlier 20 \(20 hidden\)$/);
+			// When the run finishes, the transcript cannot grow: the last poll reports it and the
+			// timer is not rescheduled (no repeated full-file reads for a finished run).
+			vi.mocked(api.automationTranscript).mockImplementation(async () => ({ messages: payload, running: false }));
+			await vi.advanceTimersByTimeAsync(1_500);
+			await vi.waitFor(() => expect(transcript).toHaveBeenCalledTimes(3));
+			await vi.advanceTimersByTimeAsync(120_000);
+			expect(transcript).toHaveBeenCalledTimes(3);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
+
 describe("app store integration", () => {
 	it("topbar announces retrying live state with text, not color alone", async () => {
 		let captured: EventStreamHandlers | undefined;
@@ -924,6 +1301,50 @@ describe("app store integration", () => {
 		banner(`toast:${toast.id}`)?.querySelector<HTMLButtonElement>(".banner-dismiss")?.click();
 		expect(store.sessions[runtime.key]?.toasts).toHaveLength(0);
 		expect(banner(`toast:${toast.id}`)).toBeNull();
+	});
+
+	it("creates an automation on dialog submit and stays on Automate until explicitly opened", async () => {
+		window.location.hash = "#/";
+		const setup = runtimeInfo("setup-key", "/home/test");
+		const firstPrompt = "Draft a release plan";
+		const createSetup = vi.mocked(api.createRuntime).mockClear();
+		createSetup.mockImplementationOnce(async () => {
+			vi.mocked(api.automations).mockResolvedValueOnce({ runs: [], setups: [setup] });
+			return setup;
+		});
+		vi.mocked(api.hydrate).mockClear();
+		const el = mount(() => <App />);
+		el.querySelector<HTMLAnchorElement>('nav a[href="#/automate"]')!.click();
+		await vi.waitFor(() => expect(el.querySelector("h1")?.textContent).toBe("automate"));
+		expect(createSetup).not.toHaveBeenCalled();
+		const button = Array.from(el.querySelectorAll("button")).find((b) => b.textContent === "+ new automation")!;
+		button.click();
+		const dialog = el.querySelector('[role="dialog"][aria-label="new automation"]')!;
+		const start = Array.from(dialog.querySelectorAll("button")).find((b) => b.textContent === "start automation")!;
+		expect(start.disabled).toBe(true);
+		const cwd = dialog.querySelector<HTMLInputElement>("#new-session-cwd")!;
+		cwd.value = setup.cwd;
+		cwd.dispatchEvent(new InputEvent("input", { bubbles: true }));
+		const prompt = dialog.querySelector<HTMLTextAreaElement>("#new-session-prompt")!;
+		prompt.value = firstPrompt;
+		prompt.dispatchEvent(new InputEvent("input", { bubbles: true }));
+		expect(createSetup).not.toHaveBeenCalled();
+		start.click();
+		const open = await vi.waitFor(() => {
+			expect(el.querySelector('[role="dialog"]')).toBeNull();
+			const open = Array.from(el.querySelectorAll<HTMLButtonElement>(".live-sessions article button")).find(
+				(b) => b.textContent === "open",
+			);
+			expect(open).toBeDefined();
+			return open!;
+		});
+		expect(createSetup).toHaveBeenCalledExactlyOnceWith(setup.cwd, { firstPrompt, automationSetup: true });
+		expect(window.location.hash).toBe("#/automate");
+		expect(el.querySelector(".composer textarea")).toBeNull();
+		expect(api.hydrate).not.toHaveBeenCalled();
+		open.click();
+		await vi.waitFor(() => expect(el.querySelector(".composer textarea")).not.toBeNull());
+		expect(window.location.hash).toBe("#/automate/setup/setup-key");
 	});
 
 	it("viewed session toasts render as banners instead of app-global toasts", async () => {
@@ -8447,9 +8868,10 @@ describe("dashboard client regressions", () => {
 					resolveTitle = resolve;
 				});
 			});
+			// Fleet sorts by latest activity; pin the order instead of relying on Date.now() ties.
 			const { el } = renderFleet([
-				pastSession(),
-				pastSession({ path: "/sessions/two.jsonl", id: "two", name: "Two" }),
+				pastSession({ modified: "2026-01-02T00:00:00.000Z" }),
+				pastSession({ path: "/sessions/two.jsonl", id: "two", name: "Two", modified: "2026-01-01T00:00:00.000Z" }),
 			]);
 			rowButton(el, "rename").click();
 			modalButton(el, "auto-generate").click();

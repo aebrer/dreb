@@ -117,6 +117,45 @@ describe("dashboardImageUrl", () => {
 	});
 });
 
+describe("automation transport", () => {
+	it("reads inventory and saved transcripts, and POSTs an empty object to stop a run", async () => {
+		const fetchMock = vi.fn(async () => Response.json({}));
+		vi.stubGlobal("fetch", fetchMock);
+		const signal = new AbortController().signal;
+		await api.automations(signal);
+		await api.automationTranscript("run/one", "guard-0", signal);
+		await api.stopAutomation("run/one");
+		expect(fetchMock.mock.calls).toEqual([
+			["/api/automations", { signal }],
+			["/api/automations/run%2Fone/transcripts/guard-0", { signal }],
+			[
+				"/api/automations/run%2Fone/stop",
+				{ method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+			],
+		]);
+	});
+
+	it("creates setups like Fleet sessions and resumes a closed setup by encoded key", async () => {
+		const fetchMock = vi.fn(async () => Response.json({}));
+		vi.stubGlobal("fetch", fetchMock);
+		const cwd = "/projects/one space";
+		const firstPrompt = "Draft a release plan";
+		const json = (body: object) => ({
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(body),
+		});
+
+		await api.createRuntime(cwd, { firstPrompt, automationSetup: true });
+		await api.resumeAutomationSetup("key/one", cwd);
+
+		expect(fetchMock.mock.calls).toEqual([
+			["/api/runtimes", json({ cwd, firstPrompt, automationSetup: true })],
+			["/api/automations/setup/key%2Fone/resume", json({ cwd })],
+		]);
+	});
+});
+
 describe("subagent stop transport", () => {
 	it("POSTs to the selected subagent's encoded abort route and surfaces server errors", async () => {
 		const fetchMock = vi

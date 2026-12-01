@@ -115,7 +115,7 @@ describe("Third-party Anthropic-compatible endpoints", () => {
 		const { getModel } = await import("../src/models.js");
 		const { streamAnthropic } = await import("../src/providers/anthropic.js");
 
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-opus-4-5");
 		const s = streamAnthropic(model, context, { apiKey: "sk-ant-oat-test-token" });
 		for await (const event of s) {
 			if (event.type === "error") break;
@@ -138,7 +138,7 @@ describe("Third-party Anthropic-compatible endpoints", () => {
 		const { streamAnthropic } = await import("../src/providers/anthropic.js");
 
 		const model = {
-			...getModel("anthropic", "claude-sonnet-4-5"),
+			...getModel("anthropic", "claude-opus-4-5"),
 			authMode: "bearer" as const,
 			headers: { Authorization: "Bearer stale-load-time-key" },
 		};
@@ -160,7 +160,7 @@ describe("Third-party Anthropic-compatible endpoints", () => {
 		const { getModel } = await import("../src/models.js");
 		const { streamAnthropic } = await import("../src/providers/anthropic.js");
 
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-opus-4-5");
 		expect(model).toBeDefined();
 
 		const s = streamAnthropic(model!, context, { apiKey: "sk-test-key" });

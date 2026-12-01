@@ -1,7 +1,7 @@
 /** Display-only live-session summary shared by fleet cards and sidebar buttons. */
 import { For, type JSX, Show } from "solid-js";
-import type { RuntimeInfoDto } from "../../shared/protocol.js";
-import { runtimeDisplayName } from "../state/fleet-sorting.js";
+import type { RuntimeInfoDto, SessionInfoDto } from "../../shared/protocol.js";
+import { diskSessionDisplayName, runtimeDisplayName } from "../state/fleet-sorting.js";
 import { pendingQuestionsReason } from "../state/reducer.js";
 import type { AppStore } from "../state/store.js";
 import { relativeTime, runtimeStatus, StatusChip } from "./common.js";
@@ -25,7 +25,11 @@ export function latestAssistantPreview(store: AppStore, runtime: RuntimeInfoDto)
 	return runtime.lastAssistantText?.slice(0, 200);
 }
 
-export function SessionCardSummary(props: { store: AppStore; runtime: RuntimeInfoDto }): JSX.Element {
+export function SessionCardSummary(props: {
+	store: AppStore;
+	runtime: RuntimeInfoDto;
+	saved?: SessionInfoDto;
+}): JSX.Element {
 	const session = () => props.store.sessions[props.runtime.key];
 	const status = () => sessionCardStatus(props.store, props.runtime);
 	const liveAgents = () => props.runtime.backgroundAgents.filter((a) => a.status === "running");
@@ -35,6 +39,7 @@ export function SessionCardSummary(props: { store: AppStore; runtime: RuntimeInf
 	const ctx = () => props.runtime.state.contextUsage;
 	const model = () => props.runtime.state.model;
 	const historicalSession = () =>
+		props.saved ??
 		props.store.fleet().diskSessions.find((candidate) => candidate.path === props.runtime.state.sessionFile);
 	const historicalCwd = () => {
 		const historical = historicalSession();
@@ -52,7 +57,11 @@ export function SessionCardSummary(props: { store: AppStore; runtime: RuntimeInf
 	return (
 		<>
 			<span class="session-title">
-				<span class="name">{runtimeDisplayName(props.runtime, session()?.sessionName)}</span>
+				<span class="name">
+					{props.saved
+						? diskSessionDisplayName(props.saved)
+						: runtimeDisplayName(props.runtime, session()?.sessionName)}
+				</span>
 				<StatusChip status={status()} />
 			</span>
 			<span class="session-project" title={props.runtime.cwd}>

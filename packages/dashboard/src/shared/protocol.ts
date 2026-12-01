@@ -295,6 +295,8 @@ export interface RuntimeInfoDto {
 	createdAt: string;
 	/** Last activity timestamp (ISO). */
 	lastActivity: string;
+	/** Set for an automation's Orchestrator or Guard. These sessions are read-only. */
+	automationRole?: "orchestrator" | "guard";
 }
 
 /**
@@ -337,6 +339,8 @@ export interface AskUiQuestionDto {
 	title?: string;
 	options?: string[];
 	allowFreeText?: boolean;
+	freeTextLabel?: string;
+	required?: boolean;
 	multiSelect?: boolean;
 	multiline?: boolean;
 }
@@ -364,6 +368,8 @@ export interface ExtensionUiRequestDto {
  */
 export interface RuntimeHydrationDto {
 	key: string;
+	/** Automation sessions are not Fleet members; hydrate their host metadata with the Session state. */
+	automationRuntime?: Pick<RuntimeInfoDto, "cwd" | "settingsRevision" | "automationRole">;
 	state: SessionStateDto;
 	messages: unknown[];
 	backgroundAgents: BackgroundAgentDto[];
@@ -574,7 +580,7 @@ export interface SettingsDto {
 	enabledModelsSource: "default" | "global" | "project";
 }
 
-/** Dashboard settings mutation payload. Unlike a snapshot, null explicitly clears enabledModels, and tabTitle.model: null removes the pinned title model. */
+/** Dashboard settings mutation payload. Null clears enabledModels or the tabTitle.model pin. */
 export type SettingsUpdateDto = Partial<
 	Pick<
 		SettingsDto,

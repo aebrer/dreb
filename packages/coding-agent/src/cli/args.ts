@@ -24,6 +24,8 @@ export interface Args {
 	mode?: Mode;
 	ui?: string;
 	rpcFullMessageUpdates?: boolean;
+	/** RPC only: start as this unattended automation role (Dashboard runtime pool). */
+	automationRole?: string;
 	noSession?: boolean;
 	session?: string;
 	fork?: string;
@@ -74,6 +76,19 @@ export function validateRpcFullMessageUpdates(
 	return undefined;
 }
 
+/**
+ * Validate `--automation-role` against the other parsed flags.
+ * Returns an error message for an invalid value or combination, or undefined if valid.
+ */
+export function validateAutomationRole(parsed: Pick<Args, "automationRole" | "mode">): string | undefined {
+	if (parsed.automationRole === undefined) return undefined;
+	if (parsed.mode !== "rpc") return "--automation-role requires --mode rpc";
+	if (parsed.automationRole !== "orchestrator" && parsed.automationRole !== "guard") {
+		return `--automation-role must be orchestrator or guard, not ${JSON.stringify(parsed.automationRole)}`;
+	}
+	return undefined;
+}
+
 export function parseArgs(args: string[], extensionFlags?: Map<string, { type: "boolean" | "string" }>): Args {
 	const result: Args = {
 		messages: [],
@@ -97,6 +112,8 @@ export function parseArgs(args: string[], extensionFlags?: Map<string, { type: "
 			result.ui = args[++i];
 		} else if (arg === "--rpc-full-message-updates") {
 			result.rpcFullMessageUpdates = true;
+		} else if (arg === "--automation-role" && i + 1 < args.length) {
+			result.automationRole = args[++i];
 		} else if (arg === "--continue" || arg === "-c") {
 			result.continue = true;
 		} else if (arg === "--resume" || arg === "-r") {
@@ -232,6 +249,7 @@ ${chalk.bold("Options:")}
   --append-system-prompt <text>  Append text or file contents to the system prompt
   --mode <mode>                  Output mode: text (default), json, or rpc
   --rpc-full-message-updates     RPC only: include cumulative message/partial in message_update (legacy)
+  --automation-role <role>       RPC only: start as an unattended automation orchestrator or guard
   --ui <type>                    UI type hint for system prompt (e.g. tui, telegram, rpc)
   --print, -p                    Non-interactive mode: process prompt and exit
   --continue, -c                 Continue previous session

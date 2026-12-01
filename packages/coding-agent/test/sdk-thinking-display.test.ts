@@ -8,7 +8,7 @@ import { createTestResourceLoader } from "./utilities.js";
 // Adaptive-thinking model (Opus/Sonnet 4.6+): thinkingDisplay is honored, defaults to "summarized".
 const adaptiveModel = findModel("anthropic", "opus-4-8")!;
 // Reasoning model that is NOT adaptive: thinkingDisplay resolves to undefined.
-const nonAdaptiveModel = findModel("anthropic", "sonnet-4-5")!;
+const nonAdaptiveModel = findModel("anthropic", "opus-4-5")!;
 
 async function createSession(model: typeof adaptiveModel, settingsManager: SettingsManager) {
 	const { session } = await createAgentSession({

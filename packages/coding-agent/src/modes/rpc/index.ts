@@ -5,6 +5,12 @@
  *   import { RpcClient } from "@dreb/coding-agent/rpc";
  */
 
+export type {
+	AutomationDraft,
+	AutomationInputRequest,
+	AutomationRoleOptions,
+	AutomationTurnResult,
+} from "../../core/automation.js";
 export type { ModelInfo, RpcClientOptions, RpcEventListener, RpcExitInfo, RpcExitListener } from "./rpc-client.js";
 export { RpcClient } from "./rpc-client.js";
 export {

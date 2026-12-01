@@ -93,10 +93,14 @@ export interface AskQuestion {
 	question: string;
 	/** Short bold header for this question. Defaults to a generic title. */
 	title?: string;
-	/** 2-4 suggested options. */
+	/** Suggested options. */
 	options?: string[];
 	/** Offer a "type your own answer" field. Defaults to true. */
 	allowFreeText?: boolean;
+	/** Custom label for the Dashboard free-text field. */
+	freeTextLabel?: string;
+	/** Disable blank submission for this question in Dashboard. */
+	required?: boolean;
 	/** Render options as checkboxes (multiple answers) instead of radios. */
 	multiSelect?: boolean;
 	/** Use a multi-line text area for the free-text field. */

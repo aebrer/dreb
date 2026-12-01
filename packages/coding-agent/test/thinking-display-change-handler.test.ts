@@ -8,7 +8,7 @@ import {
 import { resolveThinkingDisplay } from "../src/core/thinking.js";
 
 const adaptiveModel = findModel("anthropic", "opus-4-8")!;
-const nonAdaptiveModel = findModel("anthropic", "sonnet-4-5")!;
+const nonAdaptiveModel = findModel("anthropic", "opus-4-5")!;
 
 type ThinkingDisplay = "summarized" | "omitted";
 

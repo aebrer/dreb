@@ -520,7 +520,7 @@ type SettingsWriter = SettingsRefresher &
  * Handle the `get_settings` RPC command: snapshot the persistent default settings.
  *
  * Most fields read the SettingsManager's merged (global + project) view. Context trust
- * fields intentionally read global settings only, so projects cannot expand the policy.
+ * and Dispatch Arbiter read global settings only.
  * These seed fresh runtimes, NOT the live session state (`get_state` reports that). Extracted
  * (like {@link deleteSessionForRpc}) so it is unit-testable without a live RPC session.
  */
@@ -1688,6 +1688,8 @@ export function createRpcExtensionUIContext(
 							title: q.title,
 							options: q.options,
 							allowFreeText: q.allowFreeText,
+							freeTextLabel: q.freeTextLabel,
+							required: q.required,
 							multiSelect: q.multiSelect,
 							multiline: q.multiline,
 						})),
@@ -1877,6 +1879,11 @@ export interface RpcModeOptions {
 	 * runtimes, which are always projected.
 	 */
 	fullMessageUpdates?: boolean;
+	/**
+	 * Start as an unattended automation role (`--automation-role`). Dialogs from startup
+	 * extension hooks then resolve at once instead of waiting for a person.
+	 */
+	automationRole?: "orchestrator" | "guard";
 }
 
 export async function runRpcMode(
@@ -1935,6 +1942,8 @@ export async function runRpcMode(
 	const createExtensionUIContext = (): ExtensionUIContext =>
 		createRpcExtensionUIContext(output, pendingExtensionRequests, () => void session.abort());
 
+	// An unattended role must not wait for a person even in `session_start`.
+	if (options.automationRole) session.prepareUnattendedRole(options.automationRole);
 	// Set up extensions with RPC-based UI context
 	await session.bindExtensions({
 		uiContext: createExtensionUIContext(),
@@ -2040,7 +2049,10 @@ export async function runRpcMode(
 			// Force the next stats request to await a fresh per-session cost scan.
 			subagentCostGeneration++;
 		}
-		if (tabTitleGenerator && !session.sessionName) {
+		// Unattended roles already have an approved run name and must not send work
+		// context to the model selected for automatic titles.
+		const role = session.automationRole;
+		if (tabTitleGenerator && !session.sessionName && role !== "orchestrator" && role !== "guard") {
 			if (event.type === "tool_execution_end") {
 				tabTitleGenerator.onToolEnd({
 					toolName: event.toolName,
@@ -2057,11 +2069,48 @@ export async function runRpcMode(
 	// Handle a single command
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
 		const id = command.id;
+		if (
+			session.automationRole === "setup" &&
+			["prompt", "steer", "follow_up", "abort", "reload", "new_session", "switch_session"].includes(command.type)
+		)
+			session.invalidateAutomationDraft();
 
 		switch (command.type) {
 			// =================================================================
 			// Prompting
 			// =================================================================
+
+			case "configure_automation": {
+				await session.configureAutomation(command.options, (draft) =>
+					output({ type: "automation_approved", draft, setupFile: session.sessionFile }),
+				);
+				// A child can die before writing its first message. Save the identity before
+				// returning success so the host can still reopen the exact session.
+				session.sessionManager.persistNow();
+				return success(id, command.type);
+			}
+			case "automation_turn": {
+				const role = session.automationRole;
+				if (role !== "orchestrator" && role !== "guard") {
+					return error(id, command.type, "automation_turn requires an orchestrator or guard session");
+				}
+				if (
+					typeof command.message !== "string" ||
+					(command.feedback !== undefined && typeof command.feedback !== "boolean") ||
+					(command.nudge !== undefined && typeof command.nudge !== "boolean")
+				) {
+					return error(
+						id,
+						command.type,
+						"automation_turn expects a string message and optional boolean feedback and nudge flags",
+					);
+				}
+				return success(
+					id,
+					command.type,
+					await session.automationTurn(command.message, command.feedback, command.nudge),
+				);
+			}
 
 			case "prompt": {
 				const rejection = getBuiltinPromptRejection(command.message);
