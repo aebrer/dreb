@@ -847,6 +847,83 @@ describe("closed automation setup resume", () => {
 			expect((await fetch(`${base}/api/automations/${kept.id}/relaunch`, { method: "POST" })).status).toBe(404);
 		},
 	);
+
+	it("waits for a Guard that was still starting at Stop, then deletes its transcript with the setup", async () => {
+		const dir = await createTempProject();
+		const deleteSession = vi.fn(async (path: string) => {
+			await rm(path);
+			return { method: "trash" };
+		});
+		const { base, pool, clients } = await startServer({
+			automationSessionDir: join(dir, "automation-sessions"),
+			deleteSession,
+		});
+		const create = pool.create.bind(pool);
+		vi.spyOn(pool, "create").mockImplementation(async (cwd, path, automation) => {
+			const handle = await create(cwd, path, automation);
+			const sessionDir = automation?.sessionDir;
+			if (!sessionDir) throw new Error("Setup started without a session directory");
+			const sessionFile = join(sessionDir, "setup.jsonl");
+			await mkdir(sessionDir, { recursive: true });
+			await writeFile(
+				sessionFile,
+				`${JSON.stringify({ type: "session", version: 3, id: "setup", cwd: dir, timestamp: new Date().toISOString() })}\n`,
+			);
+			vi.mocked(handle.client.getState).mockResolvedValue({
+				...(await handle.client.getState()),
+				sessionId: "setup",
+				sessionFile,
+				messageCount: 0,
+			});
+			handle.client.configureAutomation = vi.fn(async () => {});
+			return handle;
+		});
+		const created = await createAutomationSetup(base, dir);
+		expect(created.status).toBe(201);
+		const setupFile = ((await created.json()) as RuntimeInfoDto).state.sessionFile!;
+		const workFile = join(dir, "orchestrator.jsonl");
+		const guardFile = join(dir, "guard.jsonl");
+		const guardStarting = Promise.withResolvers<void>();
+		const turns = vi.fn(async () => ({}));
+		vi.spyOn(pool, "startAutomationChild").mockImplementation(async (_cwd, role) => {
+			const file = role === "orchestrator" ? workFile : guardFile;
+			// Like a real role, configuration saves the transcript before the start finishes.
+			await writeFile(file, "{}\n");
+			if (role === "guard") await guardStarting.promise;
+			return { file, describe: async () => undefined, turn: turns, close: async () => {} };
+		});
+		clients[0].emit({
+			type: "automation_approved",
+			setupFile,
+			draft: { name: "Job", cwd: dir, instructions: "Go", orchestrator: {}, guard: {} },
+		});
+		await vi.waitFor(() => expect(existsSync(guardFile)).toBe(true));
+		const [run] = ((await (await fetch(`${base}/api/automations`)).json()) as { runs: AutomationRun[] }).runs;
+		expect((await fetch(`${base}/api/automations/${run.id}/stop`, { method: "POST" })).status).toBe(200);
+
+		// Delete right away, while the first Guard is still starting.
+		let deleted = false;
+		const deletion = fetch(`${base}/api/sessions`, {
+			method: "DELETE",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ path: setupFile }),
+		}).then((res) => {
+			deleted = true;
+			return res;
+		});
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(deleted).toBe(false);
+		expect(deleteSession).not.toHaveBeenCalled();
+
+		guardStarting.resolve();
+		expect((await deletion).status).toBe(200);
+		expect(deleteSession.mock.calls.map(([path]) => path)).toEqual([workFile, guardFile, setupFile]);
+		expect(((await (await fetch(`${base}/api/automations`)).json()) as { runs: AutomationRun[] }).runs).toEqual([]);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect([workFile, guardFile, setupFile].filter((file) => existsSync(file))).toEqual([]);
+		// Stop came first, so neither role ever got a turn.
+		expect(turns).not.toHaveBeenCalled();
+	});
 });
 
 describe("dashboard server — auth middleware", () => {

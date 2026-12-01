@@ -201,6 +201,39 @@ describe("AutomationRuns", () => {
 		await reopened.close();
 	});
 
+	it("waits for a Guard that was still starting at Stop before Delete reads the run's transcripts", async () => {
+		const work = child("work"),
+			guard = child("guard");
+		const acquired = Promise.withResolvers<typeof guard>();
+		const start = vi.fn<Start>().mockResolvedValueOnce(work).mockReturnValueOnce(acquired.promise);
+		const runs = new AutomationRuns({ historyFile, start });
+		launch(runs);
+		await settle();
+		expect(start).toHaveBeenCalledTimes(2);
+		runs.stop(owner, id);
+		// The Guard has not started yet, so its transcript is not known yet either.
+		expect(runs.roleFiles(owner, id)).toEqual([work.file]);
+		expect(() => runs.delete(owner, id)).toThrow(AutomationBusy);
+		await expect(runs.settled("mallory", id)).rejects.toThrow(AutomationNotFound);
+		let done = false;
+		const settling = runs.settled(owner, id).then(() => {
+			done = true;
+		});
+		await settle();
+		expect(done).toBe(false);
+
+		acquired.resolve(guard);
+		await settling;
+		expect(guard.close).toHaveBeenCalledOnce();
+		expect(work.close).toHaveBeenCalledOnce();
+		expect(guard.turn).not.toHaveBeenCalled();
+		expect(work.turn).not.toHaveBeenCalled();
+		expect(runs.roleFiles(owner, id)).toEqual([work.file, guard.file]);
+		runs.delete(owner, id);
+		expect(history()).toEqual([]);
+		await runs.close();
+	});
+
 	it.each(["We can stop.\n**STOP**", "We can continue.\nCONTINUE", '{"action":"stop","report":"done"}', ""])(
 		"keeps review open after decision-like prose: %s",
 		async (text) => {

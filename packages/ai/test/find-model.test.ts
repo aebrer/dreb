@@ -20,14 +20,14 @@ describe("isModelAlias", () => {
 
 describe("findModel", () => {
 	it("returns exact match when available", () => {
-		const model = findModel("anthropic", "claude-sonnet-4-5");
+		const model = findModel("anthropic", "claude-opus-4-5");
 		expect(model).toBeDefined();
-		expect(model!.id).toBe("claude-sonnet-4-5");
+		expect(model!.id).toBe("claude-opus-4-5");
 	});
 
 	it("returns same result as getModel for exact IDs", () => {
-		const exact = getModel("anthropic", "claude-sonnet-4-5");
-		const fuzzy = findModel("anthropic", "claude-sonnet-4-5");
+		const exact = getModel("anthropic", "claude-opus-4-5");
+		const fuzzy = findModel("anthropic", "claude-opus-4-5");
 		expect(fuzzy).toBe(exact);
 	});
 
@@ -84,9 +84,9 @@ describe("findModelInList", () => {
 
 	it("finds exact match by ID (case-insensitive)", () => {
 		const models = getModels("anthropic");
-		const result = findModelInList("claude-sonnet-4-5", models);
+		const result = findModelInList("claude-opus-4-5", models);
 		expect(result).toBeDefined();
-		expect(result!.id).toBe("claude-sonnet-4-5");
+		expect(result!.id).toBe("claude-opus-4-5");
 	});
 
 	it("produces same results as findModel for registry models", () => {

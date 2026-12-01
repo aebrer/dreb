@@ -190,6 +190,8 @@ export class AutomationRuns {
 	private readonly live = new Map<string, LiveRun>();
 	// Shutdown waits for resource acquisition/disposal, not for canceled model responses.
 	private readonly resources = new Set<Promise<unknown>>();
+	// The same starts and closes, grouped by run. They can outlive Stop, so Delete waits for them.
+	private readonly settling = new Map<string, Set<Promise<unknown>>>();
 	private readonly now: () => number;
 	private closed = false;
 	private pendingHistoryArchive: "move" | "copy" | undefined;
@@ -464,10 +466,23 @@ export class AutomationRuns {
 		return [...new Set(files.filter((file): file is string => file !== undefined))];
 	}
 
+	/**
+	 * Wait until no role of this run is still starting or closing. A role that was starting when
+	 * the run stopped records its transcript only once it starts, so call this before `roleFiles`.
+	 */
+	async settled(owner: string, id: string): Promise<void> {
+		if (this.runs.get(id)?.owner !== owner) throw new AutomationNotFound("Automation not found");
+		for (let pending = this.settling.get(id); pending; pending = this.settling.get(id)) {
+			await Promise.allSettled(pending);
+		}
+	}
+
 	delete(owner: string, id: string): void {
 		const run = this.runs.get(id);
 		if (run?.owner !== owner) throw new AutomationNotFound("Automation not found");
 		if (this.live.has(id)) throw new AutomationBusy("Cannot delete a running automation");
+		if (this.settling.has(id))
+			throw new AutomationBusy("Cannot delete an automation while its sessions are starting or closing");
 		this.save([...this.runs.values()].filter((row) => row !== run));
 		this.runs.delete(id);
 	}
@@ -476,9 +491,17 @@ export class AutomationRuns {
 		return this.live.get(live.run.id) === live;
 	}
 
-	private track<T>(task: Promise<T>): Promise<T> {
+	private track<T>(live: LiveRun, task: Promise<T>): Promise<T> {
+		const { id } = live.run;
+		const pending = this.settling.get(id) ?? new Set();
+		this.settling.set(id, pending);
+		pending.add(task);
 		this.resources.add(task);
-		return task.finally(() => this.resources.delete(task));
+		return task.finally(() => {
+			this.resources.delete(task);
+			pending.delete(task);
+			if (pending.size === 0 && this.settling.get(id) === pending) this.settling.delete(id);
+		});
 	}
 
 	private acquire(live: LiveRun, role: Role): Promise<Child | undefined> {
@@ -489,6 +512,7 @@ export class AutomationRuns {
 			if (acquired && this.tally(live, acquired.file)) this.persist("a compaction count");
 		};
 		return this.track(
+			live,
 			this.options
 				.start(draft.cwd, role, structuredClone(draft[role]), live.run.owner, compacted)
 				.then(async (child) => {
@@ -526,7 +550,7 @@ export class AutomationRuns {
 
 	private async release(live: LiveRun, child: Child): Promise<void> {
 		live.children.delete(child);
-		return this.track(child.close());
+		return this.track(live, child.close());
 	}
 
 	private async turn(

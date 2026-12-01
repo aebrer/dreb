@@ -19,7 +19,7 @@ const maxModel = findModel("openai", "gpt-5.6-sol")!;
 // Adaptive-thinking model (Opus/Sonnet 4.6+): thinkingDisplay is honored, defaults to "summarized".
 const adaptiveModel = findModel("anthropic", "opus-4-8")!;
 // Reasoning model that is NOT adaptive: thinkingDisplay resolves to undefined.
-const nonAdaptiveModel = findModel("anthropic", "sonnet-4-5")!;
+const nonAdaptiveModel = findModel("anthropic", "opus-4-5")!;
 
 function createSession({
 	thinkingLevel = "high",
@@ -170,7 +170,7 @@ describe("AgentSession Claude thinking levels", () => {
 	const opus46 = getModel("anthropic", "claude-opus-4-6");
 	const sonnet46 = getModel("anthropic", "claude-sonnet-4-6");
 	const opus48 = getModel("anthropic", "claude-opus-4-8");
-	const sonnet45 = getModel("anthropic", "claude-sonnet-4-5");
+	const opus45 = getModel("anthropic", "claude-opus-4-5");
 	const ALL_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 	it.each([
@@ -179,7 +179,7 @@ describe("AgentSession Claude thinking levels", () => {
 		["Sonnet 4.6", sonnet46, ["off", "minimal", "low", "medium", "high", "max"]],
 		["Sonnet 5.5", sonnet55, ALL_LEVELS],
 		["Haiku 5.5", haiku55, ALL_LEVELS],
-		["Sonnet 4.5", sonnet45, ["off", "minimal", "low", "medium", "high"]],
+		["Opus 4.5", opus45, ["off", "minimal", "low", "medium", "high"]],
 	] as const)("lists the available levels for %s", (_label, model, expected) => {
 		const { session } = createSession({ initialModel: model });
 		try {
@@ -190,7 +190,7 @@ describe("AgentSession Claude thinking levels", () => {
 	});
 
 	it("lands off on minimal for Opus 5.5 and keeps the saved off preference across switches", async () => {
-		const { session, settingsManager } = createSession({ thinkingLevel: "off", initialModel: sonnet45 });
+		const { session, settingsManager } = createSession({ thinkingLevel: "off", initialModel: opus45 });
 
 		try {
 			await session.setModel(opus55);
@@ -201,7 +201,7 @@ describe("AgentSession Claude thinking levels", () => {
 			expect(session.thinkingLevel).toBe("minimal");
 			expect(settingsManager.getDefaultThinkingLevel()).toBe("off");
 
-			await session.setModel(sonnet45);
+			await session.setModel(opus45);
 			expect(session.thinkingLevel).toBe("off");
 			expect(settingsManager.getDefaultThinkingLevel()).toBe("off");
 		} finally {
@@ -210,14 +210,14 @@ describe("AgentSession Claude thinking levels", () => {
 	});
 
 	it("keeps an explicitly chosen level when switching away from Opus 5.5", async () => {
-		const { session, settingsManager } = createSession({ thinkingLevel: "off", initialModel: sonnet45 });
+		const { session, settingsManager } = createSession({ thinkingLevel: "off", initialModel: opus45 });
 
 		try {
 			await session.setModel(opus55);
 			session.setThinkingLevel("low");
 			expect(settingsManager.getDefaultThinkingLevel()).toBe("low");
 
-			await session.setModel(sonnet45);
+			await session.setModel(opus45);
 			expect(session.thinkingLevel).toBe("low");
 		} finally {
 			session.dispose();
@@ -273,7 +273,7 @@ describe("AgentSession Claude thinking levels", () => {
 		const { session, settingsManager } = createSession({
 			thinkingLevel: "high",
 			defaultThinkingLevel: "off",
-			initialModel: sonnet45,
+			initialModel: opus45,
 		});
 
 		try {

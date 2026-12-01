@@ -40,12 +40,9 @@ describe("supportsMax", () => {
 		expect(supportsMax(getModel("anthropic", id))).toBe(true);
 	});
 
-	it.each(["claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5"] as const)(
-		"rejects native Anthropic model %s without max",
-		(id) => {
-			expect(supportsMax(getModel("anthropic", id))).toBe(false);
-		},
-	);
+	it.each(["claude-opus-4-5", "claude-haiku-4-5"] as const)("rejects native Anthropic model %s without max", (id) => {
+		expect(supportsMax(getModel("anthropic", id))).toBe(false);
+	});
 
 	it("offers Anthropic max on Copilot's Messages API but not on OpenRouter", () => {
 		expect(supportsMax(getModel("github-copilot", "claude-opus-4.8"))).toBe(true);

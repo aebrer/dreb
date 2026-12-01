@@ -48,7 +48,7 @@ async function captureParams(
 
 describe("Anthropic max_tokens default", () => {
 	it("defaults max_tokens to the model's full output ceiling (not maxTokens/3)", async () => {
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-opus-4-5");
 
 		const params = await captureParams(model, {});
 
@@ -59,7 +59,7 @@ describe("Anthropic max_tokens default", () => {
 	});
 
 	it("respects an explicit maxTokens when provided", async () => {
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-opus-4-5");
 
 		const params = await captureParams(model, { maxTokens: 1234 });
 

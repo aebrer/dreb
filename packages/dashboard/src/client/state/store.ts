@@ -1451,10 +1451,12 @@ export function createAppStore() {
 			api.subagentMessages(key, agentId, signal),
 		]);
 		if (signal?.aborted || !hydrationIdentityMatches(key, hydrationGuard)) return;
-		// Live events during the requests make the transcript stale, not the parent's role.
+		// Live events during the requests make the transcript stale, not the parent's role. Decide
+		// freshness first: restoring the role is itself a session mutation and bumps the revision.
+		const transcriptFresh = hydrationGuardMatches(key, hydrationGuard);
 		if (parent.status === "fulfilled" && parent.value?.automationRole) restoreAutomationRuntime(parent.value);
 		if (parent.status === "rejected") throw parent.reason;
-		if (!hydrationGuardMatches(key, hydrationGuard)) return;
+		if (!transcriptFresh) return;
 		if (transcript.status === "rejected") throw transcript.reason;
 		const { agent, messages } = transcript.value;
 		mutateSession(key, (session) => {

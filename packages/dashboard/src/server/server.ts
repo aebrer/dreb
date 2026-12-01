@@ -1534,6 +1534,8 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 			// row still lists what is left, and Delete can be tried again.
 			if (setup) {
 				for (const run of setupRuns) {
+					// A role that was still starting when the run stopped adds its transcript once it starts.
+					await runs.settled(setup.owner, run.id);
 					for (const file of runs.roleFiles(setup.owner, run.id)) {
 						if (existsSync(file)) await options.deleteSession(file);
 					}

@@ -2044,6 +2044,46 @@ describe("app store hydration", () => {
 		},
 	);
 
+	it.each(["orchestrator", "guard"] as const)(
+		"shows the saved transcript of a live %s's finished subagent after a quiet reload, and stays read-only",
+		async (role) => {
+			vi.mocked(api.runtime).mockResolvedValueOnce({
+				...runtimeSnapshot("role-parent", true),
+				automationRole: role,
+			});
+			vi.mocked(api.subagentMessages).mockResolvedValueOnce({
+				agent: agentSnapshot("bg1", "completed"),
+				messages: [{ role: "assistant", content: [{ type: "text", text: "saved child evidence" }] }],
+			});
+			const store = await makeStartedStore();
+
+			// A reload or shared link with no live event while the requests are pending: restoring the
+			// parent's role must not make this fresh transcript look stale.
+			await store.hydrateSubagent("role-parent", "bg1");
+
+			const session = store.sessions["role-parent"];
+			expect(session?.automationRuntime?.automationRole).toBe(role);
+			expect(session?.backgroundAgents.bg1?.status).toBe("completed");
+			expect(session?.subagents.bg1?.streaming).toBe(false);
+			expect(JSON.stringify(session?.subagents.bg1?.entries)).toContain("saved child evidence");
+		},
+	);
+
+	it("reports a failed parent-role request even when a live event made the transcript stale", async () => {
+		const parent = deferred<RuntimeInfoDto>();
+		const transcript = deferred<{ agent: BackgroundAgentDto; messages: unknown[] }>();
+		vi.mocked(api.runtime).mockReturnValueOnce(parent.promise);
+		vi.mocked(api.subagentMessages).mockReturnValueOnce(transcript.promise);
+		const store = await makeStartedStore();
+
+		const hydrate = store.hydrateSubagent("role-parent", "bg1");
+		emit("role-parent", { type: "background_agent_event", agentId: "bg1", event: { type: "agent_start" } });
+		parent.reject(new Error("parent runtime unavailable"));
+		transcript.resolve({ agent: agentSnapshot("bg1", "running"), messages: [] });
+
+		await expect(hydrate).rejects.toThrow("parent runtime unavailable");
+	});
+
 	it("does not let runtime_removed recreate a deleted session through stale subagent hydration", async () => {
 		const snapshot = deferred<{ agent: BackgroundAgentDto; messages: unknown[] }>();
 		vi.mocked(api.subagentMessages).mockReturnValueOnce(snapshot.promise);
