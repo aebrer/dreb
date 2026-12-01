@@ -3,13 +3,15 @@
  * cards (stable path/start order by default, user-selected sorting otherwise), then compact past
  * sessions grouped by project (3 rows + expand) with resume / rename / delete.
  * Screen-local name/path search and live-only attention filtering. "+ new session" modal.
+ * On narrow screens (≤700px) search and sort fold behind compact toggles in the
+ * section headings so the cards come first; desktop keeps them always visible.
  */
 
 import { createMemo, createSignal, For, type JSX, mergeProps, Show } from "solid-js";
 import type { FleetDto, RuntimeInfoDto, SessionInfoDto } from "../../shared/protocol.js";
 import { api } from "../api.js";
 import { FleetCard, Modal, relativeTime, Topbar } from "../components/common.js";
-import { FleetSortHeader, FleetSortReset, fleetColumnSort } from "../components/fleet-sort-headers.js";
+import { FleetSortHeader, FleetSortReset, FleetSortToggle, fleetColumnSort } from "../components/fleet-sort-headers.js";
 import { RenameSessionModal } from "../components/rename-session-modal.js";
 import { ResumeSessionModal, runtimeProjectChoices } from "../components/resume-session-modal.js";
 import { SessionCardSummary, sessionCardStatus } from "../components/session-card-summary.js";
@@ -28,6 +30,7 @@ import {
 	sortFleetRuntimes,
 } from "../state/fleet-sorting.js";
 import { createFleetStatsRefresh } from "../state/fleet-stats-refresh.js";
+import { createNarrowViewport } from "../state/narrow-viewport.js";
 import { fleetSort } from "../state/preferences.js";
 import type { AppStore } from "../state/store.js";
 
@@ -253,6 +256,14 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 	const [attentionOnly, setAttentionOnly] = createSignal(false);
 	const searchActive = createMemo(() => !!normalizeFleetQuery(query()));
 	const filtersActive = createMemo(() => searchActive() || attentionOnly());
+	// Narrow screens only: screen-local disclosure state, like the filters themselves.
+	const narrow = createNarrowViewport();
+	const [searchToggled, setSearchToggled] = createSignal(false);
+	const [liveSortOpen, setLiveSortOpen] = createSignal(false);
+	const [pastSortOpen, setPastSortOpen] = createSignal(false);
+	// An active filter keeps search open, so it can never be hidden behind its toggle.
+	const searchOpen = () => searchToggled() || filtersActive();
+	let searchInput: HTMLInputElement | undefined;
 	const [resumeError, setResumeError] = createSignal<string>();
 	const resumeRequests = new Map<string, Promise<void>>();
 	let fleetMain: HTMLElement | undefined;
@@ -321,6 +332,24 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 			disk: state.diskSessions.length,
 		};
 	});
+	const inventoryShown = () => counts().live > 0 || counts().disk > 0 || !!loadError();
+	const liveSectionShown = () => counts().live > 0 || attentionOnly();
+	/** The section heading that holds the narrow-screen search toggle: the first one rendered. */
+	const searchHost = (): "live" | "past" | undefined => {
+		if (!inventoryShown()) return undefined;
+		if (liveSectionShown()) return "live";
+		return hasPastSessions() ? "past" : undefined;
+	};
+
+	function toggleSearch(): void {
+		// Collapsing would hide an active filter; take the user to the input instead.
+		if (searchOpen() && !filtersActive()) {
+			setSearchToggled(false);
+			return;
+		}
+		setSearchToggled(true);
+		searchInput?.focus();
+	}
 
 	const recentProjects = createMemo(() => {
 		const normal = props.store.fleet();
@@ -419,13 +448,98 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 		}
 	}
 
+	// Built per placement: desktop's always-visible filter row, or a narrow
+	// screen's section-heading panels. Only one placement is mounted at a time.
+	const searchField = (compact: boolean) => (
+		<div class="fleet-search-field">
+			<label for="fleet-search" classList={{ "fleet-visually-hidden": compact }}>
+				Search sessions
+			</label>
+			<input
+				ref={searchInput}
+				id="fleet-search"
+				class="input"
+				type="search"
+				placeholder="Session name or project path…"
+				value={query()}
+				onInput={(event) => {
+					setQuery(event.currentTarget.value);
+					// A typed search keeps its panel open after clearing, ready for the next query.
+					setSearchToggled(true);
+				}}
+			/>
+		</div>
+	);
+	const clearFilters = (compact: boolean) => (
+		<button
+			type="button"
+			class="btn fleet-clear-filters"
+			classList={{ "btn-small": compact }}
+			aria-label={compact ? "Clear filters" : undefined}
+			disabled={!query() && !attentionOnly()}
+			onClick={() => {
+				setQuery("");
+				setAttentionOnly(false);
+			}}
+		>
+			{compact ? "clear" : "Clear filters"}
+		</button>
+	);
+	const filterResults = () => (
+		<output
+			class="fleet-filter-results muted small"
+			classList={{ "fleet-filter-results-active": filtersActive() }}
+			aria-live="polite"
+			aria-atomic="true"
+		>
+			<Show when={attentionOnly()}>Needs attention · live sessions only. </Show>
+			{filtersActive()
+				? `${liveRuntimes().length} matching live sessions · ${matchingPastCount()} matching past sessions. Past groups preview up to 3 matches unless expanded.`
+				: ""}
+		</output>
+	);
+	const searchToggle = () => (
+		<button
+			type="button"
+			class="btn btn-small fleet-panel-toggle"
+			classList={{ "fleet-panel-toggle-active": filtersActive() }}
+			aria-expanded={searchOpen()}
+			aria-controls="fleet-search-panel"
+			onClick={toggleSearch}
+		>
+			search
+		</button>
+	);
+	// The results stay mounted outside the collapsible panel so changes are announced.
+	const searchPanel = () => (
+		<>
+			<div id="fleet-search-panel" class="fleet-mobile-panel" hidden={!searchOpen()}>
+				<div class="fleet-search-row">
+					{searchField(true)}
+					{clearFilters(true)}
+				</div>
+			</div>
+			{filterResults()}
+		</>
+	);
+	const liveSortOptions = () => (
+		<fieldset class="fleet-live-headers" aria-label="Sort live sessions" aria-describedby="fleet-sort-help">
+			<FleetSortHeader sortKey="name" />
+			<FleetSortHeader sortKey="created" />
+			<FleetSortHeader sortKey="started" />
+			<FleetSortHeader sortKey="activity" />
+			<FleetSortHeader sortKey="path" />
+			<FleetSortReset />
+		</fieldset>
+	);
+
 	return (
 		<div class="screen-fill">
 			<Topbar store={props.store} active={screen()} />
 			{props.inventory?.banner}
 			<main class="container" ref={fleetMain}>
 				<div class="fleet-head">
-					<div>
+					<div class="fleet-head-title">
 						<h1>{screen()}</h1>
 						<div class="fleet-counts muted small">
 							<fieldset class="fleet-live-filters" aria-label="Filter live sessions">
@@ -463,36 +577,14 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 					</button>
 				</div>
 
-				<div class="fleet-filters">
-					<div class="fleet-search-field">
-						<label for="fleet-search">Search sessions</label>
-						<input
-							id="fleet-search"
-							class="input"
-							type="search"
-							placeholder="Session name or project path…"
-							value={query()}
-							onInput={(event) => setQuery(event.currentTarget.value)}
-						/>
+				{/* Narrow screens move search into the first section heading; with no section, it stays here. */}
+				<Show when={!narrow() || !searchHost()}>
+					<div class="fleet-filters">
+						{searchField(false)}
+						{clearFilters(false)}
+						{filterResults()}
 					</div>
-					<button
-						type="button"
-						class="btn fleet-clear-filters"
-						disabled={!query() && !attentionOnly()}
-						onClick={() => {
-							setQuery("");
-							setAttentionOnly(false);
-						}}
-					>
-						Clear filters
-					</button>
-					<output class="fleet-filter-results muted small" aria-live="polite" aria-atomic="true">
-						<Show when={attentionOnly()}>Needs attention · live sessions only. </Show>
-						{filtersActive()
-							? `${liveRuntimes().length} matching live sessions · ${matchingPastCount()} matching past sessions. Past groups preview up to 3 matches unless expanded.`
-							: ""}
-					</output>
-				</div>
+				</Show>
 
 				<output id="fleet-sort-help" class="fleet-visually-hidden">
 					{SORT_HELP[fleetSort().key]}
@@ -513,7 +605,7 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 				</Show>
 
 				<Show
-					when={counts().live > 0 || counts().disk > 0 || loadError()}
+					when={inventoryShown()}
 					fallback={
 						<div class="empty-state">
 							<p>No sessions yet.</p>
@@ -525,23 +617,27 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 						</div>
 					}
 				>
-					<Show when={counts().live > 0 || attentionOnly()}>
+					<Show when={liveSectionShown()}>
 						<section class="live-sessions" aria-labelledby="live-sessions-heading">
 							<div class="fleet-section-head">
 								<h2 id="live-sessions-heading">live sessions</h2>
-								<fieldset
-									class="fleet-live-headers"
-									aria-label="Sort live sessions"
-									aria-describedby="fleet-sort-help"
-								>
-									<FleetSortHeader sortKey="name" label="Session" />
-									<FleetSortHeader sortKey="created" label="Created" />
-									<FleetSortHeader sortKey="started" label="Started" />
-									<FleetSortHeader sortKey="activity" label="Last activity" />
-									<FleetSortHeader sortKey="path" label="Project" />
-									<FleetSortReset />
-								</fieldset>
+								<Show when={narrow()} fallback={liveSortOptions()}>
+									<div class="fleet-panel-toggles">
+										{searchToggle()}
+										<FleetSortToggle
+											expanded={liveSortOpen()}
+											controls="fleet-live-sort-panel"
+											onToggle={() => setLiveSortOpen((open) => !open)}
+										/>
+									</div>
+								</Show>
 							</div>
+							<Show when={narrow()}>
+								{searchPanel()}
+								<div id="fleet-live-sort-panel" class="fleet-mobile-panel" hidden={!liveSortOpen()}>
+									{liveSortOptions()}
+								</div>
+							</Show>
 							<Show when={liveRuntimes().length === 0}>
 								<p class="muted">No live sessions match these filters.</p>
 							</Show>
@@ -576,11 +672,42 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 						<section class="past-sessions" aria-labelledby="past-sessions-heading">
 							<div class="fleet-section-head">
 								<h2 id="past-sessions-heading">past sessions</h2>
-								<fieldset class="fleet-project-order" aria-label="Sort past projects">
-									<FleetSortHeader sortKey="path" label="Project" />
-									<FleetSortReset />
-								</fieldset>
+								<Show
+									when={narrow()}
+									fallback={
+										<fieldset class="fleet-project-order" aria-label="Sort past projects">
+											<FleetSortHeader sortKey="path" />
+											<FleetSortReset />
+										</fieldset>
+									}
+								>
+									<div class="fleet-panel-toggles">
+										<Show when={searchHost() === "past"}>{searchToggle()}</Show>
+										<FleetSortToggle
+											expanded={pastSortOpen()}
+											controls="fleet-past-sort-panel"
+											onToggle={() => setPastSortOpen((open) => !open)}
+										/>
+									</div>
+								</Show>
 							</div>
+							<Show when={narrow()}>
+								<Show when={searchHost() === "past"}>{searchPanel()}</Show>
+								{/* The table's sorting headings are not shown on narrow screens; these replace them. */}
+								<div id="fleet-past-sort-panel" class="fleet-mobile-panel" hidden={!pastSortOpen()}>
+									<fieldset
+										class="fleet-past-sort-options"
+										aria-label="Sort past sessions"
+										aria-describedby="fleet-sort-help"
+									>
+										<FleetSortHeader sortKey="name" />
+										<FleetSortHeader sortKey="created" />
+										<FleetSortHeader sortKey="activity" />
+										<FleetSortHeader sortKey="path" />
+										<FleetSortReset />
+									</fieldset>
+								</div>
+							</Show>
 							<Show when={fleetSort().key === "started"}>
 								<p class="fleet-history-note muted small">
 									Runtime started applies to live sessions only. Past sessions stay newest first.
@@ -602,7 +729,7 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 								<thead>
 									<tr>
 										<th scope="col" id="fleet-session-column" aria-sort={fleetColumnSort("name")}>
-											<FleetSortHeader sortKey="name" label="Session" />
+											<FleetSortHeader sortKey="name" />
 										</th>
 										<th
 											scope="col"
@@ -610,7 +737,7 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 											class="fleet-date-column"
 											aria-sort={fleetColumnSort("created")}
 										>
-											<FleetSortHeader sortKey="created" label="Created" />
+											<FleetSortHeader sortKey="created" />
 										</th>
 										<th
 											scope="col"
@@ -618,7 +745,7 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 											class="fleet-date-column"
 											aria-sort={fleetColumnSort("activity")}
 										>
-											<FleetSortHeader sortKey="activity" label="Last activity" />
+											<FleetSortHeader sortKey="activity" />
 										</th>
 										<th
 											scope="col"
@@ -695,25 +822,13 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 																			</span>
 																		</Show>
 																	</td>
-																	<td
-																		class="disk-created"
-																		headers="fleet-created-column"
-																		data-label="Created"
-																	>
+																	<td class="disk-created" headers="fleet-created-column">
 																		<SessionTime value={session().created} label="session creation" />
 																	</td>
-																	<td
-																		class="disk-activity"
-																		headers="fleet-activity-column"
-																		data-label="Last activity"
-																	>
+																	<td class="disk-activity" headers="fleet-activity-column">
 																		<SessionTime value={session().modified} label="last activity" />
 																	</td>
-																	<td
-																		class="disk-messages"
-																		headers="fleet-messages-column"
-																		data-label="Messages"
-																	>
+																	<td class="disk-messages" headers="fleet-messages-column">
 																		{session().messageCount}
 																	</td>
 																	<td headers="fleet-actions-column" class="fleet-actions-cell">

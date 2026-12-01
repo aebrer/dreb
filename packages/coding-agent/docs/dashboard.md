@@ -157,7 +157,8 @@ networking window above.
 
 ### Automate
 
-Automate reuses Fleet's page controls and responsive layout: counts,
+Automate reuses Fleet's page controls and responsive layout, including its
+compact narrow-screen toggles: counts,
 [search and filters](#fleet-search-and-filters), [sorting](#fleet-sorting)
 with the same stable default ordering, and live cards that show activity and
 needs-attention state. Past sessions are grouped by project with the same
@@ -346,8 +347,16 @@ live card's exact session file never reappears as a historical result. Expanded
 projects stay expanded when filters or sorting change. **Clear filters** clears
 search and attention without changing sorting; sorting's **Reset** leaves filters
 intact. No-match messages keep section controls usable and are distinct from an
-actually empty inventory. The labelled native controls support keyboard use and
-44px touch targets at <=700px.
+actually empty inventory. The labelled native controls support keyboard use.
+
+At <=700px, search folds behind a compact **search** toggle in the first section
+heading (live sessions, or past sessions when no live section is shown), so the
+live cards come first. Opening it focuses the input, which shares a row with a
+compact **clear** button (still named Clear filters). An active search or
+attention filter always keeps the panel open, so a filter is never hidden: the
+**needs attention** count opens it for as long as that filter is on, and a typed
+search keeps it open after clearing. Panels start closed and, like the filters,
+reset on navigation or reload.
 
 Search and attention state belong only to the mounted Fleet screen: navigation
 away or reload clears them. The existing browser-local sort preference still
@@ -374,9 +383,14 @@ Click a sort header to select its key: dates initially sort descending
 (newest-first), names and paths ascending. Clicking the selected key reverses
 its direction. Arrows and accessible button state communicate the selected key
 and direction; sortable table headings also expose `aria-sort`. **Reset** restores
-**Default**. Sorting buttons support native keyboard activation. At <=700px,
-they provide 44px touch targets and table rows stack while accessible column
-headings and sorting buttons remain available.
+**Default**. Sorting buttons support native keyboard activation.
+
+At <=700px, sorting folds behind compact **sort** toggles in the live and past
+section headings. While closed, a toggle shows the active key and direction
+(for example `Last activity ↓`; `sort` for Default). The live panel holds the
+same Session, Created, Started, Last activity, Project and Reset buttons. The
+past panel holds Session, Created, Last activity, Project and Reset in place of
+the table's column-heading row, which is not shown on narrow screens.
 
 The six modes remain **Default**, **Last activity**, **Session created**,
 **Runtime started (live only)**, **Session name**, and **Project path**; there is
@@ -930,12 +944,17 @@ concurrency slot, or between chain steps — the drill-in dock shows a
 
 ## Responsive behavior
 
-Single breakpoint at 700px. At <=700px, fleet cards and past-session table rows
-stack; long session names, status chips, project paths, activity and subagent
-text, and past-session labels wrap within their cards or rows rather than
-spilling off-screen. The grouped table preserves accessible column headings;
-header sorting buttons remain keyboard-operable with 44px touch targets. The
-session view prioritizes read-and-steer (model/thinking switchers collapse into
+Single breakpoint at 700px. At <=700px, Fleet and Automate put live cards first:
+the title shares a row with the new-session button and search and sorting fold
+behind compact heading toggles (see [Fleet search and filters](#fleet-search-and-filters)
+and [Fleet sorting](#fleet-sorting)). Fleet cards stack, project headers stay on
+one line, and each past session compacts to its name, one metadata line
+(`created … · active … · N msgs`) and one row of actions. Long session names,
+status chips, project paths, and activity and subagent text wrap within their
+cards or rows rather than spilling off-screen. These compact controls are at
+least 24px tall (WCAG 2.5.8) and keyboard-operable. The top bar keeps the
+wordmark and connection/mode chips on one row (a long remote label truncates)
+and the navigation on the next. The session view prioritizes read-and-steer (model/thinking switchers collapse into
 ⋯, and task/subagent panels default collapsed), and the file table shows name +
 download only. The session fleet sidebar becomes a fixed overlay drawer —
 hidden by default regardless of the desktop collapse preference, opened from

@@ -53,13 +53,15 @@ Screenshots of each screen are in the [dreb README](https://github.com/aebrer/dr
   auto-generate a title from the saved session log).
   Sessions remain listed when their historical project path is missing; resume
   then asks for an existing runtime directory and shows both paths without
-  changing the persisted session header. At <=700px, cards and past-session
-  table rows stack; long session names, status chips, project paths,
-  activity/subagent text, and past-session labels wrap within cards or rows
-  rather than spilling off-screen. Accessible table headings, keyboard sorting
-  buttons, and 44px touch targets are preserved. `+ new session` anywhere.
+  changing the persisted session header. At <=700px, live cards come first:
+  search and sorting fold behind compact **search**/**sort** toggles in the
+  section headings, cards stack, and each past session compacts to its name,
+  one metadata line and one row of actions; long session names, status chips,
+  project paths, and activity/subagent text wrap within cards or rows rather
+  than spilling off-screen. The top bar keeps its chips beside the wordmark and
+  the navigation on one row. `+ new session` anywhere.
 - **[Automate](../coding-agent/docs/dashboard.md#automate)** — reuses Fleet's
-  counts, search, filters, sorting, live cards, and expandable project groups
+  counts, search, filters, sorting, narrow-screen layout, live cards, and expandable project groups
   with familiar actions, but keeps setups and runs out of Fleet. **New automation**
   uses Fleet's new-session picker: enter a project path, select a recent project,
   or use the group's **+ new** to prefill the path. The first prompt is optional.
@@ -178,8 +180,13 @@ remain excluded from history even when their live card is hidden. Search and
 attention combine with the existing shared sort and expansion state.
 **Clear filters** resets search/attention only; sorting's **Reset** leaves filters
 intact. No-match messages keep the controls available rather than claiming an
-existing inventory is empty. Controls are labelled, keyboard-operable and have
-44px touch targets at <=700px.
+existing inventory is empty. Controls are labelled and keyboard-operable.
+
+At <=700px, search sits behind a compact **search** toggle in the first section
+heading so live cards come first. Opening it focuses the input, beside a compact
+**clear** button (still named Clear filters). An active search or attention
+filter always keeps it open: the **needs attention** count opens it while that
+filter is on, and a typed search stays open after clearing. Panels start closed.
 
 Filters are local to the mounted Fleet screen and clear on reload or navigation;
 only the existing sorting preference persists. Filtering uses existing
@@ -204,8 +211,12 @@ section header. Project-header rows and three-row previews/expansion remain.
 Click a sort header to select its key (dates initially descending/newest-first,
 text ascending); clicking the selected key reverses direction. Arrows and
 accessible button state show the selection, and sortable table headings expose
-`aria-sort`. **Reset** restores **Default**. Small screens stack rows while
-preserving accessible headings, keyboard buttons, and 44px touch targets.
+`aria-sort`. **Reset** restores **Default**. At <=700px, sorting sits behind
+compact **sort** toggles in the live and past headings; a closed toggle shows the
+active key and direction (for example `Last activity ↓`). The past panel holds
+Session, Created, Last activity, Project and Reset in place of the table's
+heading row, which narrow screens do not show. Compact controls are at least
+24px tall.
 
 **Default** keeps live cards in effective-project-path ascending, then
 runtime-start ascending order, with stable ties; historical rows use newest

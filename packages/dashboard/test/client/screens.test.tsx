@@ -954,6 +954,36 @@ describe("automation inventory and saved records", () => {
 		}
 	});
 
+	it("gives Automate Fleet's narrow-screen toggles with run details and every saved-setup action", async () => {
+		stubMobile(true);
+		const live = run("live-run", "/project", 2, "working");
+		const finished = { ...run("done-run", "/project", 1, "stopped"), endedAt: 3 };
+		vi.mocked(api.automations).mockResolvedValue(automationInventory([live, finished]));
+		const store = makeStore();
+		const { container: el, dispose } = mountDisposable(() => <AutomateScreen store={store} />);
+		try {
+			await vi.waitFor(() => expect(el.querySelector(".past-sessions .disk-row")).not.toBeNull());
+			expect(el.querySelector("h1")?.textContent).toBe("automate");
+			expect(el.querySelector(".fleet-filters")).toBeNull();
+			const search = el.querySelector(".live-sessions .fleet-panel-toggle:not(.fleet-sort-toggle)");
+			expect(search?.getAttribute("aria-controls")).toBe("fleet-search-panel");
+			expect(el.querySelector(".live-sessions .fleet-sort-toggle")?.getAttribute("aria-expanded")).toBe("false");
+			expect(el.querySelector(".past-sessions .fleet-sort-toggle")?.getAttribute("aria-expanded")).toBe("false");
+			expect(el.querySelector(".live-sessions article details")).not.toBeNull();
+			const row = el.querySelector(".past-sessions .disk-row")!;
+			expect(row.querySelector(".fleet-name-cell > details summary")?.textContent).toContain("Run details");
+			expect([...row.querySelectorAll(".actions .btn")].map((button) => button.textContent)).toEqual([
+				"open",
+				"resume",
+				"rename",
+				"delete",
+			]);
+		} finally {
+			dispose();
+			store.stop();
+		}
+	});
+
 	it("opens each saved transcript, the run report, and its decision history without starting a runtime", async () => {
 		const base = run("run/one", "/project", 0, "stopped");
 		const saved: AutomationRun = {
@@ -7605,6 +7635,124 @@ describe("dashboard client regressions", () => {
 				expect(el.querySelector(".fleet-live-note")).toBeNull();
 				clear(el).click();
 				expect(el.querySelector(".fleet-live-note")?.textContent).toContain("2 live sessions");
+			});
+		});
+
+		describe("narrow-screen disclosures", () => {
+			const toggle = (el: ParentNode, section: "live" | "past", panel: "search" | "sort") =>
+				el.querySelector<HTMLButtonElement>(
+					`.${section}-sessions .fleet-panel-toggle${panel === "sort" ? ".fleet-sort-toggle" : ":not(.fleet-sort-toggle)"}`,
+				);
+			const panel = (el: ParentNode, id: string) => el.querySelector<HTMLElement>(`#${id}`)!;
+			const keys = (root: ParentNode) =>
+				[...root.querySelectorAll<HTMLElement>(".fleet-sort-header")].map((button) => button.dataset.sortKey);
+
+			it("folds search and sorting behind closed, wired heading toggles only on narrow screens", () => {
+				const live = [runtimeInfo("b", "/b"), runtimeInfo("a", "/a")];
+				const past = [disk("p1", "/p", 1)];
+				const wide = fixture(live, past);
+				expect(wide.el.querySelector(".fleet-panel-toggle")).toBeNull();
+				expect(wide.el.querySelector(".fleet-filters #fleet-search")).not.toBeNull();
+				wide.dispose();
+
+				stubMobile(true);
+				const { el } = fixture(live, past);
+				expect(el.querySelector(".fleet-filters")).toBeNull();
+				expect(toggle(el, "past", "search")).toBeNull();
+				const search = toggle(el, "live", "search")!;
+				for (const [button, id] of [
+					[search, "fleet-search-panel"],
+					[toggle(el, "live", "sort")!, "fleet-live-sort-panel"],
+					[toggle(el, "past", "sort")!, "fleet-past-sort-panel"],
+				] as const) {
+					expect(button.getAttribute("aria-expanded")).toBe("false");
+					expect(button.getAttribute("aria-controls")).toBe(id);
+					expect(panel(el, id).hidden).toBe(true);
+					button.click();
+					expect(button.getAttribute("aria-expanded")).toBe("true");
+					expect(panel(el, id).hidden).toBe(false);
+				}
+				// One labelled input; the past panel replaces the table's sorting row.
+				expect(el.querySelectorAll("#fleet-search")).toHaveLength(1);
+				expect(el.querySelector("label[for='fleet-search']")?.classList.contains("fleet-visually-hidden")).toBe(
+					true,
+				);
+				expect(el.querySelector(".fleet-search-row .fleet-clear-filters")?.getAttribute("aria-label")).toBe(
+					"Clear filters",
+				);
+				expect(el.querySelector(".fleet-section-head .fleet-sort-header")).toBeNull();
+				expect(keys(panel(el, "fleet-live-sort-panel"))).toEqual([
+					"name",
+					"created",
+					"started",
+					"activity",
+					"path",
+				]);
+				expect(keys(panel(el, "fleet-past-sort-panel"))).toEqual(["name", "created", "activity", "path"]);
+				expect(panel(el, "fleet-past-sort-panel").querySelector(".fleet-sort-reset")).not.toBeNull();
+				search.click();
+				expect(search.getAttribute("aria-expanded")).toBe("false");
+			});
+
+			it("opens search for active filters, labels both sort toggles with the shared order and resets on remount", () => {
+				stubMobile(true);
+				const live = [{ ...runtimeInfo("b", "/b"), needsAttention: true }, runtimeInfo("a", "/a")];
+				const past = [disk("p1", "/p", 1)];
+				const { el, dispose } = fixture(live, past);
+				const search = toggle(el, "live", "search")!;
+				const counts = () => el.querySelectorAll<HTMLButtonElement>(".fleet-count-filter");
+				counts()[1].click();
+				expect(search.getAttribute("aria-expanded")).toBe("true");
+				expect(search.classList.contains("fleet-panel-toggle-active")).toBe(true);
+				expect(el.querySelector(".fleet-filter-results")?.textContent).toContain("live sessions only");
+				search.click(); // cannot collapse over an active filter
+				expect(search.getAttribute("aria-expanded")).toBe("true");
+				expect(document.activeElement).toBe(el.querySelector("#fleet-search"));
+				counts()[0].click();
+				expect(search.getAttribute("aria-expanded")).toBe("true");
+
+				const liveSort = toggle(el, "live", "sort")!;
+				const pastSort = toggle(el, "past", "sort")!;
+				expect(liveSort.textContent).toBe("sort");
+				expect(liveSort.getAttribute("aria-label")).toBe("Sort: Default");
+				liveSort.click();
+				header(panel(el, "fleet-live-sort-panel"), "activity").click();
+				for (const button of [liveSort, pastSort]) {
+					expect(button.textContent).toBe("Last activity↓");
+					expect(button.getAttribute("aria-label")).toBe("Sort: Last activity, descending");
+					expect(button.classList.contains("fleet-panel-toggle-active")).toBe(true);
+				}
+				dispose();
+
+				// Disclosures are screen-local like the filters; the sort preference persists.
+				const remounted = fixture(live, past).el;
+				for (const button of [
+					toggle(remounted, "live", "search")!,
+					toggle(remounted, "live", "sort")!,
+					toggle(remounted, "past", "sort")!,
+				]) {
+					expect(button.getAttribute("aria-expanded")).toBe("false");
+				}
+				expect(toggle(remounted, "live", "sort")!.textContent).toBe("Last activity↓");
+			});
+
+			it("keeps search reachable in the past heading or in place when no live section is shown", () => {
+				stubMobile(true);
+				const withHistory = fixture([], [disk("p1", "/p", 1)]);
+				expect(withHistory.el.querySelector(".live-sessions")).toBeNull();
+				expect(withHistory.el.querySelector(".fleet-filters")).toBeNull();
+				toggle(withHistory.el, "past", "search")!.click();
+				expect(panel(withHistory.el, "fleet-search-panel").hidden).toBe(false);
+				// A live-only attention filter brings back the live heading, which then holds search.
+				withHistory.el.querySelectorAll<HTMLButtonElement>(".fleet-count-filter")[1].click();
+				expect(toggle(withHistory.el, "live", "search")?.getAttribute("aria-expanded")).toBe("true");
+				expect(toggle(withHistory.el, "past", "search")).toBeNull();
+				withHistory.dispose();
+
+				const empty = fixture([], []);
+				expect(empty.el.textContent).toContain("No sessions yet.");
+				expect(empty.el.querySelector(".fleet-filters #fleet-search")).not.toBeNull();
+				expect(empty.el.querySelector(".fleet-panel-toggle")).toBeNull();
 			});
 		});
 

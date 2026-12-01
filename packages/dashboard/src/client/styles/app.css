@@ -191,7 +191,8 @@ body {
 }
 
 .fleet-live-headers,
-.fleet-project-order {
+.fleet-project-order,
+.fleet-past-sort-options {
 	border: 0;
 	padding: 0;
 	margin: 0;
@@ -235,6 +236,62 @@ body {
 .fleet-sort-arrow {
 	width: 1em;
 	flex-shrink: 0;
+}
+
+/* Narrow screens only (FleetScreen renders these at ≤700px): compact
+   disclosures in the section headings so live cards come first. */
+.fleet-panel-toggles {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: var(--space-2);
+	margin-left: auto;
+	min-width: 0;
+}
+
+.fleet-panel-toggle {
+	white-space: nowrap;
+}
+
+.fleet-panel-toggle[aria-expanded="true"],
+.fleet-panel-toggle-active {
+	border-color: var(--text);
+}
+
+.fleet-panel-toggle:focus-visible {
+	outline: 2px solid var(--text);
+	outline-offset: 2px;
+}
+
+.fleet-sort-toggle .fleet-sort-arrow {
+	width: auto;
+	margin-left: var(--space-1);
+}
+
+/* No display here, so the native [hidden] attribute keeps closed panels out of
+   the layout and the focus order. */
+.fleet-mobile-panel {
+	margin-bottom: var(--space-3);
+}
+
+.fleet-search-row {
+	display: flex;
+	align-items: stretch;
+	gap: var(--space-2);
+}
+
+.fleet-search-row .fleet-search-field {
+	flex: 1 1 auto;
+	gap: 0;
+}
+
+.fleet-search-row .fleet-search-field input {
+	padding-top: var(--space-1);
+	padding-bottom: var(--space-1);
+}
+
+.fleet-search-row .fleet-clear-filters {
+	flex: 0 0 auto;
 }
 
 .fleet-history-note,
@@ -331,50 +388,52 @@ body {
 }
 
 @media (max-width: 700px) {
-	.fleet-search-field input,
-	.fleet-clear-filters,
-	.fleet-count-filter {
-		min-width: 44px;
-		min-height: 44px;
+	/* Title and new-session share one row; the counts sit underneath. */
+	.fleet-head {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto;
+		align-items: center;
+		gap: 2px var(--space-3);
+		margin: var(--space-1) 0 var(--space-3);
 	}
 
-	.fleet-sort-header,
-	.fleet-sort-reset,
-	.fleet-session-table .btn {
-		min-height: 44px;
+	.fleet-head-title {
+		display: contents;
 	}
 
+	.fleet-head h1 {
+		grid-area: 1 / 1;
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
+
+	.fleet-head > .btn {
+		grid-area: 1 / 2;
+	}
+
+	.fleet-head .fleet-counts {
+		grid-area: 2 / 1 / 3 / -1;
+	}
+
+	.fleet-section-head h2 {
+		white-space: nowrap;
+	}
+
+	.live-sessions > .fleet-filter-results-active,
+	.past-sessions > .fleet-filter-results-active {
+		display: block;
+		margin: calc(-1 * var(--space-2)) 0 var(--space-3);
+	}
+
+	/* Past sessions: the heading's sort panel replaces the table's heading row. */
 	.fleet-session-table,
-	.fleet-session-table thead,
 	.fleet-session-table tbody {
 		display: block;
 		width: 100%;
 	}
 
-	.fleet-session-table thead tr {
-		display: flex;
-		flex-wrap: wrap;
-		gap: var(--space-2);
-		border-bottom: var(--hairline);
-	}
-
-	.fleet-session-table thead th {
-		display: block;
-		width: auto;
-		padding: 0;
-		border: 0;
-	}
-
-	.fleet-session-table thead .fleet-date-column {
-		width: auto;
-	}
-
-	.fleet-session-table .fleet-static-heading {
-		position: absolute;
-		width: 1px;
-		height: 1px;
-		overflow: hidden;
-		clip-path: inset(50%);
+	.fleet-session-table thead {
+		display: none;
 	}
 
 	.fleet-session-table .fleet-project-row,
@@ -384,10 +443,41 @@ body {
 		display: block;
 	}
 
+	.fleet-session-table .project-group {
+		margin-bottom: var(--space-2);
+	}
+
+	.fleet-session-table .fleet-project-row th {
+		padding: var(--space-4) 0 var(--space-1);
+	}
+
+	/* One line per project: path (wrapping only when long), count, + new. */
+	.fleet-session-table .group-head {
+		flex-wrap: nowrap;
+		align-items: center;
+		gap: var(--space-2);
+	}
+
+	.fleet-session-table .group-head h3 {
+		flex: 1 1 auto;
+	}
+
+	.fleet-session-table .group-head > span {
+		flex: 0 1 auto;
+		min-width: 0;
+		text-align: right;
+	}
+
+	.fleet-session-table .group-head .btn {
+		flex: 0 0 auto;
+	}
+
+	/* Each session: its name, one metadata line, then one row of actions. */
 	.fleet-session-table .disk-row {
-		display: grid;
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: var(--space-2) var(--space-3);
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 2px var(--space-1);
 		padding: var(--space-2) 0;
 	}
 
@@ -398,19 +488,34 @@ body {
 		max-width: 100%;
 	}
 
-	.fleet-session-table .fleet-name-cell {
-		grid-column: 1 / -1;
-	}
-
-	.fleet-session-table .disk-row [data-label]::before {
-		content: attr(data-label);
-		display: block;
-		font-size: var(--fs-small);
-		margin-bottom: 2px;
-	}
-
-	.fleet-session-table .group-head h3 {
+	.fleet-session-table .fleet-name-cell,
+	.fleet-session-table .fleet-actions-cell {
 		flex: 1 1 100%;
+	}
+
+	.fleet-session-table .fleet-actions-cell {
+		margin-top: var(--space-1);
+	}
+
+	.fleet-session-table .actions {
+		justify-content: flex-start;
+	}
+
+	/* Inline labels stand in for the hidden column headings. */
+	.fleet-session-table .disk-created::before {
+		content: "created ";
+	}
+
+	.fleet-session-table .disk-activity::before {
+		content: "· active ";
+	}
+
+	.fleet-session-table .disk-messages::before {
+		content: "· ";
+	}
+
+	.fleet-session-table .disk-messages::after {
+		content: " msgs";
 	}
 }
 
@@ -3416,6 +3521,37 @@ details.thinking .thinking-body {
 		min-width: 0;
 		padding-left: var(--space-3);
 		padding-right: var(--space-3);
+	}
+
+	/* Wordmark and the connection/mode chips share the first row and the
+	   navigation takes the second, instead of wrapping into three rows. The
+	   mode chip yields width first and truncates its label. */
+	.topbar-inner {
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr) auto minmax(0, max-content);
+		align-items: center;
+		gap: var(--space-2);
+	}
+
+	.topbar-inner > .wordmark {
+		grid-area: 1 / 1;
+	}
+
+	.topbar-inner > .topbar-spacer {
+		grid-area: 1 / 2;
+	}
+
+	.topbar-inner > .connection-indicator {
+		grid-area: 1 / 3;
+	}
+
+	.topbar-inner > .chip {
+		grid-area: 1 / 4;
+	}
+
+	.topbar nav {
+		grid-area: 2 / 1 / 3 / -1;
+		gap: var(--space-1) var(--space-3);
 	}
 
 	.session-grid {

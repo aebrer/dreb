@@ -540,8 +540,8 @@ async function captureShot(
 		else await page.evaluate(fontsReady);
 		await problems.waitForQuiet();
 		if (inventoryShot) {
-			// Frame both inventory screens after fonts settle. The shared phone crop
-			// starts at the live heading, while desktop starts at the page top.
+			// Frame both inventory screens after fonts settle; Automate reuses its
+			// Fleet pair's framing. Today every Fleet shot starts at the page top.
 			await (shot.prepare ?? pairedFleetShot(shot)?.prepare)?.(page);
 		}
 		// Two frames so layout from the final scroll/state settles before capture.

@@ -14,9 +14,21 @@
  * toggle, closed by scrim tap or entry tap (which also navigates).
  */
 
-import { createEffect, createMemo, createSignal, createUniqueId, For, type JSX, onCleanup, Show } from "solid-js";
+import {
+	createComputed,
+	createEffect,
+	createMemo,
+	createSignal,
+	createUniqueId,
+	For,
+	type JSX,
+	on,
+	onCleanup,
+	Show,
+} from "solid-js";
 import type { RuntimeInfoDto } from "../../shared/protocol.js";
 import { createFleetStatsRefresh } from "../state/fleet-stats-refresh.js";
+import { createNarrowViewport } from "../state/narrow-viewport.js";
 import { sessionSidebarCollapsed, setSessionSidebarCollapsed } from "../state/preferences.js";
 import type { AppStore } from "../state/store.js";
 import { createFleetSidebarResize, FleetSidebarResizeHandle } from "./fleet-sidebar-resize.js";
@@ -44,16 +56,10 @@ export function fleetSidebarOrder(runtimes: readonly RuntimeInfoDto[]): RuntimeI
  */
 export function createFleetSidebarUi() {
 	const [overlayOpen, setOverlayOpen] = createSignal(false);
-	const media = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 700px)") : undefined;
-	const [mobile, setMobile] = createSignal(media?.matches ?? false);
-	const onMediaChange = (event: MediaQueryListEvent) => {
-		// A breakpoint crossing never resurrects a previously open drawer and
-		// never overwrites the independently persisted desktop preference.
-		setOverlayOpen(false);
-		setMobile(event.matches);
-	};
-	media?.addEventListener("change", onMediaChange);
-	onCleanup(() => media?.removeEventListener("change", onMediaChange));
+	const mobile = createNarrowViewport();
+	// A breakpoint crossing never resurrects a previously open drawer and
+	// never overwrites the independently persisted desktop preference.
+	createComputed(on(mobile, () => setOverlayOpen(false), { defer: true }));
 	return {
 		id: `fleet-sidebar-${createUniqueId()}`,
 		mobile,
