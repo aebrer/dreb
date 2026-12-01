@@ -2022,6 +2022,28 @@ describe("app store hydration", () => {
 		expect("resync-mid-flight" in store.sessions).toBe(false);
 	});
 
+	it.each(["orchestrator", "guard"] as const)(
+		"keeps the subagent of a live %s read-only when a live event lands while the page hydrates",
+		async (role) => {
+			const parent = deferred<RuntimeInfoDto>();
+			const transcript = deferred<{ agent: BackgroundAgentDto; messages: unknown[] }>();
+			vi.mocked(api.runtime).mockReturnValueOnce(parent.promise);
+			vi.mocked(api.subagentMessages).mockReturnValueOnce(transcript.promise);
+			const store = await makeStartedStore();
+
+			// A reload or shared link: the parent is not a Fleet member and its role is not known yet.
+			const hydrate = store.hydrateSubagent("role-parent", "bg1");
+			emit("role-parent", { type: "background_agent_event", agentId: "bg1", event: { type: "agent_start" } });
+			parent.resolve({ ...runtimeSnapshot("role-parent", true), automationRole: role });
+			transcript.resolve({ agent: agentSnapshot("bg1", "running"), messages: [] });
+			await hydrate;
+
+			// The live event made the transcript stale, not the parent's role.
+			expect(store.sessions["role-parent"]?.automationRuntime?.automationRole).toBe(role);
+			expect(store.sessions["role-parent"]?.subagents.bg1?.streaming).toBe(true);
+		},
+	);
+
 	it("does not let runtime_removed recreate a deleted session through stale subagent hydration", async () => {
 		const snapshot = deferred<{ agent: BackgroundAgentDto; messages: unknown[] }>();
 		vi.mocked(api.subagentMessages).mockReturnValueOnce(snapshot.promise);

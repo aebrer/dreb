@@ -1450,10 +1450,12 @@ export function createAppStore() {
 			sessionRuntime(key) ? undefined : api.runtime(key, signal),
 			api.subagentMessages(key, agentId, signal),
 		]);
-		if (signal?.aborted || !hydrationGuardMatches(key, hydrationGuard)) return;
+		if (signal?.aborted || !hydrationIdentityMatches(key, hydrationGuard)) return;
+		// Live events during the requests make the transcript stale, not the parent's role.
 		if (parent.status === "fulfilled" && parent.value?.automationRole) restoreAutomationRuntime(parent.value);
-		if (transcript.status === "rejected") throw transcript.reason;
 		if (parent.status === "rejected") throw parent.reason;
+		if (!hydrationGuardMatches(key, hydrationGuard)) return;
+		if (transcript.status === "rejected") throw transcript.reason;
 		const { agent, messages } = transcript.value;
 		mutateSession(key, (session) => {
 			session.backgroundAgents[agentId] = agent;

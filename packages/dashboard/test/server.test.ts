@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { type IncomingMessage, request, type Server, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
@@ -303,6 +304,74 @@ it("prevents a competing Dashboard from loading or writing the history while ano
 	});
 	await restarted.app.closeDashboard();
 });
+
+it.each(["another Dashboard holds it", "it cannot be read"])(
+	"refuses to delete a setup while the automation history is unavailable because %s",
+	async (cause) => {
+		const locked = cause.startsWith("another");
+		const dir = await createTempProject();
+		const automationHistoryFile = join(dir, "history.json");
+		const automationSessionDir = join(dir, "automation-sessions");
+		const setupDir = ownerSetupDir(automationSessionDir);
+		await mkdir(setupDir, { recursive: true });
+		const setupFile = join(setupDir, "setup.jsonl");
+		await writeFile(
+			setupFile,
+			`${JSON.stringify({ type: "session", version: 3, id: "saved-setup", cwd: dir, timestamp: new Date().toISOString() })}\n`,
+		);
+		const workFile = join(dir, "work.jsonl");
+		await writeFile(workFile, "{}\n");
+		let first: AutomationRuns | undefined;
+		let restoreReader = () => {};
+		if (locked) {
+			// The other Dashboard is running this setup's automation right now.
+			const other = new AutomationRuns({
+				historyFile: automationHistoryFile,
+				start: async () => ({
+					file: workFile,
+					turn: () => new Promise<import("@dreb/coding-agent/rpc").AutomationTurnResult>(() => {}),
+					close: async () => {},
+				}),
+			});
+			first = other;
+			other.launch("local", "live", setupFile, savedAutomation(dir).draft);
+			await vi.waitFor(() => expect(other.get("local", "live")?.workFile).toBe(workFile));
+		} else {
+			await writeFile(automationHistoryFile, JSON.stringify([{ ...savedAutomation(dir), setupFile, workFile }]));
+			const reader = vi
+				.spyOn(AutomationRuns.prototype as unknown as { readHistory(path: string): string }, "readHistory")
+				.mockImplementationOnce(() => {
+					throw Object.assign(new Error("Temporary read failure"), { code: "EACCES" });
+				});
+			restoreReader = () => reader.mockRestore();
+		}
+		const deleteSession = vi.fn(async () => ({ method: "trash" }));
+		const blocked = await startServer({ automationHistoryFile, automationSessionDir, deleteSession });
+		restoreReader();
+		const response = await fetch(`${blocked.base}/api/sessions`, {
+			method: "DELETE",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ path: setupFile }),
+		});
+		expect(response.status).toBe(503);
+		expect(((await response.json()) as { error: string }).error).toContain(
+			locked ? "Another Dashboard" : "Could not read automation history",
+		);
+		expect(deleteSession).not.toHaveBeenCalled();
+		await blocked.app.closeDashboard();
+		await first?.close();
+		// Once the history is available again, the setup still lists its run, and nothing was removed.
+		const recovered = await startServer({ automationHistoryFile, automationSessionDir });
+		const inventory = (await (await fetch(`${recovered.base}/api/automations`)).json()) as {
+			runs: AutomationRun[];
+			diskSetups: Array<{ path: string }>;
+		};
+		expect(inventory.runs).toEqual([expect.objectContaining({ setupFile, workFile })]);
+		expect(inventory.diskSetups.map((session) => session.path)).toEqual([setupFile]);
+		await expect(readFile(workFile)).resolves.toBeDefined();
+		await recovered.app.closeDashboard();
+	},
+);
 
 it("reopens a saved setup row after Dashboard restart and deduplicates later opens", async () => {
 	const dir = await createTempProject();
@@ -662,94 +731,122 @@ describe("closed automation setup resume", () => {
 		expect(child).toHaveBeenCalledTimes(2);
 	});
 
-	it("deletes a finished setup row with its runs and role transcripts, and only that automation", async () => {
-		const dir = await createTempProject();
-		const automationSessionDir = join(dir, "automation-sessions");
-		const setupDir = ownerSetupDir(automationSessionDir);
-		const deleteSession = vi.fn(async (path: string) => {
-			await rm(path);
-			return { method: "trash" };
-		});
-		const { base, pool, clients } = await startServer({ automationSessionDir, deleteSession });
-		const create = pool.create.bind(pool);
-		vi.spyOn(pool, "create").mockImplementation(async (cwd, path, automation) => {
-			const handle = await create(cwd, path, automation);
-			const sessionId = `setup-${clients.length}`;
-			const sessionFile = join(setupDir, `${sessionId}.jsonl`);
-			await mkdir(setupDir, { recursive: true });
-			await writeFile(
-				sessionFile,
-				`${JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: dir, timestamp: new Date().toISOString() })}\n`,
-			);
-			vi.mocked(handle.client.getState).mockResolvedValue({
-				...(await handle.client.getState()),
-				sessionId,
-				sessionFile,
-				messageCount: 0,
+	it.each([false, true])(
+		"deletes a finished setup row with every role transcript, and only that automation (agent directory through a symlink: %s)",
+		async (linked) => {
+			const dir = await createTempProject();
+			let root = dir;
+			if (linked) {
+				await mkdir(join(dir, "real"));
+				await symlink(join(dir, "real"), join(dir, "link"));
+				root = join(dir, "link");
+			}
+			const deleteSession = vi.fn(async (path: string) => {
+				await rm(path);
+				return { method: "trash" };
 			});
-			handle.client.configureAutomation = vi.fn(async () => {});
-			return handle;
-		});
-		const setups: string[] = [];
-		for (let i = 0; i < 2; i++) {
-			const created = await createAutomationSetup(base, dir);
-			expect(created.status).toBe(201);
-			setups.push(((await created.json()) as RuntimeInfoDto).state.sessionFile!);
-		}
-		const work = Promise.withResolvers<void>();
-		let files = 0;
-		vi.spyOn(pool, "startAutomationChild").mockImplementation(async (_cwd, role) => {
-			const file = join(dir, `${role}-${files++}.jsonl`);
-			await writeFile(file, "{}\n");
-			return {
-				file,
-				describe: async () => undefined,
-				turn: async () => {
-					if (role === "guard") return { decision: { action: "stop", report: "All done" } };
-					await work.promise;
-					return { text: "Done" };
-				},
-				close: async () => {},
-			};
-		});
-		for (const [index, setupFile] of setups.entries()) {
-			clients[index].emit({
-				type: "automation_approved",
-				setupFile,
-				draft: { name: `Job ${index}`, cwd: dir, instructions: "Go", orchestrator: {}, guard: {} },
+			const { base, pool, clients } = await startServer({
+				automationSessionDir: join(root, "automation-sessions"),
+				deleteSession,
 			});
-		}
-		const listRuns = async () =>
-			((await (await fetch(`${base}/api/automations`)).json()) as { runs: AutomationRun[] }).runs;
-		await vi.waitFor(async () => expect((await listRuns()).filter((run) => run.workFile)).toHaveLength(2));
-		const remove = (path: string) =>
-			fetch(`${base}/api/sessions`, {
-				method: "DELETE",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ path }),
+			const create = pool.create.bind(pool);
+			vi.spyOn(pool, "create").mockImplementation(async (cwd, path, automation) => {
+				const handle = await create(cwd, path, automation);
+				// Like the real child, a new setup saves its transcript in the session directory it was given.
+				const sessionDir = automation?.sessionDir;
+				if (!sessionDir) throw new Error("Setup started without a session directory");
+				const sessionId = `setup-${clients.length}`;
+				const sessionFile = join(sessionDir, `${sessionId}.jsonl`);
+				await mkdir(sessionDir, { recursive: true });
+				await writeFile(
+					sessionFile,
+					`${JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: dir, timestamp: new Date().toISOString() })}\n`,
+				);
+				vi.mocked(handle.client.getState).mockResolvedValue({
+					...(await handle.client.getState()),
+					sessionId,
+					sessionFile,
+					messageCount: 0,
+				});
+				handle.client.configureAutomation = vi.fn(async () => {});
+				return handle;
 			});
-		expect((await remove(setups[0])).status).toBe(409);
-		expect(deleteSession).not.toHaveBeenCalled();
+			const setups: string[] = [];
+			for (let i = 0; i < 3; i++) {
+				const created = await createAutomationSetup(base, dir);
+				expect(created.status).toBe(201);
+				setups.push(((await created.json()) as RuntimeInfoDto).state.sessionFile!);
+			}
+			const work = Promise.withResolvers<void>();
+			const roleFiles: string[] = [];
+			vi.spyOn(pool, "startAutomationChild").mockImplementation(async (_cwd, role) => {
+				const file = join(dir, `${role}-${roleFiles.length}.jsonl`);
+				roleFiles.push(file);
+				await writeFile(file, "{}\n");
+				return {
+					file,
+					describe: async () => undefined,
+					turn: async () => {
+						if (role === "guard") return { decision: { action: "stop", report: "All done" } };
+						await work.promise;
+						return { text: "Done" };
+					},
+					close: async () => {},
+				};
+			});
+			for (const [index, setupFile] of setups.entries()) {
+				clients[index].emit({
+					type: "automation_approved",
+					setupFile,
+					draft: { name: `Job ${index}`, cwd: dir, instructions: "Go", orchestrator: {}, guard: {} },
+				});
+			}
+			const listRuns = async () =>
+				((await (await fetch(`${base}/api/automations`)).json()) as { runs: AutomationRun[] }).runs;
+			const runOf = (runs: AutomationRun[], setupFile: string) => runs.find((run) => run.setupFile === setupFile)!;
+			// Each run is in its first work turn, with its first Guard started and waiting for review.
+			await vi.waitFor(() => expect(roleFiles).toHaveLength(6));
+			const remove = (path: string) =>
+				fetch(`${base}/api/sessions`, {
+					method: "DELETE",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ path }),
+				});
+			expect((await remove(setups[0])).status).toBe(409);
+			expect(deleteSession).not.toHaveBeenCalled();
 
-		work.resolve();
-		await vi.waitFor(async () => expect((await listRuns()).map((run) => run.status)).toEqual(["stopped", "stopped"]));
-		const finished = await listRuns();
-		const [deleted, kept] = setups.map((setupFile) => finished.find((run) => run.setupFile === setupFile)!);
-		expect(deleted.guardFiles).toHaveLength(1);
-		expect((await remove(setups[0])).status).toBe(200);
-		// Role transcripts, then the run record, then the setup chat itself.
-		expect(deleteSession.mock.calls.map(([path]) => path)).toEqual([
-			deleted.workFile,
-			...deleted.guardFiles,
-			setups[0],
-		]);
-		expect(await listRuns()).toEqual([kept]);
-		expect((await fetch(`${base}/api/automations/${deleted.id}/transcripts/work`)).status).toBe(404);
-		for (const path of [kept.workFile!, ...kept.guardFiles, setups[1]])
-			await expect(readFile(path)).resolves.toBeDefined();
-		// Relaunch was removed: run history never starts work by itself.
-		expect((await fetch(`${base}/api/automations/${kept.id}/relaunch`, { method: "POST" })).status).toBe(404);
-	});
+			// The owner stops one run before any review, then the others finish.
+			const early = runOf(await listRuns(), setups[2]);
+			expect((await fetch(`${base}/api/automations/${early.id}/stop`, { method: "POST" })).status).toBe(200);
+			work.resolve();
+			await vi.waitFor(async () =>
+				expect((await listRuns()).map((run) => run.status)).toEqual(["stopped", "stopped", "stopped"]),
+			);
+			const finished = await listRuns();
+			const [deleted, kept, stopped] = setups.map((setupFile) => runOf(finished, setupFile));
+			expect(deleted.guardFiles).toHaveLength(1);
+			expect(stopped.guardFiles).toEqual([]);
+			expect((await remove(setups[0])).status).toBe(200);
+			// Role transcripts, then the run record, then the setup chat itself.
+			expect(deleteSession.mock.calls.map(([path]) => path)).toEqual([
+				deleted.workFile,
+				...deleted.guardFiles,
+				setups[0],
+			]);
+			// The stopped run's Guard never reviewed, and its transcript goes with the run too.
+			deleteSession.mockClear();
+			expect((await remove(setups[2])).status).toBe(200);
+			const stoppedFiles = deleteSession.mock.calls.map(([path]) => path);
+			expect(stoppedFiles).toEqual([stopped.workFile, expect.stringContaining("guard-"), setups[2]]);
+			expect(await listRuns()).toEqual([kept]);
+			expect((await fetch(`${base}/api/automations/${deleted.id}/transcripts/work`)).status).toBe(404);
+			const remaining = roleFiles.filter((file) => existsSync(file));
+			expect(remaining.sort()).toEqual([kept.workFile!, ...kept.guardFiles].sort());
+			await expect(readFile(setups[1])).resolves.toBeDefined();
+			// Relaunch was removed: run history never starts work by itself.
+			expect((await fetch(`${base}/api/automations/${kept.id}/relaunch`, { method: "POST" })).status).toBe(404);
+		},
+	);
 });
 
 describe("dashboard server — auth middleware", () => {

@@ -292,9 +292,12 @@ run ended before the Guard decided, is listed last.
 
 Setup history uses the same Fleet grouping and title, resume, rename, and
 delete controls. The setup chat is the automation, so deleting its row also
-deletes its finished runs: their decision history, final reports, and
-Orchestrator and Guard transcripts. The confirmation says how many runs go with
-it. Delete is refused while a run is still working or reviewing.
+deletes its finished runs: their decision history, final reports, and every
+Orchestrator and Guard transcript they started, including a Guard that never
+got to review. The confirmation says how many runs go with it. Delete is
+refused while a run is still working or reviewing, and while this Dashboard
+cannot load the automation history (for example, when another Dashboard is
+using it).
 **Stop runtime** stops a live run. **Final report** shows the
 Markdown report, or the configuration error if the run could not start.
 Final report and decision history refresh while the run is live.

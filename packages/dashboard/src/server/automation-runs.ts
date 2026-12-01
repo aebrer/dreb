@@ -16,7 +16,14 @@ import type { AutomationTurnResult } from "@dreb/coding-agent/rpc";
 import type { AutomationDraft, AutomationRun, AutomationWork } from "../shared/automation.js";
 import type { RuntimeInfoDto } from "../shared/protocol.js";
 
-type StoredRun = AutomationRun & { owner: string };
+type StoredRun = AutomationRun & {
+	owner: string;
+	/**
+	 * Every role transcript the run started, recorded as soon as the role exists. This includes
+	 * the first Guard before its review starts, and a role that started after Stop. Delete uses it.
+	 */
+	roleFiles?: string[];
+};
 type Role = "orchestrator" | "guard";
 interface Child {
 	file: string;
@@ -110,6 +117,7 @@ function stored(value: unknown): value is StoredRun {
 		(value.lastSession === undefined ||
 			(typeof value.lastSession === "string" && /^(work|guard-(0|[1-9]\d*))$/.test(value.lastSession))) &&
 		strings(value.guardFiles) &&
+		(value.roleFiles === undefined || strings(value.roleFiles)) &&
 		(value.report === undefined || typeof value.report === "string") &&
 		(value.reviewIssue === undefined || typeof value.reviewIssue === "string") &&
 		validWork(value.underReview) &&
@@ -117,7 +125,7 @@ function stored(value: unknown): value is StoredRun {
 		value.decisions.every((d: unknown) => object(d) && Number.isFinite(d.at) && validStoredDecision(d))
 	);
 }
-function snapshot({ owner: _owner, ...run }: StoredRun): AutomationRun {
+function snapshot({ owner: _owner, roleFiles: _roleFiles, ...run }: StoredRun): AutomationRun {
 	return structuredClone(run);
 }
 function countCompactions(file: string): number | undefined {
@@ -448,6 +456,14 @@ export class AutomationRuns {
 		return snapshot(run);
 	}
 
+	/** Every role transcript the run started. Runs saved before `roleFiles` existed list only reviewed ones. */
+	roleFiles(owner: string, id: string): string[] {
+		const run = this.runs.get(id);
+		if (run?.owner !== owner) throw new AutomationNotFound("Automation not found");
+		const files = [run.workFile, ...run.guardFiles, ...(run.roleFiles ?? [])];
+		return [...new Set(files.filter((file): file is string => file !== undefined))];
+	}
+
 	delete(owner: string, id: string): void {
 		const run = this.runs.get(id);
 		if (run?.owner !== owner) throw new AutomationNotFound("Automation not found");
@@ -476,6 +492,13 @@ export class AutomationRuns {
 			this.options
 				.start(draft.cwd, role, structuredClone(draft[role]), live.run.owner, compacted)
 				.then(async (child) => {
+					// Record the transcript before anything can end the run, so Delete can find it even
+					// when the role never gets a turn: the first Guard, or a role that started after Stop.
+					const { run } = live;
+					if (!run.roleFiles?.includes(child.file)) {
+						run.roleFiles = [...(run.roleFiles ?? []), child.file];
+						this.persist("a role transcript reference");
+					}
 					if (!this.current(live)) {
 						await child.close();
 						return undefined;

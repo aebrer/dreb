@@ -10,7 +10,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { checkSessionFile, getAgentDir, SessionManager } from "@dreb/coding-agent";
 import type { NextFunction, Request, Response } from "express";
 import express from "express";
@@ -152,6 +152,14 @@ function toIsoString(value: Date | string): string {
 	return value instanceof Date ? value.toISOString() : value;
 }
 
+/** The real path, or for a path that does not exist yet, the real path of its nearest existing ancestor. */
+function canonicalPath(path: string): string {
+	const absolute = resolve(path);
+	if (existsSync(absolute)) return realpathSync(absolute);
+	const parent = dirname(absolute);
+	return parent === absolute ? absolute : join(canonicalPath(parent), basename(absolute));
+}
+
 async function toSessionInfoDto(
 	session: SessionInfoProjectionSource,
 	resolveDirectory: (cwd: string) => Promise<string>,
@@ -246,18 +254,14 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 		new MemoryApi(options.memoryHomeDir ?? homedir(), (op, scopeId, detail) =>
 			log(`memory ${op}: ${scopeId}${detail ? ` (${detail})` : ""}`),
 		);
+	// One canonical form for every automation transcript path. Setup inventory, run records, and
+	// runtime lookups then compare equal even when the agent directory is reached through a symlink.
+	const automationDir = canonicalPath(options.automationSessionDir ?? join(getAgentDir(), "automation", "sessions"));
 	const runs = new AutomationRuns({
 		historyFile: options.automationHistoryFile,
 		warn: (message) => log(`automation history: ${message}`),
 		start: (cwd, role, spec, who, compacted) =>
-			pool.startAutomationChild(
-				cwd,
-				role,
-				spec,
-				options.automationSessionDir ?? join(getAgentDir(), "automation", "sessions"),
-				who,
-				compacted,
-			),
+			pool.startAutomationChild(cwd, role, spec, automationDir, who, compacted),
 	});
 	const hub = options.eventHub ?? new EventHub();
 	const images = options.imageService ?? new DashboardImageService(new ImagePreviewWorker());
@@ -796,22 +800,15 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 		else if (err instanceof AutomationBusy) res.status(409).json({ error: String(err) });
 		else res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
 	};
-	const setupDir = (who: string) =>
-		join(
-			options.automationSessionDir ?? join(getAgentDir(), "automation", "sessions"),
-			"setups",
-			createHash("sha256").update(who).digest("hex"),
-		);
+	const setupDir = (who: string) => join(automationDir, "setups", createHash("sha256").update(who).digest("hex"));
 	const savedSetups = (who: string) => SessionManager.listAllMetadataFromDir(setupDir(who));
-	const automationDir = resolve(options.automationSessionDir ?? join(getAgentDir(), "automation", "sessions"));
 	const inside = (root: string, path: string) => {
 		const child = relative(root, path);
 		return child !== "" && child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
 	};
 	function ownedSetupPath(req: AuthedRequest, path: string): SetupSource | undefined {
-		const canonical = existsSync(path) ? realpathSync(path) : resolve(path);
-		const root = existsSync(automationDir) ? realpathSync(automationDir) : automationDir;
-		if (!inside(automationDir, resolve(path)) && !inside(root, canonical)) return undefined;
+		const canonical = canonicalPath(path);
+		if (!inside(automationDir, resolve(path)) && !inside(automationDir, canonical)) return undefined;
 		const who = owner(req);
 		const directory = setupDir(who);
 		const check = checkSessionFile(canonical);
@@ -1522,6 +1519,8 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 		}
 		(async () => {
 			const setup = ownedSetupPath(req, path);
+			// Without its history, this Dashboard cannot see which runs belong to the setup or whether one is live.
+			if (setup && runs.historyIssue) throw Object.assign(new Error(runs.historyIssue), { status: 503 });
 			const setupRuns = setup ? runs.list(setup.owner).filter((run) => run.setupFile === setup.file) : [];
 			if (
 				setup &&
@@ -1535,8 +1534,8 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 			// row still lists what is left, and Delete can be tried again.
 			if (setup) {
 				for (const run of setupRuns) {
-					for (const file of [run.workFile, ...run.guardFiles]) {
-						if (file && existsSync(file)) await options.deleteSession(file);
+					for (const file of runs.roleFiles(setup.owner, run.id)) {
+						if (existsSync(file)) await options.deleteSession(file);
 					}
 					runs.delete(setup.owner, run.id);
 				}

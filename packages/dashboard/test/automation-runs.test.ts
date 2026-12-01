@@ -171,8 +171,34 @@ describe("AutomationRuns", () => {
 			],
 			report: final.report,
 		});
+		// One entry per transcript, with the first Guard listed once although it was started before work.
+		expect(runs.roleFiles(owner, id)).toEqual([work.file, first.file, second.file]);
 		expect(start).toHaveBeenCalledTimes(3);
 		await runs.close();
+	});
+
+	it("records the first Guard's transcript for Delete when the run stops before its first review", async () => {
+		const work = child("work"),
+			guard = child("guard");
+		work.turn.mockReturnValue(new Promise<AutomationTurnResult>(() => {}));
+		const runs = new AutomationRuns({
+			historyFile,
+			start: vi.fn<Start>().mockResolvedValueOnce(work).mockResolvedValueOnce(guard),
+		});
+		launch(runs);
+		await settle();
+		expect(work.turn).toHaveBeenCalledOnce();
+		runs.stop(owner, id);
+		// No review ran, so the Guard is not a review transcript. Delete still finds it, also after a restart.
+		const run = runs.get(owner, id);
+		expect(run).toMatchObject({ status: "stopped", guardFiles: [] });
+		expect(run).not.toHaveProperty("roleFiles");
+		expect(runs.roleFiles(owner, id)).toEqual([work.file, guard.file]);
+		await runs.close();
+		const reopened = new AutomationRuns({ historyFile, start: vi.fn<Start>() });
+		expect(reopened.roleFiles(owner, id)).toEqual([work.file, guard.file]);
+		expect(() => reopened.roleFiles("mallory", id)).toThrow(AutomationNotFound);
+		await reopened.close();
 	});
 
 	it.each(["We can stop.\n**STOP**", "We can continue.\nCONTINUE", '{"action":"stop","report":"done"}', ""])(
@@ -248,7 +274,8 @@ describe("AutomationRuns", () => {
 		response.resolve(continued("too late"));
 		closed.resolve();
 		await settle();
-		expect(history()).toEqual(stopped);
+		// A Guard that finished starting after Stop changes nothing but the transcripts Delete removes.
+		expect(history()).toEqual(preflight ? [{ ...stopped[0], roleFiles: [work.file, guard.file] }] : stopped);
 		expect(guard.close).toHaveBeenCalledTimes(1);
 		expect(work.close).toHaveBeenCalledTimes(1);
 		expect(guard.turn).toHaveBeenCalledTimes(preflight ? 0 : 1);
@@ -411,7 +438,7 @@ describe("AutomationRuns", () => {
 				// The next successful write rewrote the whole snapshot.
 				expect(history()[0]).toMatchObject({ status: "stopped", report: "All finished." });
 				expect(runs.saveIssue).toBeUndefined();
-				expect(warnings.join("\n")).toMatch(/Could not save the work transcript reference/);
+				expect(warnings.join("\n")).toMatch(/Could not save a role transcript reference/);
 			} finally {
 				save.spy.mockRestore();
 				await runs.close();
