@@ -65,7 +65,9 @@ Screenshots of each screen are in the [dreb README](https://github.com/aebrer/dr
   counts, search, filters, sorting, narrow-screen layout, live cards, and expandable project groups
   with familiar actions, but keeps setups and runs out of Fleet. **New automation**
   uses Fleet's new-session picker: enter a project path, select a recent project,
-  or use the group's **+ new** to prefill the path. The first prompt is optional.
+  or use the group's **+ new** to prefill the path. A leading `~` or `~/…`
+  expands to the home directory, and leaving the path blank starts in the home
+  directory. The first prompt is optional.
   Starting setup leaves you on Automate; open its live card to chat. It uses the
   selected project's normal settings, context, extensions, and tools, plus the
   setup instructions and draft tools. Closed setups are saved automatically and
