@@ -57,6 +57,8 @@ let page: Page;
 let fixtureUrl: string;
 let runtimes: RuntimeInfoDto[];
 let inventory: SessionInfoDto[];
+let auth: Record<string, unknown>;
+let automations: Record<string, unknown>;
 let calls: string[];
 let unexpected: string[];
 let errors: string[];
@@ -100,6 +102,8 @@ beforeEach(async () => {
 		disk("pb-b", "/past/b", "Beta", 1, 4),
 		disk("pb-c", "/past/b", "Cedar", 2, 5),
 	];
+	auth = { mode: "local", needsPairing: false };
+	automations = { runs: [] };
 	calls = [];
 	unexpected = [];
 	errors = [];
@@ -112,12 +116,13 @@ beforeEach(async () => {
 		const path = new URL(request.url()).pathname;
 		calls.push(`${request.method()} ${path}`);
 		const json = (body: unknown) => route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
-		if (path === "/api/auth") return json({ mode: "local", needsPairing: false });
+		if (path === "/api/auth") return json(auth);
 		if (path === "/api/fleet/live") return json({ runtimes, diskSessions: [], diskSessionsComplete: false });
 		if (path === "/api/sessions" && request.method() === "GET") {
 			await inventoryGate;
 			return json({ sessions: inventory });
 		}
+		if (path === "/api/automations") return json(automations);
 		if (path === "/api/daily-cost") return json({ cost: 0 });
 		if (path === "/api/version") return json({ version: "test" });
 		if (path === "/api/events/diagnostic") return json({ ok: true });
@@ -191,13 +196,29 @@ async function open(rawPreference?: string, delayed = false): Promise<void> {
 	if (!delayed) await page.locator(".project-group").first().waitFor();
 }
 
+/** The narrow-screen toggle for a section's search or sort panel (absent on wide screens). */
+function panelToggle(section: "live" | "past", panel: "search" | "sort") {
+	return page.locator(
+		`.${section}-sessions .fleet-panel-toggle${panel === "sort" ? ".fleet-sort-toggle" : ":not(.fleet-sort-toggle)"}`,
+	);
+}
+
+/** Narrow screens fold search and sorting behind heading toggles; wide screens always show them. */
+async function openPanel(section: "live" | "past", panel: "search" | "sort"): Promise<void> {
+	const toggle = panelToggle(section, panel);
+	if ((await toggle.count()) === 0) return;
+	if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+	expect(await toggle.getAttribute("aria-expanded")).toBe("true");
+}
+
 async function select(sort: FleetSortPreference): Promise<void> {
+	const section = sort.key === "started" ? "live" : "past";
+	await openPanel(section, "sort");
 	if (sort.key === "default") {
-		await page.getByRole("button", { name: "Reset Fleet sorting", exact: true }).first().click();
+		await page.locator(`.${section}-sessions .fleet-sort-reset:visible`).click();
 		return;
 	}
-	const section = sort.key === "started" ? ".live-sessions" : ".past-sessions";
-	const button = page.locator(`${section} [data-sort-key="${sort.key}"]`);
+	const button = page.locator(`.${section}-sessions [data-sort-key="${sort.key}"]:visible`);
 	await button.click();
 	if ((await button.getAttribute("data-sort-direction")) !== sort.direction) await button.click();
 }
@@ -439,8 +460,20 @@ describe("Fleet sorting in the real App", () => {
 		async (width) => {
 			await page.setViewportSize({ width, height: 900 });
 			await open();
+			const narrow = width <= 700;
 			const name = page.locator('.live-sessions [data-sort-key="name"]');
 			const created = page.locator('.live-sessions [data-sort-key="created"]');
+			const liveSort = panelToggle("live", "sort");
+			expect(await liveSort.count()).toBe(narrow ? 1 : 0);
+			if (narrow) {
+				// The sort panel opens from its toggle by keyboard, then its native order continues.
+				expect(await name.isVisible()).toBe(false);
+				await liveSort.focus();
+				await liveSort.press("Enter");
+				expect(await liveSort.getAttribute("aria-expanded")).toBe("true");
+				await liveSort.press("Tab");
+				expect(await name.evaluate((el) => document.activeElement === el)).toBe(true);
+			}
 			await name.focus();
 			await name.press("Enter");
 			await expectOrder(".session-card .name", ["Alpha", "Middle", "Zulu"]);
@@ -457,10 +490,18 @@ describe("Fleet sorting in the real App", () => {
 			expect(await name.evaluate((el) => document.activeElement === el)).toBe(true);
 			await name.press("Space");
 			await expectPreference({ key: "name", direction: "asc" });
+			if (narrow) {
+				expect(await liveSort.textContent()).toBe("Session↑");
+				expect(await liveSort.getAttribute("aria-label")).toBe("Sort: Session, ascending");
+				await openPanel("past", "sort");
+			}
 			const bounds = await page.evaluate(() => {
+				const shown = (e: Element) => e.getClientRects().length > 0;
 				const controls = [
-					...document.querySelectorAll<HTMLElement>(".fleet-sort-header, .fleet-sort-reset, .fleet-head .btn"),
-				];
+					...document.querySelectorAll<HTMLElement>(
+						".fleet-sort-header, .fleet-sort-reset, .fleet-panel-toggle, .fleet-head .btn",
+					),
+				].filter(shown);
 				const table = document.querySelector<HTMLElement>(".fleet-session-table")!;
 				const columns = [...table.querySelectorAll("thead th")];
 				const cells = [...table.querySelector(".disk-row")!.children];
@@ -481,11 +522,22 @@ describe("Fleet sorting in the real App", () => {
 					headingsSingleLine: [...document.querySelectorAll(".fleet-sort-header")].every(
 						(e) => getComputedStyle(e).whiteSpace === "nowrap",
 					),
+					// Compact controls on narrow screens still meet WCAG 2.5.8's 24px minimum.
 					touchTargets: [
 						...document.querySelectorAll(
-							".fleet-sort-header, .fleet-sort-reset, .fleet-session-table .disk-row .btn",
+							".fleet-sort-header, .fleet-sort-reset, .fleet-panel-toggle, .fleet-session-table .disk-row .btn",
 						),
-					].every((e) => e.getBoundingClientRect().height >= 44),
+					]
+						.filter(shown)
+						.every((e) => e.getBoundingClientRect().height >= 24),
+					// Every key, including the table's, stays reachable on narrow screens.
+					visibleSortKeys: [
+						...new Set(
+							[...document.querySelectorAll<HTMLElement>(".fleet-sort-header")]
+								.filter(shown)
+								.map((e) => e.dataset.sortKey),
+						),
+					].sort(),
 					columnsAligned: columns.every(
 						(column, i) =>
 							Math.abs(column.getBoundingClientRect().left - cells[i].getBoundingClientRect().left) <= 1,
@@ -497,7 +549,8 @@ describe("Fleet sorting in the real App", () => {
 			expect(bounds.controlsFit).toBe(true);
 			expect(bounds.tableFits).toBe(true);
 			expect(bounds.headingsSingleLine).toBe(true);
-			if (width <= 700) expect(bounds.touchTargets).toBe(true);
+			expect(bounds.visibleSortKeys).toEqual(["activity", "created", "name", "path", "started"]);
+			if (narrow) expect(bounds.touchTargets).toBe(true);
 			else expect(bounds.columnsAligned).toBe(true);
 		},
 		60_000,
@@ -830,6 +883,7 @@ describe("Fleet filtering in the real App", () => {
 			runtimes = runtimes.map((r) => ({ ...r, needsAttention: r.key === "c" }));
 			await page.setViewportSize({ width, height: 900 });
 			await open();
+			const narrow = width <= 700;
 			const baseline = expensiveCalls();
 			const live = page.getByRole("button", { name: "3 live", exact: true });
 			const attention = page.getByRole("button", { name: "1 needs attention", exact: true });
@@ -857,22 +911,27 @@ describe("Fleet filtering in the real App", () => {
 			expect(await page.locator(".fleet-filter-results").textContent()).toContain(
 				"0 matching live sessions · 0 matching past sessions",
 			);
+			// An active filter keeps the narrow-screen search panel open.
+			if (narrow) expect(await panelToggle("live", "search").getAttribute("aria-expanded")).toBe("true");
 			const bounds = await page
-				.locator(".fleet-count-filter, .fleet-search-field input, .fleet-clear-filters")
+				.locator(".fleet-count-filter, .fleet-search-field input, .fleet-clear-filters, .fleet-panel-toggle")
 				.evaluateAll((controls) => ({
+					count: controls.length,
 					documentFits: document.documentElement.scrollWidth <= innerWidth + 1,
 					controlsFit: controls.every((e) => {
 						const r = e.getBoundingClientRect();
 						return r.left >= 0 && r.right <= innerWidth + 1 && r.width > 0 && r.height > 0;
 					}),
+					// WCAG 2.5.8 minimum target size for the compact narrow-screen controls.
 					touchTargets: controls.every((e) => {
 						const r = e.getBoundingClientRect();
-						return r.width >= 44 && r.height >= 44;
+						return r.width >= 24 && r.height >= 24;
 					}),
 				}));
+			expect(bounds.count).toBe(narrow ? 7 : 4);
 			expect(bounds.documentFits).toBe(true);
 			expect(bounds.controlsFit).toBe(true);
-			if (width <= 700) expect(bounds.touchTargets).toBe(true);
+			if (narrow) expect(bounds.touchTargets).toBe(true);
 			expect(await page.getByRole("toolbar").count()).toBe(0);
 			expect(await page.locator(".fleet-sort, #fleet-sort-key, #fleet-sort-direction").count()).toBe(0);
 			await live.press("Space");
@@ -880,6 +939,7 @@ describe("Fleet filtering in the real App", () => {
 			expect(await search.inputValue()).toBe("no-such-session");
 			await expectOrder(".session-card .name", []);
 			const nameSort = page.locator('.live-sessions [data-sort-key="name"]');
+			await openPanel("live", "sort");
 			await nameSort.press("Enter"); // sorting stays operable even with no visible rows
 			await expectPreference({ key: "name", direction: "asc" });
 			await attention.press("Enter");
@@ -897,5 +957,478 @@ describe("Fleet filtering in the real App", () => {
 			expect(expensiveCalls()).toEqual(baseline);
 		},
 		60_000,
+	);
+});
+
+describe("Fleet on narrow screens in the real App", () => {
+	const searchbox = () => page.getByRole("searchbox", { name: "Search sessions", exact: true });
+	const isFocused = (locator: ReturnType<Page["locator"]>) => locator.evaluate((el) => document.activeElement === el);
+
+	it.each([320, 390])(
+		"puts live cards first, folding search and sorting behind closed heading toggles at %ipx",
+		async (width) => {
+			await page.setViewportSize({ width, height: 844 });
+			await open();
+			for (const [section, panel] of [
+				["live", "search"],
+				["live", "sort"],
+				["past", "sort"],
+			] as const) {
+				expect(await panelToggle(section, panel).getAttribute("aria-expanded")).toBe("false");
+			}
+			// The first rendered heading holds the only search toggle.
+			expect(await panelToggle("past", "search").count()).toBe(0);
+			expect(await searchbox().count()).toBe(0);
+			expect(await page.locator(".fleet-sort-header:visible, .fleet-sort-reset:visible").count()).toBe(0);
+			expect(await page.locator(".fleet-session-table thead").isVisible()).toBe(false);
+			expect(await panelToggle("live", "sort").textContent()).toBe("sort");
+			expect(await panelToggle("live", "sort").getAttribute("aria-label")).toBe("Sort: Default");
+			const layout = await page.evaluate(() => {
+				const card = document.querySelector("article.session-card")!.getBoundingClientRect();
+				const heading = document.querySelector("#live-sessions-heading")!.getBoundingClientRect();
+				const toggles = [...document.querySelectorAll(".fleet-panel-toggle")].map((e) => e.getBoundingClientRect());
+				return {
+					cardTop: card.top + scrollY,
+					cardVisible: card.bottom <= innerHeight,
+					cardBelowHeading: card.top >= heading.bottom,
+					documentFits: document.documentElement.scrollWidth <= innerWidth + 1,
+					togglesFit: toggles.every((r) => r.left >= 0 && r.right <= innerWidth + 1 && r.height >= 24),
+				};
+			});
+			expect(layout.cardBelowHeading).toBe(true);
+			expect(layout.cardVisible).toBe(true);
+			if (width === 390) expect(layout.cardTop).toBeLessThan(300);
+			expect(layout.documentFits).toBe(true);
+			expect(layout.togglesFit).toBe(true);
+		},
+	);
+
+	it("wraps heading toggles rather than overflowing at 320px with the longest sort label", async () => {
+		await page.setViewportSize({ width: 320, height: 844 });
+		await open(JSON.stringify({ key: "activity", direction: "desc" }));
+		const liveSort = panelToggle("live", "sort");
+		expect(await liveSort.textContent()).toBe("Last activity↓");
+		const fit = await page.evaluate(() => ({
+			documentFits: document.documentElement.scrollWidth <= innerWidth + 1,
+			togglesFit: [...document.querySelectorAll(".fleet-panel-toggle")].every((e) => {
+				const r = e.getBoundingClientRect();
+				return r.left >= 0 && r.right <= innerWidth + 1 && e.scrollWidth <= e.clientWidth + 1;
+			}),
+			headingsOneLine: [...document.querySelectorAll(".fleet-section-head h2")].every(
+				(h) => h.getClientRects().length === 1,
+			),
+		}));
+		expect(fit).toEqual({ documentFits: true, togglesFit: true, headingsOneLine: true });
+	});
+
+	it("opens search from its toggle and never hides an active filter behind it", async () => {
+		runtimes = runtimes.map((r) => ({ ...r, needsAttention: r.key === "c" }));
+		await page.setViewportSize({ width: 390, height: 844 });
+		await open();
+		const baseline = expensiveCalls();
+		const toggle = panelToggle("live", "search");
+		const attention = page.getByRole("button", { name: "1 needs attention", exact: true });
+		const live = page.getByRole("button", { name: "3 live", exact: true });
+		const results = page.locator(".fleet-filter-results");
+		const expanded = () => toggle.getAttribute("aria-expanded");
+
+		// The counts' attention filter opens search only while it is on.
+		await attention.click();
+		expect(await expanded()).toBe("true");
+		expect(await searchbox().isVisible()).toBe(true);
+		expect(await results.textContent()).toContain("live sessions only");
+		await live.click();
+		expect(await expanded()).toBe("false");
+		expect(await searchbox().count()).toBe(0);
+		expect(await results.textContent()).toBe("");
+
+		// Collapsing would hide the filter, so the toggle takes focus to the input instead.
+		await attention.click();
+		await toggle.click();
+		expect(await expanded()).toBe("true");
+		expect(await isFocused(searchbox())).toBe(true);
+		await live.click();
+		expect(await expanded()).toBe("true"); // the user opened it, so it stays open
+		await toggle.click();
+		expect(await expanded()).toBe("false");
+
+		// Opening focuses the input; a typed search keeps the panel after clearing.
+		await toggle.click();
+		expect(await isFocused(searchbox())).toBe(true);
+		await searchbox().pressSequentially("mid");
+		await expectOrder(".session-card .name", ["Middle"]);
+		await toggle.click();
+		expect(await expanded()).toBe("true");
+		const clear = page.getByRole("button", { name: "Clear filters", exact: true });
+		expect(await clear.textContent()).toBe("clear");
+		await clear.click();
+		await expectOrder(".session-card .name", ["Zulu", "Alpha", "Middle"]);
+		expect(await expanded()).toBe("true");
+		expect(await clear.isDisabled()).toBe(true);
+		await toggle.click();
+		expect(await expanded()).toBe("false");
+		expect(expensiveCalls()).toEqual(baseline);
+	});
+
+	it("shows the active order on the closed sort toggles and sorts history from the past panel", async () => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		await open();
+		const liveSort = panelToggle("live", "sort");
+		const pastSort = panelToggle("past", "sort");
+		await openPanel("live", "sort");
+		await page.locator('#fleet-live-sort-panel [data-sort-key="activity"]').click();
+		await expectPreference({ key: "activity", direction: "desc" });
+		await liveSort.click();
+		expect(await liveSort.getAttribute("aria-expanded")).toBe("false");
+		for (const toggle of [liveSort, pastSort]) {
+			expect(await toggle.textContent()).toBe("Last activity↓");
+			expect(await toggle.getAttribute("aria-label")).toBe("Sort: Last activity, descending");
+		}
+
+		// The past panel stands in for the table's hidden heading row, sharing one preference.
+		expect(await page.locator(".fleet-session-table thead").isVisible()).toBe(false);
+		await openPanel("past", "sort");
+		const keys = await page
+			.locator("#fleet-past-sort-panel .fleet-sort-header")
+			.evaluateAll((buttons) => buttons.map((b) => (b as HTMLElement).dataset.sortKey));
+		expect(keys).toEqual(["name", "created", "activity", "path"]);
+		const pastName = page.locator('#fleet-past-sort-panel [data-sort-key="name"]');
+		await pastName.click();
+		await expectPreference({ key: "name", direction: "asc" });
+		await expectOrder(".disk-row .name", ["Aardvark", "Xylophone", "Yarrow", "Beta", "Cedar"]);
+		expect(await pastSort.textContent()).toBe("Session↑");
+		await page.locator("#fleet-past-sort-panel .fleet-sort-reset").click();
+		await expectPreference({ key: "default", direction: "asc" });
+		expect(await liveSort.textContent()).toBe("sort");
+
+		// Reload keeps the persisted order and starts with every panel closed.
+		await pastName.click();
+		await page.reload({ waitUntil: "domcontentloaded" });
+		await page.locator(".project-group").first().waitFor();
+		expect(await liveSort.textContent()).toBe("Session↑");
+		for (const toggle of [panelToggle("live", "search"), liveSort, pastSort]) {
+			expect(await toggle.getAttribute("aria-expanded")).toBe("false");
+		}
+	});
+
+	it.each([320, 359, 360, 390, 700])(
+		"compacts past sessions to one-line project headers and name, metadata and action rows at %ipx",
+		async (width) => {
+			// Month-old dates and a four-digit count make the longest realistic metadata line.
+			inventory = inventory.map((session) => (session.id === "pa-z" ? { ...session, messageCount: 9999 } : session));
+			await page.setViewportSize({ width, height: 844 });
+			await open();
+			const layout = await page.evaluate(() => {
+				const rect = (root: Element, selector: string) => root.querySelector(selector)!.getBoundingClientRect();
+				const fits = (r: DOMRect) => r.left >= 0 && r.right <= innerWidth + 1;
+				const rows = [...document.querySelectorAll(".fleet-session-table .disk-row")].map((row) => {
+					const name = rect(row, ".fleet-name-cell");
+					const dates = [".disk-created", ".disk-activity", ".disk-messages"].map((s) => rect(row, s));
+					const actions = [...row.querySelectorAll(".actions .btn")].map((b) => b.getBoundingClientRect());
+					return {
+						height: row.getBoundingClientRect().height,
+						metadataBelowName: dates.every((d) => d.top >= name.bottom - 1),
+						metadataOneLine: new Set(dates.map((d) => Math.round(d.top))).size === 1,
+						actionsOneRow: new Set(actions.map((a) => Math.round(a.top))).size === 1,
+						actionsBelowMetadata: actions.every((a) => dates.every((d) => a.top >= d.bottom - 1)),
+						contained: [name, ...dates, ...actions].every(fits),
+						actionsTall: actions.every((a) => a.height >= 24),
+					};
+				});
+				const heads = [...document.querySelectorAll(".fleet-session-table .group-head")].map((head) => {
+					const parts = [...head.children].map((c) => c.getBoundingClientRect());
+					return { oneLine: new Set(parts.map((p) => Math.round(p.top + p.height / 2))).size === 1 };
+				});
+				const label = (selector: string, pseudo: "::before" | "::after") =>
+					getComputedStyle(document.querySelector(`.fleet-session-table ${selector}`)!, pseudo).content;
+				const suffix = document.querySelector(".fleet-session-table .session-time-suffix")!;
+				const zebra = [...document.querySelectorAll(".fleet-session-table .disk-row")].find(
+					(row) => row.querySelector(".name")?.textContent === "Zebra",
+				)!;
+				return {
+					rows,
+					heads,
+					metadata: [".disk-created", ".disk-activity", ".disk-messages"]
+						.map((s) => zebra.querySelector(s)!.textContent)
+						.join(""),
+					suffixShown: suffix.getBoundingClientRect().width > 1,
+					labels: [
+						label(".disk-created", "::before"),
+						label(".disk-activity", "::before"),
+						label(".disk-messages", "::after"),
+					],
+				};
+			});
+			expect(layout.rows.length).toBeGreaterThan(0);
+			for (const row of layout.rows) {
+				expect(row).toMatchObject({
+					metadataBelowName: true,
+					actionsOneRow: true,
+					actionsBelowMetadata: true,
+					contained: true,
+					actionsTall: true,
+				});
+				expect(row.metadataOneLine).toBe(true);
+				expect(row.height).toBeLessThanOrEqual(110);
+			}
+			expect(layout.heads.every((head) => head.oneLine)).toBe(true);
+			expect(layout.labels).toEqual(['"created "', '"· active "', '" msgs"']);
+			// Below 360px the dates drop " ago" visually, never for screen readers.
+			expect(layout.metadata).toMatch(/^\d+mo ago\d+mo ago9999$/);
+			expect(layout.suffixShown).toBe(width >= 360);
+		},
+	);
+
+	it("moves search to the past heading when no live sessions are shown", async () => {
+		runtimes = [];
+		await page.setViewportSize({ width: 390, height: 844 });
+		await page.goto(fixtureUrl, { waitUntil: "domcontentloaded" });
+		await page.locator(".project-group").first().waitFor();
+		expect(await page.locator(".live-sessions").count()).toBe(0);
+		const toggle = panelToggle("past", "search");
+		expect(await toggle.getAttribute("aria-expanded")).toBe("false");
+		expect(await page.locator(".fleet-filters").count()).toBe(0);
+		await toggle.click();
+		expect(await isFocused(searchbox())).toBe(true);
+		await searchbox().pressSequentially("cedar");
+		await expectOrder(".disk-row .name", ["Cedar"]);
+		expect(await page.locator(".fleet-filter-results").textContent()).toContain("1 matching past sessions");
+	});
+
+	it("keeps the focused search, its caret and its results region when live sessions start or end", async () => {
+		runtimes = [];
+		await page.setViewportSize({ width: 390, height: 844 });
+		await page.goto(fixtureUrl, { waitUntil: "domcontentloaded" });
+		await page.locator(".project-group").first().waitFor();
+		await panelToggle("past", "search").click();
+		await searchbox().pressSequentially("ar");
+		await page.keyboard.press("ArrowLeft");
+		// Mark the elements, so a rebuilt (rather than moved) input or results region is caught.
+		await page.evaluate(() => {
+			for (const selector of ["#fleet-search", ".fleet-filter-results"]) {
+				(document.querySelector(selector) as HTMLElement).dataset.original = "";
+			}
+		});
+		const snapshot = (next: RuntimeInfoDto[]) =>
+			page.evaluate(
+				(next) => (window as unknown as { __sse: { fleetSnapshot(r: unknown[]): void } }).__sse.fleetSnapshot(next),
+				next,
+			);
+		const expectSearchContinues = async (host: "live" | "past", typed: string, value: string) => {
+			await panelToggle(host, "search").waitFor();
+			expect(await panelToggle(host === "live" ? "past" : "live", "search").count()).toBe(0);
+			await page.waitForFunction(() => document.activeElement?.id === "fleet-search", undefined, { timeout: 2_000 });
+			expect(await page.locator("#fleet-search").count()).toBe(1);
+			expect(await page.locator("#fleet-search[data-original]").count()).toBe(1);
+			expect(await page.locator(`.${host}-sessions .fleet-filter-results[data-original]`).count()).toBe(1);
+			// Typing continues at the caret, not at the end of the query.
+			await page.keyboard.type(typed);
+			expect(await searchbox().inputValue()).toBe(value);
+		};
+
+		await snapshot([runtime("c", "Middle", 2, 1)]);
+		await expectSearchContinues("live", "x", "axr");
+		await snapshot([]);
+		await expectSearchContinues("past", "y", "axyr");
+
+		// Only a focused search is followed: focus elsewhere stays where the user put it.
+		const pastSort = panelToggle("past", "sort");
+		await pastSort.focus();
+		await snapshot([runtime("c", "Middle", 2, 1)]);
+		await panelToggle("live", "search").waitFor();
+		expect(await isFocused(pastSort)).toBe(true);
+	});
+
+	it("keeps filters and sorting across breakpoint crossings without duplicating controls", async () => {
+		await open();
+		await searchbox().pressSequentially("Middle");
+		await select({ key: "name", direction: "desc" });
+		await expectOrder(".session-card .name", ["Middle"]);
+
+		await page.setViewportSize({ width: 390, height: 844 });
+		await panelToggle("live", "sort").waitFor();
+		expect(await page.locator("#fleet-search").count()).toBe(1);
+		expect(await page.locator(".fleet-filters").count()).toBe(0);
+		expect(await searchbox().inputValue()).toBe("Middle");
+		expect(await panelToggle("live", "search").getAttribute("aria-expanded")).toBe("true");
+		expect(await panelToggle("live", "sort").textContent()).toBe("Session↓");
+		await expectOrder(".session-card .name", ["Middle"]);
+
+		await page.setViewportSize({ width: 1024, height: 900 });
+		await page.locator(".fleet-filters").waitFor();
+		expect(await page.locator(".fleet-panel-toggle").count()).toBe(0);
+		expect(await page.locator("#fleet-search").count()).toBe(1);
+		expect(await searchbox().inputValue()).toBe("Middle");
+		await expectPreference({ key: "name", direction: "desc" });
+	});
+
+	it.each([320, 390])(
+		"gives Automate the same narrow layout, containing run details and every saved-setup action at %ipx",
+		async (width) => {
+			const model = { provider: "test", model: "offline", tools: [] };
+			const automation = (id: string, status: string, started: number, ended?: number) => ({
+				id,
+				draft: { name: id, cwd: "/project", instructions: id, orchestrator: model, guard: model },
+				status,
+				startedAt: Date.parse(day(started)),
+				...(ended !== undefined && { endedAt: Date.parse(day(ended)) }),
+				compactions: 1,
+				decisions: [{ action: "continue", report: "more evidence needed", at: Date.parse(day(started)) }],
+				setupFile: `/sessions/${id}-setup.jsonl`,
+				workFile: `/sessions/${id}-work.jsonl`,
+				guardFiles: [`/sessions/${id}-guard.jsonl`],
+			});
+			const active = automation("Refresh the station cache", "working", 5);
+			const done = automation("Firing log inventory", "stopped", 3, 4);
+			const worker = runtime("auto", "Refresh the station cache", 5, 5);
+			worker.state.sessionFile = active.workFile;
+			runtimes = [...runtimes, worker];
+			automations = {
+				runs: [active, done],
+				diskSetups: [active, done].map((run) => ({
+					...disk(run.id, "/project", run.id, 3, 4),
+					path: run.setupFile,
+				})),
+				runSessions: { [active.id]: worker },
+			};
+			await page.setViewportSize({ width, height: 844 });
+			await page.goto(`${fixtureUrl}#/automate`, { waitUntil: "domcontentloaded" });
+			await page.locator(".past-sessions .disk-row").first().waitFor();
+			expect(await page.locator("h1").textContent()).toBe("automate");
+			expect(await page.locator(".fleet-filters").count()).toBe(0);
+			expect(await panelToggle("live", "search").getAttribute("aria-expanded")).toBe("false");
+			const layout = await page.evaluate(() => {
+				const fits = (r: DOMRect) => r.left >= 0 && r.right <= innerWidth + 1;
+				const card = document.querySelector("article.session-card")!.getBoundingClientRect();
+				const heading = document.querySelector("#live-sessions-heading")!.getBoundingClientRect();
+				const row = document.querySelector(".past-sessions .disk-row")!;
+				const actions = [...row.querySelectorAll<HTMLElement>(".actions .btn")];
+				const details = row.querySelector(".fleet-name-cell > details summary")!.getBoundingClientRect();
+				return {
+					cardBelowHeading: card.top >= heading.bottom,
+					cardVisible: card.top < innerHeight,
+					documentFits: document.documentElement.scrollWidth <= innerWidth + 1,
+					actions: actions.map((a) => a.textContent),
+					actionsOneRow: new Set(actions.map((a) => Math.round(a.getBoundingClientRect().top))).size === 1,
+					contained: [details, ...actions.map((a) => a.getBoundingClientRect())].every(fits),
+					tall: actions.every((a) => a.getBoundingClientRect().height >= 24),
+				};
+			});
+			expect(layout).toEqual({
+				cardBelowHeading: true,
+				cardVisible: true,
+				documentFits: true,
+				actions: ["open", "resume", "rename", "delete"],
+				actionsOneRow: true,
+				contained: true,
+				tall: true,
+			});
+		},
+	);
+
+	it.each([320, 390, 700, 701])(
+		"keeps the topbar to a chip row and a navigation row with a long remote label at %ipx",
+		async (width) => {
+			auth = {
+				mode: "remote",
+				needsPairing: false,
+				device: "a-very-long-tailnet-device-name.example-tailnet.ts.net",
+			};
+			await page.setViewportSize({ width, height: 844 });
+			await open();
+			await page.locator(".topbar .mode-badge").waitFor();
+			const layout = await page.evaluate(() => {
+				const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+				const middle = (r: DOMRect) => r.top + r.height / 2;
+				const wordmark = rect(".topbar .wordmark");
+				const connection = rect(".topbar .connection-indicator");
+				const badge = rect(".topbar .mode-badge");
+				const badgeText = document.querySelector<HTMLElement>(".topbar .mode-badge-text")!;
+				const links = [...document.querySelectorAll(".topbar nav a")].map((a) => a.getBoundingClientRect());
+				return {
+					documentFits: document.documentElement.scrollWidth <= innerWidth + 1,
+					contained: [wordmark, connection, badge, ...links].every(
+						(r) => r.left >= 0 && r.right <= innerWidth + 1,
+					),
+					badgeTruncated: badgeText.scrollWidth > badgeText.clientWidth,
+					chipsBesideWordmark:
+						Math.abs(middle(connection) - middle(wordmark)) <= 4 &&
+						Math.abs(middle(badge) - middle(wordmark)) <= 4,
+					navBelowChips: links.every((l) => l.top >= Math.max(wordmark.bottom, badge.bottom) - 1),
+					navRows: new Set(links.map((l) => Math.round(l.top))).size,
+				};
+			});
+			expect(layout.documentFits).toBe(true);
+			expect(layout.contained).toBe(true);
+			expect(layout.badgeTruncated).toBe(true);
+			if (width <= 700) {
+				expect(layout.chipsBesideWordmark).toBe(true);
+				expect(layout.navBelowChips).toBe(true);
+				// One navigation row from 375px up; the narrowest phones may wrap it.
+				expect(layout.navRows).toBe(width >= 375 ? 1 : 2);
+			}
+		},
+	);
+
+	it.each([320, 390, 700])(
+		"keeps long connection states and the recovery retry on the topbar's first row at %ipx",
+		async (width) => {
+			auth = {
+				mode: "remote",
+				needsPairing: false,
+				device: "a-very-long-tailnet-device-name.example-tailnet.ts.net",
+			};
+			await page.setViewportSize({ width, height: 844 });
+			await open();
+			await page.locator(".topbar .mode-badge").waitFor();
+			// Measured in the same frame that shows the state, so a resync retry cannot interleave.
+			const layoutWhen = async (state: string) => {
+				const handle = await page.waitForFunction((state) => {
+					const indicator = document.querySelector(".topbar .connection-indicator")!;
+					const chip = indicator.querySelector(".chip")!;
+					const retry = [...indicator.querySelectorAll("button")].find((b) =>
+						b.textContent?.includes("recovery failed — retry"),
+					);
+					if (!chip.textContent?.includes(state) || !retry) return false;
+					const rect = (el: Element) => el.getBoundingClientRect();
+					const middle = (r: DOMRect) => r.top + r.height / 2;
+					const wordmark = rect(document.querySelector(".topbar .wordmark")!);
+					const badge = rect(document.querySelector(".topbar .mode-badge")!);
+					const rowOne = [wordmark, rect(indicator), rect(chip), rect(retry), badge];
+					const links = [...document.querySelectorAll(".topbar nav a")].map(rect);
+					return {
+						documentFits: document.documentElement.scrollWidth <= innerWidth + 1,
+						contained: [...rowOne, ...links].every((r) => r.left >= 0 && r.right <= innerWidth + 1),
+						chipsBesideWordmark: [rect(indicator), badge].every(
+							(r) => Math.abs(middle(r) - middle(wordmark)) <= 4,
+						),
+						navBelowRowOne: links.every((l) => l.top >= Math.max(...rowOne.map((r) => r.bottom)) - 1),
+						navRows: new Set(links.map((l) => Math.round(l.top))).size,
+					};
+				}, state);
+				return handle.jsonValue();
+			};
+			const expected = {
+				documentFits: true,
+				contained: true,
+				chipsBesideWordmark: true,
+				navBelowRowOne: true,
+				navRows: width >= 375 ? 1 : 2,
+			};
+
+			// A failed live-state recovery offers its retry beside a "retrying" chip...
+			await page.route("**/api/resync**", (route) =>
+				route.fulfill({ status: 500, contentType: "application/json", body: '{"error":"recovery unavailable"}' }),
+			);
+			await emitEvent({ type: "dashboard_resync" });
+			expect(await layoutWhen("retrying")).toEqual(expected);
+
+			// ...and a rejected stream then shows the longest state, still beside that retry.
+			await page.route("**/api/auth", (route) =>
+				route.fulfill({ status: 401, contentType: "application/json", body: '{"error":"unauthorized"}' }),
+			);
+			await page.evaluate(() => (window as unknown as { __sse: { fail(): void } }).__sse.fail());
+			expect(await layoutWhen("live connection unauthorized")).toEqual(expected);
+		},
 	);
 });

@@ -109,6 +109,8 @@ interface SseHelper {
 	emit(event: Record<string, unknown>, key?: string): void;
 	fleetSnapshot(runtimes: unknown[]): void;
 	runtimeRemoved(key: string): void;
+	/** Drop the open stream the way a network or server error does. */
+	fail(): void;
 }
 
 const helper: SseHelper = {
@@ -121,6 +123,10 @@ const helper: SseHelper = {
 	},
 	runtimeRemoved(key) {
 		this.emit({ type: "runtime_removed" }, key);
+	},
+	fail() {
+		const source = activeSource();
+		source.onerror?.call(source as unknown as EventSource, new Event("error"));
 	},
 };
 

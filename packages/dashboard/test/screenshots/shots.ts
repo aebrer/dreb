@@ -85,7 +85,10 @@ const SESSION_LIVE = ['.working:has-text("bash")'];
 function automateShot(viewport: ViewportName): ShotDefinition {
 	return {
 		name: `automate-${viewport}-dark`,
-		alt: `dreb dashboard Automate inventory on ${viewport}: past runs grouped by project with status chips, final reports and details actions`,
+		alt:
+			viewport === "desktop"
+				? "dreb dashboard Automate inventory on desktop: past runs grouped by project with status chips, final reports and details actions"
+				: "dreb dashboard Automate on a phone: live automation runs first, with search and sort toggles, status chips and run details",
 		viewport,
 		colorMode: "dark",
 		route: { screen: "automate" },
@@ -129,7 +132,6 @@ export const SHOTS: ShotDefinition[] = [
 		route: { screen: "fleet" },
 		ready: FLEET_READY,
 		live: FLEET_LIVE,
-		prepare: scrollToTop("#live-sessions-heading", 16),
 	},
 	{
 		name: "session-mobile-dark",
