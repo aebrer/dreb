@@ -11,7 +11,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { checkSessionFile, getAgentDir, SessionManager } from "@dreb/coding-agent";
+import { checkSessionFile, getAgentDir, resolveConfiguredDirectory, SessionManager } from "@dreb/coding-agent";
 import type { NextFunction, Request, Response } from "express";
 import express from "express";
 import type {
@@ -158,6 +158,12 @@ function canonicalPath(path: string): string {
 	if (existsSync(absolute)) return realpathSync(absolute);
 	const parent = dirname(absolute);
 	return parent === absolute ? absolute : join(canonicalPath(parent), basename(absolute));
+}
+
+/** Expand a leading `~`/`~/` to the host home directory; `~user` stays unexpanded and fails later validation. */
+function expandHomeAlias(rawPath: string): string {
+	if (rawPath !== "~" && !rawPath.startsWith("~/") && !rawPath.startsWith("~\\")) return rawPath;
+	return resolveConfiguredDirectory(rawPath, homedir()) ?? rawPath;
 }
 
 async function toSessionInfoDto(
@@ -1082,9 +1088,16 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 	// -- runtimes ---------------------------------------------------------------
 	app.post("/api/runtimes", (req, res) => {
 		(async () => {
-			const requestedCwd = typeof req.body?.cwd === "string" ? req.body.cwd : "";
-			const cwd = await resolveExistingDirectory(requestedCwd);
+			const cwdField: unknown = req.body?.cwd;
+			if (cwdField !== undefined && typeof cwdField !== "string") {
+				throw Object.assign(new Error("Path must be a string"), { status: 400 });
+			}
 			const sessionPath = typeof req.body?.sessionPath === "string" ? req.body.sessionPath : undefined;
+			const explicitCwd = typeof cwdField === "string" ? cwdField : "";
+			// A new session or automation setup may omit the project path and start in
+			// the host home directory. A resume must still name an explicit directory.
+			const requestedCwd = explicitCwd || (sessionPath ? "" : homedir());
+			const cwd = await resolveExistingDirectory(expandHomeAlias(requestedCwd));
 			if (sessionPath) {
 				const setup = ownedSetupPath(req, sessionPath);
 				if (setup) {

@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { type IncomingMessage, request, type Server, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { readSessionTranscript } from "@dreb/coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDashboardSessionLister } from "../src/index.js";
@@ -1835,10 +1835,10 @@ describe("dashboard server — fleet and runtimes", () => {
 				body: JSON.stringify({ cwd, sessionPath }),
 			});
 
-		expect((await post("")).status).toBe(400);
 		expect((await post("relative/path")).status).toBe(400);
 		expect((await post("/does/not/exist")).status).toBe(404);
 		expect((await post(file)).status).toBe(400);
+		expect((await post("~someone")).status).toBe(400);
 		expect(create).not.toHaveBeenCalled();
 
 		const good = await post(link, "/sessions/resume.jsonl");
@@ -1848,6 +1848,49 @@ describe("dashboard server — fleet and runtimes", () => {
 		expect(body.cwd).toBe(canonicalDir);
 		expect(create).toHaveBeenCalledWith(canonicalDir, "/sessions/resume.jsonl");
 		expect(pool.get(body.key)).toBeDefined();
+	});
+
+	it("POST /api/runtimes expands the home alias and defaults a blank path to home for new sessions", async () => {
+		const homeSubdir = await realpath(await mkdtemp(join(homedir(), "dreb-dash-home-")));
+		tempDirs.push(homeSubdir);
+		const { base, pool } = await startServer();
+		const create = vi.spyOn(pool, "create");
+		const post = (body: unknown) =>
+			fetch(`${base}/api/runtimes`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+			});
+		const canonicalHome = await realpath(homedir());
+
+		const blank = await post({ cwd: "" });
+		expect(blank.status).toBe(201);
+		expect(((await blank.json()) as { cwd: string }).cwd).toBe(canonicalHome);
+		expect(create).toHaveBeenLastCalledWith(canonicalHome, undefined);
+
+		const missing = await post({});
+		expect(missing.status).toBe(201);
+		expect(((await missing.json()) as { cwd: string }).cwd).toBe(canonicalHome);
+
+		const tilde = await post({ cwd: "~" });
+		expect(tilde.status).toBe(201);
+		expect(((await tilde.json()) as { cwd: string }).cwd).toBe(canonicalHome);
+
+		const subdir = await post({ cwd: `~/${basename(homeSubdir)}` });
+		expect(subdir.status).toBe(201);
+		expect(((await subdir.json()) as { cwd: string }).cwd).toBe(homeSubdir);
+
+		const resumeWithoutPath = await post({ cwd: "", sessionPath: "/sessions/resume.jsonl" });
+		expect(resumeWithoutPath.status).toBe(400);
+		expect(await resumeWithoutPath.json()).toEqual({ error: "Path is required" });
+
+		const badUserAlias = await post({ cwd: "~someone" });
+		expect(badUserAlias.status).toBe(400);
+		expect(await badUserAlias.json()).toEqual({ error: "Path must be absolute" });
+
+		const badType = await post({ cwd: 123 });
+		expect(badType.status).toBe(400);
+		expect(await badType.json()).toEqual({ error: "Path must be a string" });
 	});
 
 	it.skipIf(process.platform === "win32" || (typeof process.getuid === "function" && process.getuid() === 0))(

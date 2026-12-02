@@ -409,7 +409,8 @@ describe("screenshot harness (offline smoke)", () => {
 			const dialog = page.getByRole("dialog", { name: "new automation", exact: true });
 			const cwd = dialog.getByLabel("project path", { exact: true });
 			const start = dialog.getByRole("button", { name: "start automation", exact: true });
-			expect(await start.isDisabled()).toBe(true);
+			expect(await start.isDisabled()).toBe(false);
+			expect(await cwd.getAttribute("placeholder")).toBe("~/");
 			await dialog.getByText("recent projects", { exact: true }).waitFor();
 			await dialog.getByRole("button", { name: "~/code/tidewatch", exact: true }).click();
 			expect(await cwd.inputValue()).toBe(FIXTURE_PROJECTS.tidewatch);

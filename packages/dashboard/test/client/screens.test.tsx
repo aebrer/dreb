@@ -1351,7 +1351,7 @@ describe("app store integration", () => {
 		button.click();
 		const dialog = el.querySelector('[role="dialog"][aria-label="new automation"]')!;
 		const start = Array.from(dialog.querySelectorAll("button")).find((b) => b.textContent === "start automation")!;
-		expect(start.disabled).toBe(true);
+		expect(start.disabled).toBe(false);
 		const cwd = dialog.querySelector<HTMLInputElement>("#new-session-cwd")!;
 		cwd.value = setup.cwd;
 		cwd.dispatchEvent(new InputEvent("input", { bubbles: true }));
@@ -2589,6 +2589,47 @@ describe("screen smoke tests", () => {
 		expect(refreshDiskSessions).toHaveBeenCalledOnce();
 		expect(navigate).not.toHaveBeenCalled();
 		expect(el.querySelector(".modal")).toBeNull();
+	});
+
+	it("fleet starts a new session in home when the project path is blank", async () => {
+		const store = makeStore() as any;
+		const upsertRuntime = vi.fn();
+		const refreshDiskSessions = vi.fn(async () => {});
+		vi.mocked(api.createRuntime).mockClear();
+		const el = mount(() => <FleetScreen store={{ ...store, upsertRuntime, refreshDiskSessions }} />);
+
+		[...el.querySelectorAll("button")].find((button) => button.textContent?.includes("new session"))?.click();
+		const cwd = el.querySelector<HTMLInputElement>("#new-session-cwd");
+		if (!cwd) throw new Error("new-session cwd input missing");
+		expect(cwd.placeholder).toBe("~/");
+		const start = Array.from(el.querySelectorAll("button")).find(
+			(button) => button.textContent === "start session",
+		) as HTMLButtonElement;
+		expect(start.disabled).toBe(false);
+
+		start.click();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(api.createRuntime).toHaveBeenCalledWith("", { firstPrompt: undefined });
+		expect(el.querySelector(".modal")).toBeNull();
+	});
+
+	it("fleet passes a home alias through for server-side expansion", async () => {
+		const store = makeStore() as any;
+		const upsertRuntime = vi.fn();
+		const refreshDiskSessions = vi.fn(async () => {});
+		vi.mocked(api.createRuntime).mockClear();
+		const el = mount(() => <FleetScreen store={{ ...store, upsertRuntime, refreshDiskSessions }} />);
+
+		[...el.querySelectorAll("button")].find((button) => button.textContent?.includes("new session"))?.click();
+		const cwd = el.querySelector<HTMLInputElement>("#new-session-cwd");
+		if (!cwd) throw new Error("new-session cwd input missing");
+		cwd.value = "~/project";
+		cwd.dispatchEvent(new InputEvent("input", { bubbles: true }));
+		[...el.querySelectorAll("button")].find((button) => button.textContent === "start session")?.click();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(api.createRuntime).toHaveBeenCalledWith("~/project", { firstPrompt: undefined });
 	});
 
 	it("fleet renders a terminal provider error chip and reason", () => {

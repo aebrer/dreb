@@ -29,6 +29,11 @@ describe("canonicalizePath", () => {
 		await expect(canonicalizePath("relative/path", { mustExist: true })).rejects.toMatchObject({ status: 400 });
 	});
 
+	it("rejects home aliases (runtime creation expands them separately)", async () => {
+		await expect(canonicalizePath("~", { mustExist: true })).rejects.toMatchObject({ status: 400 });
+		await expect(canonicalizePath("~/project", { mustExist: true })).rejects.toMatchObject({ status: 400 });
+	});
+
 	it("rejects empty paths", async () => {
 		await expect(canonicalizePath("", { mustExist: true })).rejects.toMatchObject({ status: 400 });
 	});

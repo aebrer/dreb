@@ -159,11 +159,11 @@ function NewSessionModal(props: {
 	const [busy, setBusy] = createSignal(false);
 
 	async function create() {
-		if (busy() || !cwd()) return;
+		if (busy()) return;
 		setBusy(true);
 		setError(undefined);
 		try {
-			await props.onCreate(cwd(), firstPrompt() || undefined);
+			await props.onCreate(cwd().trim(), firstPrompt() || undefined);
 			props.onClose();
 		} catch (err) {
 			setError(errorMessage(err));
@@ -185,7 +185,7 @@ function NewSessionModal(props: {
 					<button type="button" class="btn btn-small" disabled={!canDismiss()} onClick={close}>
 						cancel
 					</button>
-					<button type="button" class="btn btn-small btn-primary" disabled={busy() || !cwd()} onClick={create}>
+					<button type="button" class="btn btn-small btn-primary" disabled={busy()} onClick={create}>
 						{busy() ? "starting…" : props.automation ? "start automation" : "start session"}
 					</button>
 				</>
@@ -197,7 +197,7 @@ function NewSessionModal(props: {
 					id="new-session-cwd"
 					type="text"
 					value={cwd()}
-					placeholder="/path/to/project"
+					placeholder="~/"
 					onInput={(e) => setCwd(e.currentTarget.value)}
 				/>
 			</div>

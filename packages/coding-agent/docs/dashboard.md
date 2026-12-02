@@ -169,10 +169,12 @@ Automate, not in Fleet.
 #### Start or resume setup
 
 Choose **New automation** and use Fleet's new-session picker. Enter a project
-path or select a recent project. A project group's **+ new** opens the same
-picker with that directory prefilled. You can include a first prompt or leave
-it blank. Starting setup leaves you on Automate with a live card for the
-selected project. Open the card when you want to enter the Session view.
+path or select a recent project. A leading `~` or `~/…` expands to the home
+directory, and an empty path starts in the home directory. A project group's
+**+ new** opens the same picker with that directory prefilled. You can include
+a first prompt or leave it blank. Starting setup leaves you on Automate with a
+live card for the selected project. Open the card when you want to enter the
+Session view.
 
 Setup is a normal dreb session in the selected directory, with the project's
 settings, context, extensions, and tools. Its model and thinking controls use
