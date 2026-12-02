@@ -355,8 +355,10 @@ live cards come first. Opening it focuses the input, which shares a row with a
 compact **clear** button (still named Clear filters). An active search or
 attention filter always keeps the panel open, so a filter is never hidden: the
 **needs attention** count opens it for as long as that filter is on, and a typed
-search keeps it open after clearing. Panels start closed and, like the filters,
-reset on navigation or reload.
+search keeps it open after clearing. When live sessions start or end, search
+moves to the other heading as the same input, so a search in progress keeps its
+text, cursor and focus. Panels start closed and, like the filters, reset on
+navigation or reload.
 
 Search and attention state belong only to the mounted Fleet screen: navigation
 away or reload clears them. The existing browser-local sort preference still

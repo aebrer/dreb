@@ -187,7 +187,9 @@ At <=700px, search sits behind a compact **search** toggle in the first section
 heading so live cards come first. Opening it focuses the input, beside a compact
 **clear** button (still named Clear filters). An active search or attention
 filter always keeps it open: the **needs attention** count opens it while that
-filter is on, and a typed search stays open after clearing. Panels start closed.
+filter is on, and a typed search stays open after clearing. When live sessions
+start or end, the same input moves between headings, keeping a search in
+progress (text, cursor and focus). Panels start closed.
 
 Filters are local to the mounted Fleet screen and clear on reload or navigation;
 only the existing sorting preference persists. Filtering uses existing
