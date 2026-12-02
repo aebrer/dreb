@@ -58,8 +58,9 @@ Screenshots of each screen are in the [dreb README](https://github.com/aebrer/dr
   section headings, cards stack, and each past session compacts to its name,
   one metadata line and one row of actions; long session names, status chips,
   project paths, and activity/subagent text wrap within cards or rows rather
-  than spilling off-screen. The top bar keeps its chips beside the wordmark and
-  the navigation on one row. `+ new session` anywhere.
+  than spilling off-screen. The top bar keeps its chips beside the wordmark
+  (long connection states wrap there rather than widening the page) and the
+  navigation on one row. `+ new session` anywhere.
 - **[Automate](../coding-agent/docs/dashboard.md#automate)** — reuses Fleet's
   counts, search, filters, sorting, narrow-screen layout, live cards, and expandable project groups
   with familiar actions, but keeps setups and runs out of Fleet. **New automation**

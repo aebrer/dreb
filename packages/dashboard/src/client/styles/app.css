@@ -419,8 +419,7 @@ body {
 		white-space: nowrap;
 	}
 
-	.live-sessions > .fleet-filter-results-active,
-	.past-sessions > .fleet-filter-results-active {
+	.fleet-search-slot > .fleet-filter-results-active {
 		display: block;
 		margin: calc(-1 * var(--space-2)) 0 var(--space-3);
 	}
@@ -516,6 +515,22 @@ body {
 
 	.fleet-session-table .disk-messages::after {
 		content: " msgs";
+	}
+}
+
+/* The narrowest phones drop the relative dates' " ago" visually, so each past
+   session's metadata still fits one line; screen readers still hear it. */
+@media (max-width: 359px) {
+	.fleet-session-table .session-time-suffix {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
+		border: 0;
 	}
 }
 
@@ -3525,7 +3540,8 @@ details.thinking .thinking-body {
 
 	/* Wordmark and the connection/mode chips share the first row and the
 	   navigation takes the second, instead of wrapping into three rows. The
-	   mode chip yields width first and truncates its label. */
+	   mode chip truncates its label, and long connection states (and the
+	   recovery retry) wrap within the first row, so neither widens the page. */
 	.topbar-inner {
 		display: grid;
 		grid-template-columns: auto minmax(0, 1fr) auto minmax(0, max-content);
@@ -3543,6 +3559,14 @@ details.thinking .thinking-body {
 
 	.topbar-inner > .connection-indicator {
 		grid-area: 1 / 3;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+		row-gap: var(--space-1);
+	}
+
+	.topbar-inner > .connection-indicator > .chip,
+	.topbar-inner > .connection-indicator > .btn {
+		white-space: normal;
 	}
 
 	.topbar-inner > .chip {

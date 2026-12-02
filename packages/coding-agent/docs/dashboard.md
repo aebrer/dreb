@@ -944,17 +944,19 @@ concurrency slot, or between chain steps — the drill-in dock shows a
 
 ## Responsive behavior
 
-Single breakpoint at 700px. At <=700px, Fleet and Automate put live cards first:
+Main breakpoint at 700px. At <=700px, Fleet and Automate put live cards first:
 the title shares a row with the new-session button and search and sorting fold
 behind compact heading toggles (see [Fleet search and filters](#fleet-search-and-filters)
 and [Fleet sorting](#fleet-sorting)). Fleet cards stack, project headers stay on
 one line, and each past session compacts to its name, one metadata line
-(`created … · active … · N msgs`) and one row of actions. Long session names,
+(`created … · active … · N msgs`; below 360px the dates drop "ago" visually,
+not for screen readers, so the line still fits) and one row of actions. Long session names,
 status chips, project paths, and activity and subagent text wrap within their
 cards or rows rather than spilling off-screen. These compact controls are at
 least 24px tall (WCAG 2.5.8) and keyboard-operable. The top bar keeps the
-wordmark and connection/mode chips on one row (a long remote label truncates)
-and the navigation on the next. The session view prioritizes read-and-steer (model/thinking switchers collapse into
+wordmark and connection/mode chips on one row (a long remote label truncates,
+and long connection states and the recovery retry wrap within the row) and the
+navigation on the next. The session view prioritizes read-and-steer (model/thinking switchers collapse into
 ⋯, and task/subagent panels default collapsed), and the file table shows name +
 download only. The session fleet sidebar becomes a fixed overlay drawer —
 hidden by default regardless of the desktop collapse preference, opened from

@@ -1111,9 +1111,11 @@ describe("Fleet on narrow screens in the real App", () => {
 		}
 	});
 
-	it.each([320, 390, 700])(
+	it.each([320, 359, 360, 390, 700])(
 		"compacts past sessions to one-line project headers and name, metadata and action rows at %ipx",
 		async (width) => {
+			// Month-old dates and a four-digit count make the longest realistic metadata line.
+			inventory = inventory.map((session) => (session.id === "pa-z" ? { ...session, messageCount: 9999 } : session));
 			await page.setViewportSize({ width, height: 844 });
 			await open();
 			const layout = await page.evaluate(() => {
@@ -1139,9 +1141,17 @@ describe("Fleet on narrow screens in the real App", () => {
 				});
 				const label = (selector: string, pseudo: "::before" | "::after") =>
 					getComputedStyle(document.querySelector(`.fleet-session-table ${selector}`)!, pseudo).content;
+				const suffix = document.querySelector(".fleet-session-table .session-time-suffix")!;
+				const zebra = [...document.querySelectorAll(".fleet-session-table .disk-row")].find(
+					(row) => row.querySelector(".name")?.textContent === "Zebra",
+				)!;
 				return {
 					rows,
 					heads,
+					metadata: [".disk-created", ".disk-activity", ".disk-messages"]
+						.map((s) => zebra.querySelector(s)!.textContent)
+						.join(""),
+					suffixShown: suffix.getBoundingClientRect().width > 1,
 					labels: [
 						label(".disk-created", "::before"),
 						label(".disk-activity", "::before"),
@@ -1158,12 +1168,14 @@ describe("Fleet on narrow screens in the real App", () => {
 					contained: true,
 					actionsTall: true,
 				});
-				// Month-old dates may wrap the metadata line only on the narrowest phones.
-				if (width > 320) expect(row.metadataOneLine).toBe(true);
-				if (width > 320) expect(row.height).toBeLessThanOrEqual(110);
+				expect(row.metadataOneLine).toBe(true);
+				expect(row.height).toBeLessThanOrEqual(110);
 			}
 			expect(layout.heads.every((head) => head.oneLine)).toBe(true);
 			expect(layout.labels).toEqual(['"created "', '"· active "', '" msgs"']);
+			// Below 360px the dates drop " ago" visually, never for screen readers.
+			expect(layout.metadata).toMatch(/^\d+mo ago\d+mo ago9999$/);
+			expect(layout.suffixShown).toBe(width >= 360);
 		},
 	);
 
@@ -1181,6 +1193,50 @@ describe("Fleet on narrow screens in the real App", () => {
 		await searchbox().pressSequentially("cedar");
 		await expectOrder(".disk-row .name", ["Cedar"]);
 		expect(await page.locator(".fleet-filter-results").textContent()).toContain("1 matching past sessions");
+	});
+
+	it("keeps the focused search, its caret and its results region when live sessions start or end", async () => {
+		runtimes = [];
+		await page.setViewportSize({ width: 390, height: 844 });
+		await page.goto(fixtureUrl, { waitUntil: "domcontentloaded" });
+		await page.locator(".project-group").first().waitFor();
+		await panelToggle("past", "search").click();
+		await searchbox().pressSequentially("ar");
+		await page.keyboard.press("ArrowLeft");
+		// Mark the elements, so a rebuilt (rather than moved) input or results region is caught.
+		await page.evaluate(() => {
+			for (const selector of ["#fleet-search", ".fleet-filter-results"]) {
+				(document.querySelector(selector) as HTMLElement).dataset.original = "";
+			}
+		});
+		const snapshot = (next: RuntimeInfoDto[]) =>
+			page.evaluate(
+				(next) => (window as unknown as { __sse: { fleetSnapshot(r: unknown[]): void } }).__sse.fleetSnapshot(next),
+				next,
+			);
+		const expectSearchContinues = async (host: "live" | "past", typed: string, value: string) => {
+			await panelToggle(host, "search").waitFor();
+			expect(await panelToggle(host === "live" ? "past" : "live", "search").count()).toBe(0);
+			await page.waitForFunction(() => document.activeElement?.id === "fleet-search", undefined, { timeout: 2_000 });
+			expect(await page.locator("#fleet-search").count()).toBe(1);
+			expect(await page.locator("#fleet-search[data-original]").count()).toBe(1);
+			expect(await page.locator(`.${host}-sessions .fleet-filter-results[data-original]`).count()).toBe(1);
+			// Typing continues at the caret, not at the end of the query.
+			await page.keyboard.type(typed);
+			expect(await searchbox().inputValue()).toBe(value);
+		};
+
+		await snapshot([runtime("c", "Middle", 2, 1)]);
+		await expectSearchContinues("live", "x", "axr");
+		await snapshot([]);
+		await expectSearchContinues("past", "y", "axyr");
+
+		// Only a focused search is followed: focus elsewhere stays where the user put it.
+		const pastSort = panelToggle("past", "sort");
+		await pastSort.focus();
+		await snapshot([runtime("c", "Middle", 2, 1)]);
+		await panelToggle("live", "search").waitFor();
+		expect(await isFocused(pastSort)).toBe(true);
 	});
 
 	it("keeps filters and sorting across breakpoint crossings without duplicating controls", async () => {
@@ -1311,6 +1367,68 @@ describe("Fleet on narrow screens in the real App", () => {
 				// One navigation row from 375px up; the narrowest phones may wrap it.
 				expect(layout.navRows).toBe(width >= 375 ? 1 : 2);
 			}
+		},
+	);
+
+	it.each([320, 390, 700])(
+		"keeps long connection states and the recovery retry on the topbar's first row at %ipx",
+		async (width) => {
+			auth = {
+				mode: "remote",
+				needsPairing: false,
+				device: "a-very-long-tailnet-device-name.example-tailnet.ts.net",
+			};
+			await page.setViewportSize({ width, height: 844 });
+			await open();
+			await page.locator(".topbar .mode-badge").waitFor();
+			// Measured in the same frame that shows the state, so a resync retry cannot interleave.
+			const layoutWhen = async (state: string) => {
+				const handle = await page.waitForFunction((state) => {
+					const indicator = document.querySelector(".topbar .connection-indicator")!;
+					const chip = indicator.querySelector(".chip")!;
+					const retry = [...indicator.querySelectorAll("button")].find((b) =>
+						b.textContent?.includes("recovery failed — retry"),
+					);
+					if (!chip.textContent?.includes(state) || !retry) return false;
+					const rect = (el: Element) => el.getBoundingClientRect();
+					const middle = (r: DOMRect) => r.top + r.height / 2;
+					const wordmark = rect(document.querySelector(".topbar .wordmark")!);
+					const badge = rect(document.querySelector(".topbar .mode-badge")!);
+					const rowOne = [wordmark, rect(indicator), rect(chip), rect(retry), badge];
+					const links = [...document.querySelectorAll(".topbar nav a")].map(rect);
+					return {
+						documentFits: document.documentElement.scrollWidth <= innerWidth + 1,
+						contained: [...rowOne, ...links].every((r) => r.left >= 0 && r.right <= innerWidth + 1),
+						chipsBesideWordmark: [rect(indicator), badge].every(
+							(r) => Math.abs(middle(r) - middle(wordmark)) <= 4,
+						),
+						navBelowRowOne: links.every((l) => l.top >= Math.max(...rowOne.map((r) => r.bottom)) - 1),
+						navRows: new Set(links.map((l) => Math.round(l.top))).size,
+					};
+				}, state);
+				return handle.jsonValue();
+			};
+			const expected = {
+				documentFits: true,
+				contained: true,
+				chipsBesideWordmark: true,
+				navBelowRowOne: true,
+				navRows: width >= 375 ? 1 : 2,
+			};
+
+			// A failed live-state recovery offers its retry beside a "retrying" chip...
+			await page.route("**/api/resync**", (route) =>
+				route.fulfill({ status: 500, contentType: "application/json", body: '{"error":"recovery unavailable"}' }),
+			);
+			await emitEvent({ type: "dashboard_resync" });
+			expect(await layoutWhen("retrying")).toEqual(expected);
+
+			// ...and a rejected stream then shows the longest state, still beside that retry.
+			await page.route("**/api/auth", (route) =>
+				route.fulfill({ status: 401, contentType: "application/json", body: '{"error":"unauthorized"}' }),
+			);
+			await page.evaluate(() => (window as unknown as { __sse: { fail(): void } }).__sse.fail());
+			expect(await layoutWhen("live connection unauthorized")).toEqual(expected);
 		},
 	);
 });

@@ -7,7 +7,7 @@
  * section headings so the cards come first; desktop keeps them always visible.
  */
 
-import { createMemo, createSignal, For, type JSX, mergeProps, Show } from "solid-js";
+import { createMemo, createSignal, For, type JSX, mergeProps, onMount, Show } from "solid-js";
 import type { FleetDto, RuntimeInfoDto, SessionInfoDto } from "../../shared/protocol.js";
 import { api } from "../api.js";
 import { FleetCard, Modal, relativeTime, Topbar } from "../components/common.js";
@@ -66,10 +66,13 @@ const SORT_HELP: Record<FleetSortKey, string> = {
 
 function SessionTime(props: { value: string; label: string }): JSX.Element {
 	const timestamp = () => Date.parse(props.value);
+	// The suffix is its own node so the narrowest phones can hide it visually (app.css).
+	const relative = () => relativeTime(props.value).split(/(?= ago$)/);
 	return (
 		<Show when={Number.isFinite(timestamp())} fallback={<span title={`Unknown ${props.label}`}>—</span>}>
 			<time dateTime={props.value} title={new Date(timestamp()).toLocaleString()}>
-				{relativeTime(props.value)}
+				{relative()[0]}
+				<Show when={relative()[1]}>{(suffix) => <span class="session-time-suffix">{suffix()}</span>}</Show>
 			</time>
 		</Show>
 	);
@@ -263,7 +266,7 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 	const [pastSortOpen, setPastSortOpen] = createSignal(false);
 	// An active filter keeps search open, so it can never be hidden behind its toggle.
 	const searchOpen = () => searchToggled() || filtersActive();
-	let searchInput: HTMLInputElement | undefined;
+	let compactSearchInput: HTMLInputElement | undefined;
 	const [resumeError, setResumeError] = createSignal<string>();
 	const resumeRequests = new Map<string, Promise<void>>();
 	let fleetMain: HTMLElement | undefined;
@@ -348,7 +351,7 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 			return;
 		}
 		setSearchToggled(true);
-		searchInput?.focus();
+		compactSearchInput?.focus();
 	}
 
 	const recentProjects = createMemo(() => {
@@ -448,15 +451,17 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 		}
 	}
 
-	// Built per placement: desktop's always-visible filter row, or a narrow
-	// screen's section-heading panels. Only one placement is mounted at a time.
+	// Desktop's always-visible filter row, or a narrow screen's section-heading
+	// panel. Only one placement is mounted at a time.
 	const searchField = (compact: boolean) => (
 		<div class="fleet-search-field">
 			<label for="fleet-search" classList={{ "fleet-visually-hidden": compact }}>
 				Search sessions
 			</label>
 			<input
-				ref={searchInput}
+				ref={(input) => {
+					if (compact) compactSearchInput = input;
+				}}
 				id="fleet-search"
 				class="input"
 				type="search"
@@ -510,18 +515,31 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 			search
 		</button>
 	);
-	// The results stay mounted outside the collapsible panel so changes are announced.
-	const searchPanel = () => (
-		<>
-			<div id="fleet-search-panel" class="fleet-mobile-panel" hidden={!searchOpen()}>
-				<div class="fleet-search-row">
-					{searchField(true)}
-					{clearFilters(true)}
-				</div>
+	// Narrow screens: one search panel, built once. When live sessions start or end,
+	// search follows the first section heading, so the panel is moved there, never
+	// rebuilt: the query, its caret and the results region survive. The move blurs a
+	// focused input; retainFocusAcrossReorder, which runs on every inventory and
+	// filter change, refocuses it. The results stay outside the collapsible panel so
+	// changes are announced.
+	const compactSearch = [
+		<div id="fleet-search-panel" class="fleet-mobile-panel" hidden={!searchOpen()}>
+			<div class="fleet-search-row">
+				{searchField(true)}
+				{clearFilters(true)}
 			</div>
-			{filterResults()}
-		</>
-	);
+		</div>,
+		filterResults(),
+	] as Node[];
+	/**
+	 * Where the compact search sits in a heading. Its nodes are appended here rather
+	 * than rendered as children, because Solid removes the nodes a branch rendered
+	 * when that branch closes, even after another heading has taken them.
+	 */
+	const CompactSearchSlot = () => {
+		let slot!: HTMLDivElement;
+		onMount(() => slot.append(...compactSearch));
+		return <div class="fleet-search-slot" ref={slot} />;
+	};
 	const liveSortOptions = () => (
 		<fieldset class="fleet-live-headers" aria-label="Sort live sessions" aria-describedby="fleet-sort-help">
 			<FleetSortHeader sortKey="name" />
@@ -633,7 +651,7 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 								</Show>
 							</div>
 							<Show when={narrow()}>
-								{searchPanel()}
+								<CompactSearchSlot />
 								<div id="fleet-live-sort-panel" class="fleet-mobile-panel" hidden={!liveSortOpen()}>
 									{liveSortOptions()}
 								</div>
@@ -692,7 +710,9 @@ export function FleetScreen(props: { store: AppStore; inventory?: FleetInventory
 								</Show>
 							</div>
 							<Show when={narrow()}>
-								<Show when={searchHost() === "past"}>{searchPanel()}</Show>
+								<Show when={searchHost() === "past"}>
+									<CompactSearchSlot />
+								</Show>
 								{/* The table's sorting headings are not shown on narrow screens; these replace them. */}
 								<div id="fleet-past-sort-panel" class="fleet-mobile-panel" hidden={!pastSortOpen()}>
 									<fieldset
