@@ -791,9 +791,10 @@ dreb --thinking high "Solve this complex problem"
 | `DREB_PACKAGE_DIR` | Override package directory (useful for Nix/Guix where store paths tokenize poorly) |
 | `DREB_CACHE_RETENTION` | Set to `long` for extended prompt cache (Anthropic: 1h, OpenAI: 24h) |
 | `DREB_OFFLINE` | Disable startup network ops (same as `--offline`) |
-| `DREB_SEARCH_BACKEND` | Search backend: `ddg` (default), `searxng`, or `brave` |
+| `DREB_SEARCH_BACKEND` | Search backend: `ddg` (default), `searxng`, `brave`, or `keenable` |
 | `DREB_SEARXNG_URL` | Base URL for SearXNG backend (default: `http://localhost:8888`) |
 | `DREB_BRAVE_API_KEY` | API key for Brave search backend |
+| `DREB_KEENABLE_API_KEY` | Optional API key for the Keenable search backend. Without it, `keenable` uses the free keyless endpoint (rate-limited per IP). Keenable logs queries, results, IP and user agent under its default [data policy](https://docs.keenable.ai/data-privacy), with or without a key |
 | `DREB_WEB_SEARCH_RATE_LIMIT_MS` | Minimum delay between web searches in milliseconds (default: `10000`) |
 | `DREB_DEBUG` | Show debug-level messages in the TUI chat feed (default: suppressed) |
 | `VISUAL`, `EDITOR` | External editor for Ctrl+G |

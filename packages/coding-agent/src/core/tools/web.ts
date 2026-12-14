@@ -303,10 +303,54 @@ async function searchBrave(query: string, apiKey: string, signal?: AbortSignal):
 	}));
 }
 
+const KEENABLE_SNIPPET_MAX_CHARS = 500;
+
+/** Collapse Keenable's multi-line Markdown snippets into one line so they fit the result format. */
+function keenableSnippet(text: string | undefined): string {
+	const flat = (text || "").replace(/\s+/g, " ").trim();
+	return flat.length > KEENABLE_SNIPPET_MAX_CHARS ? `${flat.slice(0, KEENABLE_SNIPPET_MAX_CHARS - 1)}…` : flat;
+}
+
+async function searchKeenable(
+	query: string,
+	apiKey: string | undefined,
+	signal?: AbortSignal,
+): Promise<SearchResult[]> {
+	// Without a key, use the free keyless endpoint (rate-limited per IP); with a key, the keyed endpoint.
+	const url = apiKey ? "https://api.keenable.ai/v1/search" : "https://api.keenable.ai/v1/search/public";
+	const headers: Record<string, string> = {
+		Accept: "application/json",
+		"Content-Type": "application/json",
+		"X-Keenable-Title": "dreb",
+	};
+	if (apiKey) headers["X-API-Key"] = apiKey;
+	const response = await fetch(url, {
+		method: "POST",
+		headers,
+		body: JSON.stringify({ query, max_results: 10 }),
+		signal: fetchSignal(signal),
+	});
+	if (!response.ok) {
+		throw new Error(`Keenable search failed: HTTP ${response.status}`);
+	}
+	const data = (await response.json()) as {
+		results?: Array<{ title?: string; url?: string; description?: string; snippet?: string }>;
+	};
+	return (data.results || [])
+		.filter((r) => r.url)
+		.slice(0, 10)
+		.map((r) => ({
+			title: r.title || r.url!,
+			url: r.url!,
+			snippet: keenableSnippet(r.description || r.snippet),
+		}));
+}
+
 export interface WebSearchConfig {
-	backend?: "ddg" | "searxng" | "brave";
+	backend?: "ddg" | "searxng" | "brave" | "keenable";
 	searxngUrl?: string;
 	braveApiKey?: string;
+	keenableApiKey?: string;
 	rateLimitMs?: number;
 }
 
@@ -315,11 +359,12 @@ interface DrebConfig {
 		backend?: string;
 		searxng_url?: string;
 		brave_api_key?: string;
+		keenable_api_key?: string;
 		rate_limit_ms?: number;
 	};
 }
 
-const VALID_BACKENDS = ["ddg", "searxng", "brave"] as const;
+const VALID_BACKENDS = ["ddg", "searxng", "brave", "keenable"] as const;
 
 function loadDrebConfig(): DrebConfig {
 	// Config file precedence: project-local > home directory. First valid file wins.
@@ -381,6 +426,7 @@ export function getSearchConfig(): WebSearchConfig {
 		backend,
 		searxngUrl: process.env.DREB_SEARXNG_URL || fileConfig.search?.searxng_url || "http://localhost:8888",
 		braveApiKey: process.env.DREB_BRAVE_API_KEY || fileConfig.search?.brave_api_key,
+		keenableApiKey: process.env.DREB_KEENABLE_API_KEY || fileConfig.search?.keenable_api_key,
 		rateLimitMs,
 	};
 }
@@ -400,6 +446,8 @@ export async function executeSearch(query: string, signal?: AbortSignal): Promis
 			case "brave":
 				if (!config.braveApiKey) throw new Error("DREB_BRAVE_API_KEY not set");
 				return searchBrave(query, config.braveApiKey, signal);
+			case "keenable":
+				return searchKeenable(query, config.keenableApiKey, signal);
 			default:
 				return searchDuckDuckGo(query, signal);
 		}
@@ -450,7 +498,7 @@ export function createWebSearchToolDefinition(
 		name: "web_search",
 		label: "web_search",
 		description:
-			"Search the web. Returns titles, URLs, and snippets. Configure backend via DREB_SEARCH_BACKEND env var (ddg, searxng, brave).",
+			"Search the web. Returns titles, URLs, and snippets. Configure backend via DREB_SEARCH_BACKEND env var (ddg, searxng, brave, keenable).",
 		promptSnippet: "Search the web for information",
 		parameters: webSearchSchema,
 		async execute(_toolCallId, { query }: { query: string }, signal?: AbortSignal, _onUpdate?, _ctx?) {

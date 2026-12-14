@@ -350,3 +350,128 @@ describe("getSearchConfig", () => {
 		);
 	});
 });
+
+describe("keenable backend", () => {
+	let tempDir: string;
+	let originalCwd: string;
+	const envKeys = [
+		"DREB_CODING_AGENT_DIR",
+		"DREB_WEB_SEARCH_RATE_LIMIT_MS",
+		"DREB_SEARCH_BACKEND",
+		"DREB_KEENABLE_API_KEY",
+	] as const;
+	let originalEnv: Record<string, string | undefined>;
+	const originalFetch = globalThis.fetch;
+
+	beforeEach(() => {
+		tempDir = mkdtempSync(join(tmpdir(), "dreb-keenable-"));
+		originalCwd = process.cwd();
+		originalEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+		process.chdir(tempDir);
+		process.env.DREB_CODING_AGENT_DIR = tempDir;
+		process.env.DREB_WEB_SEARCH_RATE_LIMIT_MS = "0";
+		process.env.DREB_SEARCH_BACKEND = "keenable";
+		delete process.env.DREB_KEENABLE_API_KEY;
+	});
+
+	afterEach(() => {
+		process.chdir(originalCwd);
+		for (const k of envKeys) {
+			if (originalEnv[k] !== undefined) {
+				process.env[k] = originalEnv[k];
+			} else {
+				delete process.env[k];
+			}
+		}
+		globalThis.fetch = originalFetch;
+		rmSync(tempDir, { recursive: true, force: true });
+		vi.restoreAllMocks();
+	});
+
+	const okResponse = (results: unknown[]) => ({ ok: true, status: 200, json: async () => ({ results }) });
+
+	it("is accepted as a backend and ddg stays the default", () => {
+		expect(getSearchConfig().backend).toBe("keenable");
+		delete process.env.DREB_SEARCH_BACKEND;
+		expect(getSearchConfig().backend).toBe("ddg");
+	});
+
+	it("reads the backend and API key from the config file", () => {
+		delete process.env.DREB_SEARCH_BACKEND;
+		mkdirSync(join(tempDir, ".dreb"), { recursive: true });
+		writeFileSync(
+			join(tempDir, ".dreb", "config.json"),
+			JSON.stringify({ search: { backend: "keenable", keenable_api_key: "file-key" } }),
+		);
+		const config = getSearchConfig();
+		expect(config.backend).toBe("keenable");
+		expect(config.keenableApiKey).toBe("file-key");
+	});
+
+	it("uses the keyless public endpoint when no key is set", async () => {
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValue(okResponse([{ title: "T", url: "https://example.com", snippet: "S" }]));
+		globalThis.fetch = fetchMock;
+
+		const results = await executeSearch("keyless query");
+
+		expect(results).toEqual([{ title: "T", url: "https://example.com", snippet: "S" }]);
+		const [url, init] = fetchMock.mock.calls[0];
+		expect(url).toBe("https://api.keenable.ai/v1/search/public");
+		expect(init.method).toBe("POST");
+		expect(init.headers["X-API-Key"]).toBeUndefined();
+		expect(init.headers["X-Keenable-Title"]).toBe("dreb");
+		expect(JSON.parse(init.body)).toEqual({ query: "keyless query", max_results: 10 });
+	});
+
+	it("uses the keyed endpoint with X-API-Key when DREB_KEENABLE_API_KEY is set", async () => {
+		process.env.DREB_KEENABLE_API_KEY = "test-key";
+		const fetchMock = vi.fn().mockResolvedValue(okResponse([]));
+		globalThis.fetch = fetchMock;
+
+		await executeSearch("keyed query");
+
+		const [url, init] = fetchMock.mock.calls[0];
+		expect(url).toBe("https://api.keenable.ai/v1/search");
+		expect(init.headers["X-API-Key"]).toBe("test-key");
+	});
+
+	it("flattens multi-line snippets, prefers description, caps length and skips results without a URL", async () => {
+		const long = `line one\n\n## heading\n${"x".repeat(600)}`;
+		globalThis.fetch = vi
+			.fn()
+			.mockResolvedValue(
+				okResponse([
+					{ title: "A", url: "https://a.example", description: "short desc", snippet: "ignored" },
+					{ title: "B", url: "https://b.example", description: "", snippet: long },
+					{ title: "no url" },
+				]),
+			);
+
+		const results = await executeSearch("q");
+
+		expect(results).toHaveLength(2);
+		expect(results[0].snippet).toBe("short desc");
+		expect(results[1].snippet.startsWith("line one ## heading x")).toBe(true);
+		expect(results[1].snippet).not.toContain("\n");
+		expect(results[1].snippet.length).toBe(500);
+		expect(results[1].snippet.endsWith("…")).toBe(true);
+	});
+
+	it("throws on a non-OK response", async () => {
+		globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, status: 429, json: async () => ({}) });
+		await expect(executeSearch("q")).rejects.toThrow("Keenable search failed: HTTP 429");
+	});
+
+	it("propagates invalid JSON errors", async () => {
+		globalThis.fetch = vi.fn().mockResolvedValue({
+			ok: true,
+			status: 200,
+			json: async () => {
+				throw new SyntaxError("Unexpected token < in JSON");
+			},
+		});
+		await expect(executeSearch("q")).rejects.toThrow("Unexpected token");
+	});
+});
