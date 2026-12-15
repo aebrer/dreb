@@ -1,6 +1,6 @@
 {
 	"name": "@dreb/coding-agent",
-	"version": "2.84.2",
+	"version": "2.84.3",
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"type": "module",
 	"drebConfig": {
@@ -112,6 +112,6 @@
 		"directory": "packages/coding-agent"
 	},
 	"engines": {
-		"node": "^26.13.0"
+		"node": "^26.15.0"
 	}
 }

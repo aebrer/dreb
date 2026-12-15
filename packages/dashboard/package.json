@@ -1,6 +1,6 @@
 {
 	"name": "@dreb/dashboard",
-	"version": "2.84.2",
+	"version": "2.84.3",
 	"description": "Web dashboard for dreb — fleet overview, chat parity, subagent observability",
 	"license": "MIT",
 	"type": "module",
@@ -68,7 +68,7 @@
 		"vitest": "^4.1.12"
 	},
 	"engines": {
-		"node": "^26.13.0"
+		"node": "^26.15.0"
 	},
 	"repository": {
 		"type": "git",

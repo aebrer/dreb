@@ -1,6 +1,6 @@
 {
 	"name": "@dreb/semantic-search",
-	"version": "2.84.2",
+	"version": "2.84.3",
 	"description": "Semantic codebase search engine with embedding-based ranking and MCP server",
 	"publishConfig": {
 		"access": "public"
@@ -68,6 +68,6 @@
 		"directory": "packages/semantic-search"
 	},
 	"engines": {
-		"node": "^26.13.0"
+		"node": "^26.15.0"
 	}
 }

@@ -36,21 +36,21 @@
 	"author": "Drew Brereton",
 	"homepage": "https://entropist.ca",
 	"engines": {
-		"node": "^26.13.0"
+		"node": "^26.15.0"
 	},
 	"devEngines": {
 		"runtime": {
 			"name": "node",
-			"version": "^26.13.0",
+			"version": "^26.15.0",
 			"onFail": "error"
 		},
 		"packageManager": {
 			"name": "npm",
-			"version": "^11.20.0",
+			"version": "^11.21.0",
 			"onFail": "error"
 		}
 	},
-	"version": "2.84.2",
+	"version": "2.84.3",
 	"dependencies": {
 		"@dreb/coding-agent": "*",
 		"@mariozechner/jiti": "^2.6.5",

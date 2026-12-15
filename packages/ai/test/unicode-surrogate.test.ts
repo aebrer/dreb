@@ -330,7 +330,7 @@ describe("AI Providers Unicode Surrogate Pair Tests", () => {
 	describe.skipIf(!isLiveApiEnabled() || !process.env.OPENAI_API_KEY)(
 		"OpenAI Responses Provider Unicode Handling",
 		() => {
-			const llm = getModel("openai", "gpt-5-mini");
+			const llm = getModel("openai", "gpt-6-luna");
 
 			it("should handle emoji in tool results", { retry: 3, timeout: 30000 }, async () => {
 				await testEmojiInToolResults(llm);

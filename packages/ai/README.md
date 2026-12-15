@@ -427,7 +427,7 @@ import { getModel, streamSimple, completeSimple } from '@dreb/ai';
 
 // Many models across providers support thinking/reasoning
 const model = getModel('anthropic', 'claude-sonnet-4-20250514');
-// or getModel('openai', 'gpt-5-mini');
+// or getModel('openai', 'gpt-6-luna');
 // or getModel('google', 'gemini-2.5-flash');
 // or getModel('xai', 'grok-code-fast-1');
 // or getModel('groq', 'openai/gpt-oss-20b');
@@ -468,7 +468,7 @@ For fine-grained control, use the provider-specific options:
 import { getModel, complete } from '@dreb/ai';
 
 // OpenAI Reasoning (o1, o3, gpt-5)
-const openaiModel = getModel('openai', 'gpt-5-mini');
+const openaiModel = getModel('openai', 'gpt-6-luna');
 await complete(openaiModel, context, {
   reasoningEffort: 'medium',
   reasoningSummary: 'detailed'  // OpenAI Responses API only
@@ -905,10 +905,10 @@ const claudeResponse = await complete(claude, context, {
 });
 context.messages.push(claudeResponse);
 
-// Switch to GPT-5. Readable Claude reasoning is reformatted for this outbound request.
-const gpt5 = getModel('openai', 'gpt-5-mini');
+// Switch to GPT-6. Readable Claude reasoning is reformatted for this outbound request.
+const gpt6 = getModel('openai', 'gpt-6-luna');
 context.messages.push({ role: 'user', content: 'Is that calculation correct?' });
-const gptResponse = await complete(gpt5, context);
+const gptResponse = await complete(gpt6, context);
 context.messages.push(gptResponse);
 
 // Switching back to Claude can use the original Claude state in context.

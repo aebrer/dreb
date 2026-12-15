@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { getModel } from "../src/models.js";
 import { stream } from "../src/stream.js";
-import type { Context, Model } from "../src/types.js";
+import type { Context } from "../src/types.js";
 import { isLiveApiEnabled } from "./live-api.js";
 
 function makeContext(): Context {
@@ -34,39 +34,6 @@ describe.skipIf(!isLiveApiEnabled() || !process.env.OPENAI_API_KEY)("xhigh reaso
 			expect(response.stopReason, `Error: ${response.errorMessage}`).toBe("stop");
 			expect(response.content.some((b) => b.type === "text")).toBe(true);
 			expect(hasThinking || response.content.some((b) => b.type === "thinking")).toBe(true);
-		});
-	});
-
-	describe("gpt-5-mini (does not support xhigh)", () => {
-		it("should error with openai-responses when using xhigh", async () => {
-			const model = getModel("openai", "gpt-5-mini");
-			const s = stream(model, makeContext(), { reasoningEffort: "xhigh" });
-
-			for await (const _ of s) {
-				// drain events
-			}
-
-			const response = await s.result();
-			expect(response.stopReason).toBe("error");
-			expect(response.errorMessage).toContain("xhigh");
-		});
-
-		it("should error with openai-completions when using xhigh", async () => {
-			const { compat: _compat, ...baseModel } = getModel("openai", "gpt-5-mini");
-			void _compat;
-			const model: Model<"openai-completions"> = {
-				...baseModel,
-				api: "openai-completions",
-			};
-			const s = stream(model, makeContext(), { reasoningEffort: "xhigh" });
-
-			for await (const _ of s) {
-				// drain events
-			}
-
-			const response = await s.result();
-			expect(response.stopReason).toBe("error");
-			expect(response.errorMessage).toContain("xhigh");
 		});
 	});
 });

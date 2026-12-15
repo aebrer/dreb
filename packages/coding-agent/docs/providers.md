@@ -16,7 +16,7 @@ dreb supports subscription-based providers via OAuth and API key providers via e
 
 ## Node Version
 
-dreb runs on **Node.js 26 LTS** (`^26.13.0`), the same runtime CI builds and tests with. Provider streaming (Anthropic and OpenAI SDK SSE parsing, through dreb's global proxy-aware fetch dispatcher) is verified on Node 26.
+dreb runs on **Node.js 26 LTS** (`^26.15.0`), the same runtime CI builds and tests with. Provider streaming (Anthropic and OpenAI SDK SSE parsing, through dreb's global proxy-aware fetch dispatcher) is verified on Node 26.
 
 ## Subscriptions
 

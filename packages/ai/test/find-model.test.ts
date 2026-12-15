@@ -4,7 +4,7 @@ import { findModel, findModelInList, getModel, getModels, isModelAlias } from ".
 describe("isModelAlias", () => {
 	it("treats non-dated IDs as aliases", () => {
 		expect(isModelAlias("claude-sonnet-4-5")).toBe(true);
-		expect(isModelAlias("gpt-5-mini")).toBe(true);
+		expect(isModelAlias("gpt-6-luna")).toBe(true);
 		expect(isModelAlias("gemini-2.5-flash")).toBe(true);
 	});
 

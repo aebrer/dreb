@@ -1,6 +1,6 @@
 {
 	"name": "@dreb/ai",
-	"version": "2.84.2",
+	"version": "2.84.3",
 	"description": "Unified LLM API with automatic model discovery and provider configuration",
 	"type": "module",
 	"main": "./dist/index.js",
@@ -107,7 +107,7 @@
 		"directory": "packages/ai"
 	},
 	"engines": {
-		"node": "^26.13.0"
+		"node": "^26.15.0"
 	},
 	"devDependencies": {
 		"@types/node": "^26.6.6",
