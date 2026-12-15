@@ -48,6 +48,7 @@ interface TestServerOptions {
 	eventHub?: EventHub;
 	imageService?: DashboardImageService;
 	heartbeatIntervalMs?: number;
+	sseDebug?: boolean;
 	fleetSnapshotDebounceMs?: number;
 	memoryHomeDir?: string;
 	resolveSessionDirectory?: (cwd: string) => Promise<string>;
@@ -153,6 +154,7 @@ async function startServer(options: TestServerOptions = {}) {
 		eventHub: options.eventHub,
 		imageService: options.imageService,
 		heartbeatIntervalMs: options.heartbeatIntervalMs,
+		sseDebug: options.sseDebug,
 		memoryHomeDir: options.memoryHomeDir,
 		resolveSessionDirectory: options.resolveSessionDirectory,
 		fileApi: options.fileApi,
@@ -2970,7 +2972,7 @@ describe("dashboard server — SSE", () => {
 		const dir = await createTempProject();
 		const logs: string[] = [];
 		const hub = new EventHub({ bufferBytes: 10_000, replayBytes: 10_000, eventBytes: 500 });
-		const { base, clients } = await startServer({ eventHub: hub, logger: (line) => logs.push(line) });
+		const { base, clients } = await startServer({ eventHub: hub, sseDebug: true, logger: (line) => logs.push(line) });
 		const create = await fetch(`${base}/api/runtimes`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
@@ -3034,6 +3036,73 @@ describe("dashboard server — SSE", () => {
 					seq: 4,
 					type: "four",
 					frameBytes: expectedLiveBytes,
+				}),
+			);
+		} finally {
+			connection.destroy();
+		}
+	});
+
+	it("logs no per-frame sse write diagnostics by default", async () => {
+		const dir = await createTempProject();
+		const logs: string[] = [];
+		const { base, clients } = await startServer({ logger: (line) => logs.push(line) });
+		await fetch(`${base}/api/runtimes`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ cwd: dir }),
+		});
+		const connection = await openRawSse(base);
+		try {
+			clients[0].emit({ type: "one" });
+			await waitUntil(() => connection.body().includes('"type":"one"'));
+			// Frames still arrive with the protocol-identical envelope…
+			expect(parseSseEnvelopes(connection.body()).map((envelope) => envelope.event)).toContainEqual({ type: "one" });
+			const diagnostics = logs
+				.filter((line) => line.startsWith("sse "))
+				.map((line) => JSON.parse(line.slice(4)) as Record<string, unknown>);
+			// …while the shipped default emits no per-frame write lines.
+			expect(diagnostics.some((diagnostic) => diagnostic.kind === "write")).toBe(false);
+			expect(diagnostics).toContainEqual(expect.objectContaining({ kind: "connect" }));
+		} finally {
+			connection.destroy();
+			await connection.closed;
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+		const diagnostics = logs
+			.filter((line) => line.startsWith("sse "))
+			.map((line) => JSON.parse(line.slice(4)) as Record<string, unknown>);
+		expect(diagnostics.some((diagnostic) => diagnostic.kind === "write")).toBe(false);
+		// Low-frequency kinds (here: close) stay logged with frame logging off.
+		expect(diagnostics).toContainEqual(expect.objectContaining({ kind: "close" }));
+	});
+
+	it("logs per-frame sse write diagnostics with seq, type, and frameBytes when sseDebug is enabled", async () => {
+		const dir = await createTempProject();
+		const logs: string[] = [];
+		const { base, clients } = await startServer({ sseDebug: true, logger: (line) => logs.push(line) });
+		const create = await fetch(`${base}/api/runtimes`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ cwd: dir }),
+		});
+		const { key } = (await create.json()) as { key: string };
+		const connection = await openRawSse(base);
+		try {
+			clients[0].emit({ type: "one" });
+			await waitUntil(() => connection.body().includes('"type":"one"'));
+			const envelope = parseSseEnvelopes(connection.body()).find((candidate) => candidate.event.type === "one");
+			if (!envelope) throw new Error("expected a live frame envelope for type one");
+			const diagnostics = logs
+				.filter((line) => line.startsWith("sse "))
+				.map((line) => JSON.parse(line.slice(4)) as Record<string, unknown>);
+			expect(diagnostics).toContainEqual(
+				expect.objectContaining({
+					kind: "write",
+					writeKind: "live",
+					seq: envelope.seq,
+					type: "one",
+					frameBytes: Buffer.byteLength(formatSseFrame({ seq: envelope.seq, key, event: { type: "one" } })),
 				}),
 			);
 		} finally {

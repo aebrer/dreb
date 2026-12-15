@@ -466,7 +466,11 @@ recovery. A 401/403 becomes **auth failed**, while timeouts and other failures
 recover normally.
 Optional correlated diagnostics are dashboard-authenticated, metadata-only,
 4 KiB-capped, and rate-limited (one summary per connection every 30 seconds);
-they never include prompts, cookies, SSE payloads, or tool data.
+they never include prompts, cookies, SSE payloads, or tool data. Server-side
+SSE logging is low-frequency by default (`connect`, `write_closed`,
+`backpressure`, `replay`, `resync`, `close`); the per-frame `write` line is
+opt-in with `--sse-debug` because its volume is frames-per-second times
+connected clients.
 
 See the full [dashboard recovery contract](../coding-agent/docs/dashboard.md#live-connection-and-recovery) and [RPC snapshot ordering](../coding-agent/docs/rpc.md#get_dashboard_snapshot).
 

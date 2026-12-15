@@ -68,10 +68,11 @@ interface CliArgs {
 	https: boolean;
 	cert?: string;
 	key?: string;
+	sseDebug: boolean;
 }
 
 export function parseArgs(argv: string[]): CliArgs {
-	const args: CliArgs = { port: DEFAULT_PORT, remote: false, allow: [], help: false, https: false };
+	const args: CliArgs = { port: DEFAULT_PORT, remote: false, allow: [], help: false, https: false, sseDebug: false };
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
 		if (arg === "--port") {
@@ -99,6 +100,8 @@ export function parseArgs(argv: string[]): CliArgs {
 			args.key = value;
 		} else if (arg === "--help" || arg === "-h") {
 			args.help = true;
+		} else if (arg === "--sse-debug") {
+			args.sseDebug = true;
 		} else {
 			throw new Error(`Unknown argument: ${arg}`);
 		}
@@ -275,6 +278,9 @@ Options:
                       working — use the tailnet hostname (https://...) there.
   --cert <path>       PEM certificate file (required with --https)
   --key <path>        PEM private key file (required with --https)
+  --sse-debug         Log one 'sse' write line per frame (default off — the
+                      per-frame volume buries the host log; other SSE
+                      diagnostics like connect/close/backpressure always log)
   --help              Show this help
 `;
 
@@ -348,6 +354,7 @@ async function main(): Promise<void> {
 		auth,
 		pool,
 		imageService,
+		sseDebug: args.sseDebug,
 		automationHistoryFile: join(agentDir, "automation", "history.json"),
 		automationSessionDir: join(agentDir, "automation", "sessions"),
 		staticDir: existsSync(staticDir) ? staticDir : undefined,

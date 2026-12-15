@@ -86,6 +86,13 @@ export interface DashboardServerOptions {
 	imageService?: DashboardImageService;
 	/** Named heartbeat interval; defaults to 25 seconds. */
 	heartbeatIntervalMs?: number;
+	/**
+	 * Log one `sse` `kind:"write"` diagnostic line per frame write (default off —
+	 * the volume is frames/sec × connected clients and buries the host log).
+	 * All other `sse` kinds (connect, write_closed, backpressure, close, replay,
+	 * resync) and every other dashboard log path are unaffected.
+	 */
+	sseDebug?: boolean;
 	/** Test-only override for the global dreb memory home directory. */
 	memoryHomeDir?: string;
 	/**
@@ -494,8 +501,12 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 	// -- events (SSE) ----------------------------------------------------------
 	app.get("/api/events", (req: AuthedRequest, res) => {
 		const connectionId = req.sseConnectionId ?? randomUUID();
-		const diagnostic = (kind: string, metadata: object = {}) =>
+		const diagnostic = (kind: string, metadata: object = {}) => {
+			// Per-frame write lines are opt-in (`--sse-debug`): volume is frames/sec ×
+			// clients. Every other kind stays; guardedWrite's control flow is untouched.
+			if (kind === "write" && !options.sseDebug) return;
 			log(`sse ${JSON.stringify({ connectionId, kind, ...metadata })}`);
+		};
 		res.writeHead(200, {
 			"content-type": "text/event-stream",
 			"cache-control": "no-cache",
