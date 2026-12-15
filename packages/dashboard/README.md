@@ -566,6 +566,7 @@ headless keep-alive — avoids it. Full explanation and workarounds:
 | `--https` | Terminate TLS on the dashboard itself (native TLS, no reverse proxy, no auth-model change). Requires `--cert` and `--key`. Mainly for `--remote` (loopback is already a secure context); use `tailscale cert` files for a tailnet hostname so mobile PWAs + notifications work. Note: with `--https` the server speaks TLS only, so the host's plain-HTTP local tab (`http://127.0.0.1`) stops working — use the tailnet hostname (`https://…`) there. |
 | `--cert <path>` | PEM certificate file (required with `--https`; hot-reloaded on file change) |
 | `--key <path>` | PEM private key file (required with `--https`; hot-reloaded on file change) |
+| `--sse-debug` | Log one `sse` `write` line per frame (default off — the per-frame volume is frames-per-second times connected clients; low-frequency kinds `connect`, `write_closed`, `backpressure`, `replay`, `resync`, `close` always log) |
 
 ## PWA + mobile notifications
 
