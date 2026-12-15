@@ -26,7 +26,7 @@ Use dreb if you want a coding agent that can run against direct APIs, coding sub
 
 ## Quick Start
 
-> **Node.js 26 LTS is required** (`^26.13.0`). Source builds enforce it: npm refuses to install or run scripts on any other Node or npm major (`EBADDEVENGINES`). With [nvm](https://github.com/nvm-sh/nvm), run `nvm install` in the cloned repo to get the exact version the project builds and tests with (`.nvmrc`).
+> **Node.js 26 LTS is required** (`^26.15.0`). Source builds enforce it: npm refuses to install or run scripts on any other Node or npm major (`EBADDEVENGINES`). With [nvm](https://github.com/nvm-sh/nvm), run `nvm install` in the cloned repo to get the exact version the project builds and tests with (`.nvmrc`).
 
 ### Building from source (recommended)
 

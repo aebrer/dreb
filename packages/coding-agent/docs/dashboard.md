@@ -1293,7 +1293,7 @@ realpath "$(command -v dreb-dashboard)"   # → /opt/homebrew/lib/node_modules/@
 Replace `/ABSOLUTE/PATH/TO/node` and `/ABSOLUTE/PATH/TO/@dreb/dashboard/dist/index.js`
 with the actual output. Also replace `/Users/YOU/` in the log paths with your
 home directory. If `node` comes from a version manager such as nvm, its path
-contains the Node version (e.g. `~/.nvm/versions/node/v26.13.0/bin/node`);
+contains the Node version (e.g. `~/.nvm/versions/node/v26.15.0/bin/node`);
 update the plist whenever you switch Node versions. dreb requires Node 26 LTS.
 
 #### load / unload / status

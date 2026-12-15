@@ -68,6 +68,6 @@
 		"directory": "packages/semantic-search"
 	},
 	"engines": {
-		"node": "^26.13.0"
+		"node": "^26.15.0"
 	}
 }
