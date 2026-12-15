@@ -19,7 +19,7 @@ describe.skipIf(!isLiveApiEnabled() || !process.env.OPENAI_API_KEY || !process.e
 	"OpenAI Responses reasoning replay e2e",
 	() => {
 		it("skips reasoning-only history after an aborted turn", { retry: 2 }, async () => {
-			const model = getModel("openai", "gpt-5-mini");
+			const model = getModel("openai", "gpt-6-luna");
 
 			const apiKey = getEnvApiKey("openai");
 			if (!apiKey) {
@@ -84,14 +84,14 @@ describe.skipIf(!isLiveApiEnabled() || !process.env.OPENAI_API_KEY || !process.e
 
 		it("handles same-provider different-model handoff with tool calls", { retry: 2 }, async () => {
 			// This tests the scenario where:
-			// 1. Model A (gpt-5-mini) generates reasoning + function_call
+			// 1. Model A (gpt-6-luna) generates reasoning + function_call
 			// 2. User switches to Model B (gpt-5.3-codex) - same provider, different model
 			// 3. transform-messages: isSameModel=false, thinking converted to text
 			// 4. But tool call ID still has OpenAI pairing history (fc_xxx paired with rs_xxx)
 			// 5. Without fix: OpenAI returns 400 "function_call without required reasoning item"
 			// 6. With fix: tool calls/results converted to text, conversation continues
 
-			const modelA = getModel("openai", "gpt-5-mini");
+			const modelA = getModel("openai", "gpt-6-luna");
 			const modelB = getModel("openai", "gpt-5.3-codex");
 
 			const apiKey = getEnvApiKey("openai");

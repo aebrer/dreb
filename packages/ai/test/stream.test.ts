@@ -469,8 +469,8 @@ describe("Generate E2E Tests", () => {
 		},
 	);
 
-	describe.skipIf(!isLiveApiEnabled() || !process.env.OPENAI_API_KEY)("OpenAI Responses Provider (gpt-5-mini)", () => {
-		const llm = getModel("openai", "gpt-5-mini");
+	describe.skipIf(!isLiveApiEnabled() || !process.env.OPENAI_API_KEY)("OpenAI Responses Provider (gpt-6-luna)", () => {
+		const llm = getModel("openai", "gpt-6-luna");
 
 		it("should complete basic text generation", { retry: 3 }, async () => {
 			await basicTextGeneration(llm);
