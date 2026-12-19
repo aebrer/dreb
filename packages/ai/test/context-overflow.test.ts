@@ -21,6 +21,7 @@ import { isContextOverflow } from "../src/utils/overflow.js";
 import { hasAzureOpenAICredentials } from "./azure-utils.js";
 import { hasBedrockCredentials } from "./bedrock-utils.js";
 import { getCopilotTestModel } from "./fixtures/copilot-models.js";
+import { getGroqTestModel } from "./fixtures/groq-models.js";
 import { getMistralTestModel } from "./fixtures/mistral-models.js";
 import { ZAI_GLM_47_FLASH } from "./fixtures/zai-models.js";
 import { isExpensiveLiveApiEnabled } from "./live-api.js";
@@ -346,8 +347,8 @@ describe("Context overflow error handling", () => {
 	// =============================================================================
 
 	describe.skipIf(!isExpensiveLiveApiEnabled() || !process.env.GROQ_API_KEY)("Groq", () => {
-		it("llama-3.3-70b-versatile - should detect overflow via isContextOverflow", async () => {
-			const model = getModel("groq", "llama-3.3-70b-versatile");
+		it("should detect overflow via isContextOverflow", async () => {
+			const model = getGroqTestModel();
 			const result = await testContextOverflow(model, process.env.GROQ_API_KEY!);
 			logResult(result);
 
