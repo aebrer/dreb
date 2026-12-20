@@ -162,8 +162,6 @@ Read ALL PR comments, find review/assessment comments, present the merge blocker
 - **Moderate fixes** (logic changes, refactors): ~6 per batch
 - **Complex fixes** (architecture, new features): ~3 per batch
 
-If more than batch size, fix first batch and tell user to re-run.
-
 ### Step 6f: Implement fixes
 
 For each authorized finding, the parent must verify the assessment against the current code, decide the exact fix, identify affected files and patterns, and define the regression tests and validation before editing or delegating.

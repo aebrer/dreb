@@ -3707,9 +3707,15 @@ export class InteractiveMode {
 		this.editor.addToHistory?.(text);
 		this.editor.setText("");
 		if (this.session.isAutoCompactionInProgress) {
-			// Reserve the input in the session immediately. The interactive queue must not
-			// submit an earlier message later than a direct/RPC message submitted after it.
-			const delivery = mode === "followUp" ? this.session.followUp(text) : this.session.steer(text);
+			// Reserve the input in the session immediately. Ordinary Enter input is a
+			// prompt request, not an explicit RPC steer: the first released input must
+			// be able to start a turn after compaction, while later input can steer or
+			// follow up behind that run. Explicit session.steer()/followUp() callers
+			// retain their queue-only behavior when no later raw prompt needs a turn.
+			const delivery =
+				mode === "followUp"
+					? this.session.prompt(text, { streamingBehavior: "followUp" })
+					: this.session.prompt(text);
 			void delivery.catch((error) => {
 				this.showError(`Failed to send queued message: ${error instanceof Error ? error.message : String(error)}`);
 				this.updatePendingMessagesDisplay();
@@ -3808,13 +3814,44 @@ export class InteractiveMode {
 				nextIndex = index + 1;
 			}
 
-			// The first prompt owns the turn. Later messages are handed to the session's
-			// ordered queue; never put the whole original batch back after a partial send.
+			// The first prompt owns the turn. Wait for its actual handoff (or
+			// settlement) before sending later messages, so a pre-dispatch failure
+			// can restore the unsent batch without duplicating a started run.
 			const firstPrompt = queuedMessages[firstPromptIndex];
-			const promptPromise = this.session.prompt(firstPrompt.text);
+			let notifyAgentStarted: (() => void) | undefined;
+			const agentStarted = new Promise<void>((resolve) => {
+				notifyAgentStarted = resolve;
+			});
+			const unsubscribeFromAgent = this.agent?.subscribe((event) => {
+				if (event.type === "agent_start") notifyAgentStarted?.();
+			});
+			const promptOutcome = this.session.prompt(firstPrompt.text).then(
+				() => ({ status: "fulfilled" as const }),
+				(error: unknown) => ({ status: "rejected" as const, error }),
+			);
+			let handoff: "started" | "settled";
+			try {
+				handoff = await Promise.race([
+					agentStarted.then(() => "started" as const),
+					promptOutcome.then(() => "settled" as const),
+				]);
+			} finally {
+				unsubscribeFromAgent?.();
+			}
+			if (handoff === "settled") {
+				const outcome = await promptOutcome;
+				if (outcome.status === "rejected") {
+					restoreUndispatched(firstPromptIndex, outcome.error);
+					return;
+				}
+			}
 			nextIndex = firstPromptIndex + 1;
-			void promptPromise.catch((error) => {
-				this.showError(`Failed to send queued message: ${error instanceof Error ? error.message : String(error)}`);
+			void promptOutcome.then((outcome) => {
+				if (outcome.status === "rejected") {
+					this.showError(
+						`Failed to send queued message: ${outcome.error instanceof Error ? outcome.error.message : String(outcome.error)}`,
+					);
+				}
 			});
 
 			for (let index = firstPromptIndex + 1; index < queuedMessages.length; index++) {

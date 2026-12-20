@@ -39,9 +39,64 @@ describe("interactive compaction input handoff", () => {
 
 		mode.queueCompactionMessage("interactive message", "steer");
 
-		expect(mode.session.steer).toHaveBeenCalledWith("interactive message");
-		expect(mode.session.prompt).not.toHaveBeenCalled();
+		expect(mode.session.prompt).toHaveBeenCalledWith("interactive message");
+		expect(mode.session.steer).not.toHaveBeenCalled();
 		expect(mode.compactionQueuedMessages).toEqual([]);
+	});
+
+	it("reserves follow-up input with its delivery option", () => {
+		const { mode } = makeMode();
+		mode.session.isAutoCompactionInProgress = true;
+
+		mode.queueCompactionMessage("interactive follow-up", "followUp");
+
+		expect(mode.session.prompt).toHaveBeenCalledWith("interactive follow-up", {
+			streamingBehavior: "followUp",
+		});
+		expect(mode.session.followUp).not.toHaveBeenCalled();
+		expect(mode.compactionQueuedMessages).toEqual([]);
+	});
+
+	it("restores the first prompt and later messages after a pre-handoff failure", async () => {
+		const { mode, editor } = makeMode();
+		mode.session.prompt.mockRejectedValueOnce(new Error("credentials failed"));
+		mode.compactionQueuedMessages = [
+			{ text: "first prompt", mode: "steer" },
+			{ text: "later message", mode: "steer" },
+		];
+
+		await mode.flushCompactionQueue();
+
+		expect(mode.session.prompt).toHaveBeenCalledTimes(1);
+		expect(mode.session.steer).not.toHaveBeenCalled();
+		expect(editor.text).toBe("first prompt\n\nlater message");
+		expect(mode.showError).toHaveBeenCalledWith(expect.stringContaining("credentials failed"));
+	});
+
+	it("does not restore a prompt after agent handoff fails", async () => {
+		const { mode, editor } = makeMode();
+		let agentListener: ((event: { type: string }) => void) | undefined;
+		mode.session.agent = {
+			subscribe: vi.fn((listener: (event: { type: string }) => void) => {
+				agentListener = listener;
+				return vi.fn();
+			}),
+		};
+		mode.session.prompt.mockImplementation(() => {
+			agentListener?.({ type: "agent_start" });
+			return Promise.reject(new Error("run failed"));
+		});
+		mode.compactionQueuedMessages = [
+			{ text: "first prompt", mode: "steer" },
+			{ text: "later message", mode: "steer" },
+		];
+
+		await mode.flushCompactionQueue();
+		await Promise.resolve();
+
+		expect(editor.text).toBe("");
+		expect(mode.session.steer).toHaveBeenCalledWith("later message");
+		expect(mode.showError).toHaveBeenCalledWith(expect.stringContaining("run failed"));
 	});
 
 	it("restores only undispatched messages after a partial flush failure", async () => {
