@@ -349,6 +349,7 @@ interface AutomaticContinuationHandoff {
 	started: boolean;
 	cancelled: boolean;
 	compaction: boolean;
+	timer?: ReturnType<typeof setTimeout>;
 }
 
 /** Result from cycleModel() */
@@ -1610,6 +1611,7 @@ export class AgentSession {
 			}
 			runContinuation();
 		}, 100);
+		handoff.timer = timer;
 		this._automaticContinuationTimers.add(timer);
 		this._automaticContinuationHandoffs.add(handoff);
 	}
@@ -2525,6 +2527,9 @@ export class AgentSession {
 		const run = (async () => {
 			if (waitForPrevious) {
 				await previousPreparation;
+				// A stale drain waiter must not activate and invalidate the current
+				// drain's waiter after the shared previous preparation resumes.
+				if (drainGeneration !== undefined && drainGeneration !== this._compactionInputDrainGeneration) return;
 				// The older operation may have dispatched or settled while we waited.
 				if (entry.state === "cancelled" || entry.state === "settled") return;
 				if (entry.dispatched || entry.dispatchStarted) return;
@@ -2724,18 +2729,16 @@ export class AgentSession {
 			if (includePreparing || (entry.superseded && !entry.dispatchStarted && !entry.dispatched)) entries.add(entry);
 		}
 		for (const entry of entries) {
+			if (lifecycle && (entry.dispatchStarted || entry.dispatched)) {
+				// Already-dispatched work keeps its normal operation/agent-run settlement
+				// path. Cancelling compaction must not resolve its caller before that run ends.
+				continue;
+			}
 			entry.resolvePreparation();
 			entry.superseded = true;
 			entry.state = "cancelled";
-			if (lifecycle && (entry.dispatchStarted || entry.dispatched)) {
-				// Abort/compaction cancellation settles work already handed to the agent;
-				// newly submitted, undispatched held input receives the visible rejection.
-				entry.resolveDispatch();
-				entry.resolveDone();
-			} else {
-				if (!entry.dispatched) entry.rejectDispatch(reason);
-				entry.rejectDone(reason);
-			}
+			if (!entry.dispatched) entry.rejectDispatch(reason);
+			entry.rejectDone(reason);
 			if (this._compactionInputEntries.get(entry.id) === entry) this._compactionInputEntries.delete(entry.id);
 		}
 	}
@@ -2883,18 +2886,14 @@ export class AgentSession {
 			}
 			if (operation && onDispatch) operation.entry.dispatchStarted = true;
 			if (streamingBehavior === "followUp") {
-				await this._queueFollowUp(expandedText, currentImages);
+				this._queueFollowUp(expandedText, currentImages);
 			} else {
-				await this._queueSteer(expandedText, currentImages);
+				this._queueSteer(expandedText, currentImages);
 			}
-			if (
-				queueOnly &&
-				!this.isStreaming &&
-				this._compactionInputDraining &&
-				this._automaticContinuationHandoffs.size === 0
-			) {
-				// Start immediately so later input steers behind this run instead of being
-				// queued into a different agent queue ahead of it.
+			if (queueOnly && !this.isStreaming && this._compactionInputDraining) {
+				// Take ownership of the first idle handoff before yielding so later input
+				// queues behind this run and clear/abort microtasks cannot split the handoff.
+				this._cancelCompactionContinuationHandoffs();
 				this._continueAfterCompactionInput();
 			}
 			onDispatch?.(false);
@@ -3161,7 +3160,7 @@ export class AgentSession {
 			await entry.dispatch;
 			return;
 		}
-		await this._queueSteer(expandedText, images);
+		this._queueSteer(expandedText, images);
 	}
 
 	/**
@@ -3198,13 +3197,13 @@ export class AgentSession {
 			await entry.dispatch;
 			return;
 		}
-		await this._queueFollowUp(expandedText, images);
+		this._queueFollowUp(expandedText, images);
 	}
 
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
+	private _queueSteer(text: string, images?: ImageContent[]): void {
 		this._steeringMessages.push({ text, images: images ? [...images] : undefined });
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
@@ -3220,7 +3219,7 @@ export class AgentSession {
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
-	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
+	private _queueFollowUp(text: string, images?: ImageContent[]): void {
 		this._followUpMessages.push({ text, images: images ? [...images] : undefined });
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
@@ -3402,13 +3401,20 @@ export class AgentSession {
 		];
 		const steering = steeringMessages.map((message) => message.text);
 		const followUp = followUpMessages.map((message) => message.text);
+		const clearedMessages =
+			held.length > 0 ||
+			this._steeringMessages.length > 0 ||
+			this._followUpMessages.length > 0 ||
+			this.agent.hasQueuedMessages();
 		this._steeringMessages = [];
 		this._followUpMessages = [];
 		this.agent.clearAllQueues();
-		const hadPendingContinuation =
-			this._automaticContinuationTimers.size > 0 || this._hasPendingAutomaticContinuation();
-		this._cancelAutomaticContinuations();
-		if (hadPendingContinuation && !this.isStreaming) this._resolveRecovery();
+		if (clearedMessages) {
+			const hadPendingContinuation =
+				this._automaticContinuationTimers.size > 0 || this._hasPendingAutomaticContinuation();
+			this._cancelAutomaticContinuations();
+			if (hadPendingContinuation && !this.isStreaming) this._resolveRecovery();
+		}
 		return { steering, followUp, steeringMessages, followUpMessages };
 	}
 
@@ -3949,6 +3955,19 @@ export class AgentSession {
 		return false;
 	}
 
+	/** Cancel only the delayed compaction handoff superseded by an immediate input drain. */
+	private _cancelCompactionContinuationHandoffs(): void {
+		for (const handoff of [...this._automaticContinuationHandoffs]) {
+			if (!handoff.compaction || handoff.started) continue;
+			handoff.cancelled = true;
+			if (handoff.timer) {
+				clearTimeout(handoff.timer);
+				this._automaticContinuationTimers.delete(handoff.timer);
+			}
+			this._automaticContinuationHandoffs.delete(handoff);
+		}
+	}
+
 	private _cancelAutomaticContinuations(): void {
 		for (const timer of this._automaticContinuationTimers) clearTimeout(timer);
 		this._automaticContinuationTimers.clear();
@@ -4001,9 +4020,10 @@ export class AgentSession {
 				this._compactionInputDrainPromise = undefined;
 				this._rejectCompactionInputs(new Error(reason), true, true);
 				this._cancelAutomaticContinuations();
-				// Cancelling the only scheduled continuation must release recovery
-				// waiters instead of leaving their prompts pending forever.
-				this._resolveRecovery();
+				// With no active run there is no later agent_end to settle recovery.
+				// Otherwise the active run owns that boundary, even when its continuation
+				// timer is cancelled.
+				if (!this.isStreaming) this._resolveRecovery();
 			} finally {
 				this._compactionLifecycleCancellationInProgress = false;
 			}

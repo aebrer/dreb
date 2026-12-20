@@ -357,6 +357,42 @@ describe("Agent", () => {
 		expect(agent.state.messages[agent.state.messages.length - 1].role).toBe("assistant");
 	});
 
+	it("continue() should process queued follow-up messages from a user tail", async () => {
+		const requestTexts: string[][] = [];
+		const agent = new Agent({
+			streamFn: (_model, context) => {
+				requestTexts.push(
+					context.messages.map((message) => {
+						if (typeof message.content === "string") return message.content;
+						return message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+					}),
+				);
+				const stream = new MockAssistantStream();
+				queueMicrotask(() => {
+					stream.push({ type: "done", reason: "stop", message: createAssistantMessage("Processed") });
+				});
+				return stream;
+			},
+		});
+
+		agent.replaceMessages([
+			{
+				role: "user",
+				content: [{ type: "text", text: "Initial" }],
+				timestamp: Date.now() - 10,
+			},
+		]);
+		agent.followUp({
+			role: "user",
+			content: [{ type: "text", text: "Queued follow-up" }],
+			timestamp: Date.now(),
+		});
+
+		await expect(agent.continue()).resolves.toBeUndefined();
+		expect(requestTexts).toHaveLength(1);
+		expect(requestTexts[0]).toContain("Queued follow-up");
+	});
+
 	it("continue() should keep one-at-a-time steering semantics from assistant tail", async () => {
 		let responseCount = 0;
 		const agent = new Agent({

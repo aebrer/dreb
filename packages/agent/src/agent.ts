@@ -516,19 +516,23 @@ export class Agent {
 		if (messages.length === 0) {
 			throw new Error("No messages to continue from");
 		}
+
+		// Queued input owns the next request regardless of the current tail role.
+		// Otherwise a user tail can continue the old context and let a later steering
+		// message overtake an earlier queued follow-up.
+		const queuedSteering = this.dequeueSteeringMessages();
+		if (queuedSteering.length > 0) {
+			await this._runLoop(queuedSteering, { skipInitialSteeringPoll: true });
+			return;
+		}
+
+		const queuedFollowUp = this.dequeueFollowUpMessages();
+		if (queuedFollowUp.length > 0) {
+			await this._runLoop(queuedFollowUp);
+			return;
+		}
+
 		if (messages[messages.length - 1].role === "assistant") {
-			const queuedSteering = this.dequeueSteeringMessages();
-			if (queuedSteering.length > 0) {
-				await this._runLoop(queuedSteering, { skipInitialSteeringPoll: true });
-				return;
-			}
-
-			const queuedFollowUp = this.dequeueFollowUpMessages();
-			if (queuedFollowUp.length > 0) {
-				await this._runLoop(queuedFollowUp);
-				return;
-			}
-
 			throw new Error("Cannot continue from message role: assistant");
 		}
 

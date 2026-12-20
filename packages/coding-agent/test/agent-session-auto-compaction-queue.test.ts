@@ -1300,6 +1300,68 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(continueSpy).not.toHaveBeenCalled();
 	});
 
+	it("does not start a continuation after a clear during queue handoff", async () => {
+		seedConversation(createAssistant("error", "prompt is too long"));
+		compactGate.hold();
+		const events: string[] = [];
+		const continueSpy = vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+			events.push("continue");
+		});
+		const originalClear = session.clearQueue.bind(session);
+		vi.spyOn(session, "clearQueue").mockImplementation(() => {
+			events.push("clear");
+			return originalClear();
+		});
+		const warningSpy = vi.spyOn(session, "warnInSession").mockImplementation(() => {});
+		session.subscribe((event) => {
+			if (event.type === "auto_compaction_end" && event.result) {
+				queueMicrotask(() => session.clearQueue());
+			}
+		});
+
+		const compacting = runAutoCompactionForTest("overflow", true);
+		await vi.advanceTimersByTimeAsync(0);
+		const heldSteer = session.steer("clear me");
+		compactGate.release();
+		await compacting;
+		await heldSteer;
+		await vi.advanceTimersByTimeAsync(100);
+		await Promise.resolve();
+
+		expect(events).toEqual(["continue", "clear"]);
+		expect(continueSpy).toHaveBeenCalledTimes(1);
+		expect(warningSpy).not.toHaveBeenCalled();
+	});
+
+	it("keeps overflow recovery when an empty queue is cleared", async () => {
+		seedConversation(createAssistant("error", "prompt is too long"));
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		await runAutoCompactionForTest("overflow", true);
+		const internals = session as unknown as {
+			_recoveryPromise: Promise<void>;
+			_recoveryResolve: () => void;
+			_resolveRecovery: () => void;
+		};
+		const recovery = Promise.withResolvers<void>();
+		internals._recoveryPromise = recovery.promise;
+		internals._recoveryResolve = recovery.resolve;
+		let recoverySettled = false;
+		void recovery.promise.then(() => {
+			recoverySettled = true;
+		});
+
+		const cleared = session.clearQueue();
+		expect(cleared.steering).toEqual([]);
+		expect(cleared.followUp).toEqual([]);
+		await vi.advanceTimersByTimeAsync(100);
+		await Promise.resolve();
+
+		expect(continueSpy).toHaveBeenCalledTimes(1);
+		expect(recoverySettled).toBe(false);
+		internals._resolveRecovery();
+		await recovery.promise;
+	});
+
 	it("waits for a released run's agent_end before settling the original recovery", async () => {
 		compactGate.hold();
 		let callCount = 0;
@@ -1361,6 +1423,74 @@ describe("AgentSession auto-compaction queue resume", () => {
 			role: "assistant",
 			stopReason: "stop",
 		});
+	});
+
+	it("keeps recovery and held callers pending when abort follows replacement run start", async () => {
+		compactGate.hold();
+		let callCount = 0;
+		let secondStarted = false;
+		let markSecondStarted!: () => void;
+		let finishSecondRun!: () => void;
+		const started = new Promise<void>((resolve) => {
+			markSecondStarted = resolve;
+		});
+		const finished = new Promise<void>((resolve) => {
+			finishSecondRun = resolve;
+		});
+		session.agent.streamFn = () => {
+			callCount += 1;
+			const stream = new MockAssistantStream();
+			if (callCount === 1) {
+				queueMicrotask(() => {
+					const message = createAssistant("error", "413 Payload Too Large");
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "error", reason: "error", error: message });
+				});
+			} else {
+				const message = createAssistant("stop");
+				message.content = [{ type: "text", text: "held answer" }];
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: message });
+					secondStarted = true;
+					markSecondStarted();
+				});
+				void finished.then(() => {
+					stream.push({ type: "done", reason: "stop", message });
+				});
+			}
+			return stream;
+		};
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		let originalSettled = false;
+		const prompted = session.prompt("original prompt").then(() => {
+			originalSettled = true;
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(compactGate.inFlight).toBe(1);
+
+		let heldSettled = false;
+		const heldPrompt = session.prompt("held message").then(() => {
+			heldSettled = true;
+		});
+		compactGate.release();
+		for (let i = 0; i < 10 && !secondStarted; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+		await started;
+		expect(session.agent.state.isStreaming).toBe(true);
+
+		session.abortCompaction();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(originalSettled).toBe(false);
+		expect(heldSettled).toBe(false);
+		await vi.advanceTimersByTimeAsync(100);
+		expect(continueSpy).not.toHaveBeenCalled();
+
+		finishSecondRun();
+		await Promise.all([heldPrompt, prompted]);
+		expect(originalSettled).toBe(true);
+		expect(heldSettled).toBe(true);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 	});
 
 	it("does not schedule continuation when an end listener cancels compaction", async () => {
@@ -2603,6 +2733,49 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(warningSpy).not.toHaveBeenCalled();
 	});
 
+	it("delivers held queue-only input when abort follows its handoff", async () => {
+		seedConversation(createAssistant("error", "prompt is too long"));
+		compactGate.hold();
+		let finishRun!: () => void;
+		const runGate = new Promise<void>((resolve) => {
+			finishRun = resolve;
+		});
+		const requestContexts: string[][] = [];
+		session.agent.streamFn = (_requestModel, context) => {
+			requestContexts.push(context.messages.map((message) => noticeText(message)));
+			const stream = new MockAssistantStream();
+			const message = createAssistant("stop");
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial: message });
+			});
+			void runGate.then(() => {
+				stream.push({ type: "done", reason: "stop", message });
+			});
+			return stream;
+		};
+		const continueSpy = vi.spyOn(session.agent, "continue");
+		const compacting = runAutoCompactionForTest("overflow", true);
+		await vi.advanceTimersByTimeAsync(0);
+		const heldSteer = session.steer("held steer");
+		compactGate.release();
+		await compacting;
+		await heldSteer;
+		for (let i = 0; i < 20 && !session.agent.state.isStreaming; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+		expect(session.agent.state.isStreaming).toBe(true);
+
+		session.abortCompaction();
+		finishRun();
+		await session.agent.waitForIdle();
+		await vi.advanceTimersByTimeAsync(100);
+		await session.agent.waitForIdle();
+
+		expect(continueSpy).toHaveBeenCalledTimes(1);
+		expect(requestContexts.flat().filter((text) => text === "held steer")).toHaveLength(1);
+		expect(session.agent.state.messages.filter((message) => noticeText(message) === "held steer")).toHaveLength(1);
+	});
+
 	it("delivers held queue-only input through continuation without a later prompt", async () => {
 		seedConversation(createAssistant("stop"));
 		compactGate.hold();
@@ -2702,6 +2875,51 @@ describe("AgentSession auto-compaction queue resume", () => {
 		await vi.advanceTimersByTimeAsync(100);
 	});
 
+	it("settles the current drain when successive compactions wait on one input hook", async () => {
+		seedConversation(createAssistant("stop"));
+		let releaseInput!: () => void;
+		const input = new Promise<void>((resolve) => {
+			releaseInput = resolve;
+		});
+		const extensionRunner = {
+			hasHandlers: vi.fn((event: string) => event === "input"),
+			emitInput: vi.fn(() => input.then(() => ({ action: "continue" as const }))),
+			emit: vi.fn().mockResolvedValue({}),
+			emitBeforeAgentStart: vi.fn().mockResolvedValue({}),
+			getCommand: vi.fn(),
+			createCommandContext: vi.fn(),
+			emitError: vi.fn(),
+		};
+		(session as unknown as { _extensionRunner: typeof extensionRunner })._extensionRunner = extensionRunner;
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+
+		const original = session.prompt("held across compactions");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(extensionRunner.emitInput).toHaveBeenCalledTimes(1);
+
+		compactGate.hold();
+		const firstCompaction = runAutoCompactionForTest("threshold", false);
+		await vi.advanceTimersByTimeAsync(0);
+		compactGate.release();
+		await firstCompaction;
+
+		compactGate.hold();
+		const secondCompaction = runAutoCompactionForTest("threshold", false);
+		await vi.advanceTimersByTimeAsync(0);
+		compactGate.release();
+		await secondCompaction;
+
+		releaseInput();
+		for (let i = 0; i < 20 && promptSpy.mock.calls.length === 0; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+
+		expect(promptSpy).toHaveBeenCalledTimes(1);
+		expect(JSON.stringify(promptSpy.mock.calls[0][0])).toContain("held across compactions");
+		await original;
+		await Promise.all([firstCompaction, secondCompaction]);
+	});
+
 	it("delivers queue-only input submitted by a successful compaction end listener", async () => {
 		seedConversation(createAssistant("stop"));
 		const requestContexts = captureRequestContexts();
@@ -2735,5 +2953,60 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 		const requestOrder = requestContexts.flat();
 		expect(requestOrder.indexOf("follow first")).toBeLessThan(requestOrder.indexOf("steer second"));
+	});
+
+	it("preserves mixed queue-only order with a scheduled continuation", async () => {
+		seedConversation(createAssistant("error", "prompt is too long"));
+		compactGate.hold();
+		const requestContexts = captureRequestContexts();
+		const compacting = runAutoCompactionForTest("overflow", true);
+		await vi.advanceTimersByTimeAsync(0);
+		const first = session.followUp("follow first");
+		const second = session.steer("steer second");
+		compactGate.release();
+		await compacting;
+		await Promise.all([first, second]);
+		await vi.advanceTimersByTimeAsync(100);
+		await session.agent.waitForIdle();
+
+		const requestOrder = requestContexts.flat();
+		expect(requestOrder.indexOf("follow first")).toBeGreaterThanOrEqual(0);
+		expect(requestOrder.indexOf("steer second")).toBeGreaterThan(requestOrder.indexOf("follow first"));
+		expect(session.agent.state.messages.filter((message) => noticeText(message) === "follow first")).toHaveLength(1);
+		expect(session.agent.state.messages.filter((message) => noticeText(message) === "steer second")).toHaveLength(1);
+	});
+
+	it("keeps a later raw prompt behind earlier held inputs during handoff", async () => {
+		seedConversation(createAssistant("error", "prompt is too long"));
+		compactGate.hold();
+		const requestContexts = captureRequestContexts();
+		let later: Promise<void> | undefined;
+		const originalFollowUp = session.agent.followUp.bind(session.agent);
+		vi.spyOn(session.agent, "followUp").mockImplementation((message) => {
+			if (later === undefined && JSON.stringify(message).includes("follow first")) {
+				// Submit C during A's handoff, before the drain can dispatch earlier held B.
+				later = session.prompt("later prompt");
+			}
+			return originalFollowUp(message);
+		});
+		const compacting = runAutoCompactionForTest("overflow", true);
+		await vi.advanceTimersByTimeAsync(0);
+		const first = session.followUp("follow first");
+		const second = session.steer("steer second");
+		compactGate.release();
+		await compacting;
+		for (let i = 0; i < 20 && later === undefined; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+		expect(later).toBeDefined();
+
+		await Promise.all([first, second, later]);
+		await vi.advanceTimersByTimeAsync(100);
+		await session.agent.waitForIdle();
+
+		const requestOrder = requestContexts.flat();
+		expect(requestOrder.indexOf("follow first")).toBeGreaterThanOrEqual(0);
+		expect(requestOrder.indexOf("steer second")).toBeGreaterThan(requestOrder.indexOf("follow first"));
+		expect(requestOrder.indexOf("later prompt")).toBeGreaterThan(requestOrder.indexOf("steer second"));
 	});
 });
