@@ -253,6 +253,7 @@ export class InteractiveMode {
 
 	// Messages queued while compaction is running
 	private compactionQueuedMessages: CompactionQueuedMessage[] = [];
+	private compactionFlushPromise: Promise<void> | undefined;
 
 	// Shutdown state
 	private shutdownRequested = false;
@@ -3685,6 +3686,7 @@ export class InteractiveMode {
 		if (allQueued.length === 0) {
 			this.updatePendingMessagesDisplay();
 			if (options?.abort) {
+				this.session.abortCompaction();
 				this.agent.abort();
 			}
 			return 0;
@@ -3695,15 +3697,27 @@ export class InteractiveMode {
 		this.editor.setText(combinedText);
 		this.updatePendingMessagesDisplay();
 		if (options?.abort) {
+			this.session.abortCompaction();
 			this.agent.abort();
 		}
 		return allQueued.length;
 	}
 
 	private queueCompactionMessage(text: string, mode: "steer" | "followUp"): void {
-		this.compactionQueuedMessages.push({ text, mode });
 		this.editor.addToHistory?.(text);
 		this.editor.setText("");
+		if (this.session.isAutoCompactionInProgress) {
+			// Reserve the input in the session immediately. The interactive queue must not
+			// submit an earlier message later than a direct/RPC message submitted after it.
+			const delivery = mode === "followUp" ? this.session.followUp(text) : this.session.steer(text);
+			void delivery.catch((error) => {
+				this.showError(`Failed to send queued message: ${error instanceof Error ? error.message : String(error)}`);
+				this.updatePendingMessagesDisplay();
+			});
+		} else {
+			// Manual compaction and branch summaries retain their existing UI queue.
+			this.compactionQueuedMessages.push({ text, mode });
+		}
 		this.updatePendingMessagesDisplay();
 		this.showStatus("Queued message for after compaction");
 	}
@@ -3719,8 +3733,23 @@ export class InteractiveMode {
 		return !!extensionRunner.getCommand(commandName);
 	}
 
-	private async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
+	private flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
+		if (this.compactionFlushPromise) return this.compactionFlushPromise;
+		const run = this._flushCompactionQueue(options);
+		this.compactionFlushPromise = run;
+		const finish = () => {
+			if (this.compactionFlushPromise === run) this.compactionFlushPromise = undefined;
+			// Messages submitted while the previous batch was awaiting an extension hook
+			// get their own serialized flush rather than being restored into this batch.
+			if (this.compactionQueuedMessages.length > 0) void this.flushCompactionQueue(options);
+		};
+		void run.then(finish, finish);
+		return run;
+	}
+
+	private async _flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
 		if (this.compactionQueuedMessages.length === 0) {
+			this.updatePendingMessagesDisplay();
 			return;
 		}
 
@@ -3728,9 +3757,16 @@ export class InteractiveMode {
 		this.compactionQueuedMessages = [];
 		this.updatePendingMessagesDisplay();
 
-		const restoreQueue = (error: unknown) => {
-			this.session.clearQueue();
-			this.compactionQueuedMessages = queuedMessages;
+		const restoreUndispatched = (index: number, error: unknown) => {
+			const remaining = queuedMessages.slice(index);
+			if (remaining.length > 0) {
+				const currentText = this.editor.getText();
+				this.editor.setText(
+					[remaining.map((message) => message.text).join("\n\n"), currentText]
+						.filter((text) => text.trim())
+						.join("\n\n"),
+				);
+			}
 			this.updatePendingMessagesDisplay();
 			this.showError(
 				`Failed to send queued message${queuedMessages.length > 1 ? "s" : ""}: ${
@@ -3739,10 +3775,11 @@ export class InteractiveMode {
 			);
 		};
 
+		let nextIndex = 0;
 		try {
 			if (options?.willRetry) {
-				// When retry is pending, queue messages for the retry turn
-				for (const message of queuedMessages) {
+				for (let index = 0; index < queuedMessages.length; index++) {
+					const message = queuedMessages[index];
 					if (this.isExtensionCommand(message.text)) {
 						await this.session.prompt(message.text);
 					} else if (message.mode === "followUp") {
@@ -3750,37 +3787,38 @@ export class InteractiveMode {
 					} else {
 						await this.session.steer(message.text);
 					}
+					nextIndex = index + 1;
 				}
 				this.updatePendingMessagesDisplay();
 				return;
 			}
 
-			// Find first non-extension-command message to use as prompt
 			const firstPromptIndex = queuedMessages.findIndex((message) => !this.isExtensionCommand(message.text));
 			if (firstPromptIndex === -1) {
-				// All extension commands - execute them all
-				for (const message of queuedMessages) {
-					await this.session.prompt(message.text);
+				for (let index = 0; index < queuedMessages.length; index++) {
+					await this.session.prompt(queuedMessages[index].text);
+					nextIndex = index + 1;
 				}
+				this.updatePendingMessagesDisplay();
 				return;
 			}
 
-			// Execute any extension commands before the first prompt
-			const preCommands = queuedMessages.slice(0, firstPromptIndex);
-			const firstPrompt = queuedMessages[firstPromptIndex];
-			const rest = queuedMessages.slice(firstPromptIndex + 1);
-
-			for (const message of preCommands) {
-				await this.session.prompt(message.text);
+			for (let index = 0; index < firstPromptIndex; index++) {
+				await this.session.prompt(queuedMessages[index].text);
+				nextIndex = index + 1;
 			}
 
-			// Send first prompt (starts streaming)
-			const promptPromise = this.session.prompt(firstPrompt.text).catch((error) => {
-				restoreQueue(error);
+			// The first prompt owns the turn. Later messages are handed to the session's
+			// ordered queue; never put the whole original batch back after a partial send.
+			const firstPrompt = queuedMessages[firstPromptIndex];
+			const promptPromise = this.session.prompt(firstPrompt.text);
+			nextIndex = firstPromptIndex + 1;
+			void promptPromise.catch((error) => {
+				this.showError(`Failed to send queued message: ${error instanceof Error ? error.message : String(error)}`);
 			});
 
-			// Queue remaining messages
-			for (const message of rest) {
+			for (let index = firstPromptIndex + 1; index < queuedMessages.length; index++) {
+				const message = queuedMessages[index];
 				if (this.isExtensionCommand(message.text)) {
 					await this.session.prompt(message.text);
 				} else if (message.mode === "followUp") {
@@ -3788,11 +3826,13 @@ export class InteractiveMode {
 				} else {
 					await this.session.steer(message.text);
 				}
+				nextIndex = index + 1;
 			}
 			this.updatePendingMessagesDisplay();
-			void promptPromise;
 		} catch (error) {
-			restoreQueue(error);
+			// Only messages not yet handed off are returned to the editor. Executed
+			// commands and already-dispatched prompts are never repeated.
+			restoreUndispatched(nextIndex, error);
 		}
 	}
 

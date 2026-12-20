@@ -11,6 +11,7 @@ import { ModelRegistry } from "../src/core/model-registry.js";
 import * as outputGuard from "../src/core/output-guard.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
+import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import { runPrintMode } from "../src/modes/print-mode.js";
 import { createTestResourceLoader } from "./utilities.js";
 
@@ -385,6 +386,172 @@ describe("AgentSession auto-compaction queue resume", () => {
 		await vi.advanceTimersByTimeAsync(100);
 	});
 
+	it("keeps the original pre-prompt prompt ahead of later held input", async () => {
+		const assistant = createAssistant("stop");
+		assistant.usage.totalTokens = session.model!.contextWindow - 5_000;
+		seedConversation(assistant);
+		compactGate.hold();
+		let finishFirstRun!: () => void;
+		const firstRun = new Promise<void>((resolve) => {
+			finishFirstRun = resolve;
+		});
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+			session.agent.state.isStreaming = true;
+			await firstRun;
+			session.agent.state.isStreaming = false;
+		});
+		const steerSpy = vi.spyOn(session.agent, "steer").mockImplementation(() => {});
+
+		const original = session.prompt("original prompt");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(compactGate.inFlight).toBe(1);
+		const later = session.prompt("later prompt");
+		compactGate.release();
+		for (let i = 0; i < 20 && steerSpy.mock.calls.length === 0; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+
+		expect(promptSpy).toHaveBeenCalledTimes(1);
+		expect(steerSpy).toHaveBeenCalledTimes(1);
+		expect(JSON.stringify(promptSpy.mock.calls[0][0])).toContain("original prompt");
+		expect(noticeText(steerSpy.mock.calls[0][0])).toBe("later prompt");
+		expect(promptSpy.mock.invocationCallOrder[0]).toBeLessThan(steerSpy.mock.invocationCallOrder[0]);
+		finishFirstRun();
+		await Promise.all([original, later]);
+		await vi.advanceTimersByTimeAsync(100);
+	});
+
+	it("does not duplicate input hooks when an earlier prompt is held", async () => {
+		seedConversation(createAssistant("stop"));
+		let releaseInput!: () => void;
+		const inputGate = new Promise<void>((resolve) => {
+			releaseInput = resolve;
+		});
+		const extensionRunner = {
+			hasHandlers: vi.fn((event: string) => event === "input"),
+			emitInput: vi.fn((_text: string, _images?: unknown, _source?: string) =>
+				inputGate.then(() => ({ action: "continue" as const })),
+			),
+			emit: vi.fn().mockResolvedValue({}),
+			emitBeforeAgentStart: vi.fn().mockResolvedValue({}),
+			getCommand: vi.fn(),
+			createCommandContext: vi.fn(),
+			emitError: vi.fn(),
+		};
+		(session as unknown as { _extensionRunner: typeof extensionRunner })._extensionRunner = extensionRunner;
+		compactGate.hold();
+		let finishFirstRun!: () => void;
+		const firstRun = new Promise<void>((resolve) => {
+			finishFirstRun = resolve;
+		});
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+			session.agent.state.isStreaming = true;
+			await firstRun;
+			session.agent.state.isStreaming = false;
+		});
+		const steerSpy = vi.spyOn(session.agent, "steer").mockImplementation(() => {});
+		const runAutoCompaction = (
+			session as unknown as {
+				_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<void>;
+			}
+		)._runAutoCompaction.bind(session);
+
+		const original = session.prompt("hook prompt");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(extensionRunner.emitInput).toHaveBeenCalledTimes(1);
+		const compacting = runAutoCompaction("threshold", false);
+		await vi.advanceTimersByTimeAsync(0);
+		const later = session.prompt("later prompt");
+		compactGate.release();
+		await compacting;
+		releaseInput();
+		for (let i = 0; i < 20 && steerSpy.mock.calls.length === 0; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+
+		expect(extensionRunner.emitInput.mock.calls.filter(([text]) => text === "hook prompt")).toHaveLength(1);
+		expect(extensionRunner.emitInput.mock.calls.filter(([text]) => text === "later prompt")).toHaveLength(1);
+		expect(promptSpy).toHaveBeenCalledTimes(1);
+		expect(JSON.stringify(promptSpy.mock.calls[0][0])).toContain("hook prompt");
+		expect(noticeText(steerSpy.mock.calls[0][0])).toBe("later prompt");
+		finishFirstRun();
+		await Promise.all([original, later]);
+		await vi.advanceTimersByTimeAsync(100);
+	});
+
+	it("reuses before_agent_start preparation when an earlier hook is held", async () => {
+		seedConversation(createAssistant("stop"));
+		let releaseHook!: () => void;
+		const hook = new Promise<void>((resolve) => {
+			releaseHook = resolve;
+		});
+		const extensionRunner = {
+			hasHandlers: vi.fn(() => false),
+			emit: vi.fn().mockResolvedValue({}),
+			emitBeforeAgentStart: vi.fn((text: string) =>
+				text === "hook prompt" ? hook.then(() => ({})) : Promise.resolve({}),
+			),
+			getCommand: vi.fn(),
+			createCommandContext: vi.fn(),
+			emitError: vi.fn(),
+		};
+		(session as unknown as { _extensionRunner: typeof extensionRunner })._extensionRunner = extensionRunner;
+		compactGate.hold();
+		let finishFirstRun!: () => void;
+		const firstRun = new Promise<void>((resolve) => {
+			finishFirstRun = resolve;
+		});
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+			session.agent.state.isStreaming = true;
+			await firstRun;
+			session.agent.state.isStreaming = false;
+		});
+		const steerSpy = vi.spyOn(session.agent, "steer").mockImplementation(() => {});
+		const runAutoCompaction = (
+			session as unknown as {
+				_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<void>;
+			}
+		)._runAutoCompaction.bind(session);
+
+		(session as unknown as { _pendingNextTurnMessages: unknown[] })._pendingNextTurnMessages = [
+			{
+				role: "user",
+				content: [{ type: "text", text: "next-turn context" }],
+				timestamp: Date.now(),
+			},
+		];
+		const original = session.prompt("hook prompt");
+		for (let i = 0; i < 20 && extensionRunner.emitBeforeAgentStart.mock.calls.length === 0; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+		const compacting = runAutoCompaction("threshold", false);
+		await vi.advanceTimersByTimeAsync(0);
+		const later = session.prompt("later prompt");
+		releaseHook();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(promptSpy).not.toHaveBeenCalled();
+		compactGate.release();
+		await compacting;
+		for (let i = 0; i < 20 && steerSpy.mock.calls.length === 0; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+
+		expect(extensionRunner.emitBeforeAgentStart.mock.calls.filter(([text]) => text === "hook prompt")).toHaveLength(
+			1,
+		);
+		// The first released prompt starts the run; the later raw prompt becomes steering.
+		expect(extensionRunner.emitBeforeAgentStart.mock.calls.filter(([text]) => text === "later prompt")).toHaveLength(
+			0,
+		);
+		expect(promptSpy).toHaveBeenCalledTimes(1);
+		expect(JSON.stringify(promptSpy.mock.calls[0][0])).toContain("hook prompt");
+		expect(JSON.stringify(promptSpy.mock.calls[0][0])).toContain("next-turn context");
+		expect(noticeText(steerSpy.mock.calls[0][0])).toBe("later prompt");
+		finishFirstRun();
+		await Promise.all([original, later]);
+		await vi.advanceTimersByTimeAsync(100);
+	});
+
 	it("releases held prompts in order with images and streaming options", async () => {
 		seedConversation(createAssistant("stop"));
 		compactGate.hold();
@@ -512,6 +679,67 @@ describe("AgentSession auto-compaction queue resume", () => {
 		await vi.advanceTimersByTimeAsync(100);
 	});
 
+	it("reserves real interactive input before later direct input", async () => {
+		seedConversation(createAssistant("stop"));
+		compactGate.hold();
+		const runAutoCompaction = (
+			session as unknown as {
+				_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<void>;
+			}
+		)._runAutoCompaction.bind(session);
+		const compacting = runAutoCompaction("threshold", false);
+		await vi.advanceTimersByTimeAsync(0);
+		let finishFirstRun!: () => void;
+		const firstRun = new Promise<void>((resolve) => {
+			finishFirstRun = resolve;
+		});
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+			session.agent.state.isStreaming = true;
+			await firstRun;
+			session.agent.state.isStreaming = false;
+		});
+		const steerSpy = vi.spyOn(session.agent, "steer").mockImplementation(() => {});
+		const interactive = Object.create(InteractiveMode.prototype) as any;
+		const editor = {
+			text: "",
+			addToHistory: vi.fn(),
+			setText: vi.fn(function (this: { text: string }, text: string) {
+				this.text = text;
+			}),
+			getText: vi.fn(function (this: { text: string }) {
+				return this.text;
+			}),
+		};
+		Object.assign(interactive, {
+			session,
+			editor,
+			compactionQueuedMessages: [],
+			updatePendingMessagesDisplay: vi.fn(),
+			showError: vi.fn(),
+			showStatus: vi.fn(),
+		});
+
+		interactive.queueCompactionMessage("interactive first", "steer");
+		const direct = session.prompt("direct second");
+		compactGate.release();
+		await compacting;
+		for (let i = 0; i < 20 && (steerSpy.mock.calls.length === 0 || promptSpy.mock.calls.length === 0); i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+
+		expect(promptSpy).toHaveBeenCalledTimes(1);
+		expect(JSON.stringify(promptSpy.mock.calls[0][0])).toContain("direct second");
+		expect(steerSpy).toHaveBeenCalledTimes(1);
+		expect(noticeText(steerSpy.mock.calls[0][0])).toBe("interactive first");
+		expect(steerSpy.mock.invocationCallOrder[0]).toBeLessThan(promptSpy.mock.invocationCallOrder[0]);
+		expect(interactive.compactionQueuedMessages).toEqual([]);
+		finishFirstRun();
+		await direct;
+		await promptSpy.mock.results[0].value;
+		await vi.advanceTimersByTimeAsync(0);
+		expect(interactive.showError).not.toHaveBeenCalled();
+	});
+
 	it("executes registered extension commands immediately while other input is held", async () => {
 		seedConversation(createAssistant("stop"));
 		compactGate.hold();
@@ -543,7 +771,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(promptSpy).not.toHaveBeenCalled();
 	});
 
-	it("rejects queue-only held input when the released prompt cannot dispatch", async () => {
+	it("rejects released prompt input when it cannot dispatch", async () => {
 		seedConversation(createAssistant("stop"));
 		compactGate.hold();
 		const runAutoCompaction = (
@@ -555,14 +783,45 @@ describe("AgentSession auto-compaction queue resume", () => {
 		await vi.advanceTimersByTimeAsync(0);
 		const promptSpy = vi.spyOn(session.agent, "prompt").mockRejectedValue(new Error("prompt failed"));
 
-		const heldSteer = session.steer("held steer");
-		const rejection = expect(heldSteer).rejects.toThrow("prompt failed");
+		const heldPrompt = session.prompt("held prompt");
+		const rejection = expect(heldPrompt).rejects.toThrow("prompt failed");
 		compactGate.release();
 		await compacting;
 		await rejection;
 
 		expect(promptSpy).toHaveBeenCalledTimes(1);
 		expect((session as unknown as { _compactionInputQueue: unknown[] })._compactionInputQueue).toEqual([]);
+	});
+
+	it("keeps queue-only held input queued and clearable when released into an idle agent", async () => {
+		seedConversation(createAssistant("stop"));
+		compactGate.hold();
+		const runAutoCompaction = (
+			session as unknown as {
+				_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<void>;
+			}
+		)._runAutoCompaction.bind(session);
+		const compacting = runAutoCompaction("threshold", false);
+		await vi.advanceTimersByTimeAsync(0);
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+
+		const heldSteer = session.steer("held steer");
+		const heldFollowUp = session.followUp("held followUp");
+		expect(session.getSteeringMessages()).toEqual(["held steer"]);
+		expect(session.getFollowUpMessages()).toEqual(["held followUp"]);
+		expect(session.pendingMessageCount).toBe(2);
+
+		compactGate.release();
+		await compacting;
+		await Promise.all([heldSteer, heldFollowUp]);
+
+		expect(promptSpy).not.toHaveBeenCalled();
+		expect(session.getSteeringMessages()).toEqual(["held steer"]);
+		expect(session.getFollowUpMessages()).toEqual(["held followUp"]);
+		const cleared = session.clearQueue();
+		expect(cleared.steering).toEqual(["held steer"]);
+		expect(cleared.followUp).toEqual(["held followUp"]);
+		expect(session.pendingMessageCount).toBe(0);
 	});
 
 	it("releases held input when the context was installed before a later hook fails", async () => {
@@ -650,7 +909,99 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect((session as unknown as { _compactionInputQueue: unknown[] })._compactionInputQueue).toEqual([]);
 	});
 
-	it("silently skips a stale continuation and settles recovery when a run is already active", async () => {
+	it("settles held input on abort without releasing it into the old context", async () => {
+		seedConversation(createAssistant("stop"));
+		compactGate.hold();
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		const runAutoCompaction = (
+			session as unknown as {
+				_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<void>;
+			}
+		)._runAutoCompaction.bind(session);
+		const compacting = runAutoCompaction("threshold", false);
+		await vi.advanceTimersByTimeAsync(0);
+		const held = session.prompt("held message");
+		const rejection = expect(held).rejects.toThrow("Session aborted");
+
+		await session.abort();
+		await rejection;
+		expect((session as unknown as { _compactionInputQueue: unknown[] })._compactionInputQueue).toEqual([]);
+		compactGate.release();
+		await compacting;
+		expect(promptSpy).not.toHaveBeenCalled();
+		expect(JSON.stringify(session.messages)).not.toContain("held message");
+	});
+
+	it("rejects an undispatched input hook when abort cancels the hold", async () => {
+		seedConversation(createAssistant("stop"));
+		let releaseInput!: () => void;
+		const inputGate = new Promise<void>((resolve) => {
+			releaseInput = resolve;
+		});
+		const extensionRunner = {
+			hasHandlers: vi.fn((event: string) => event === "input"),
+			emit: vi.fn().mockResolvedValue({}),
+			emitInput: vi.fn(() => inputGate.then(() => ({ action: "continue" as const }))),
+			emitBeforeAgentStart: vi.fn().mockResolvedValue({}),
+			getCommand: vi.fn(),
+			createCommandContext: vi.fn(),
+			emitError: vi.fn(),
+		};
+		(session as unknown as { _extensionRunner: typeof extensionRunner })._extensionRunner = extensionRunner;
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		const steerSpy = vi.spyOn(session.agent, "steer").mockImplementation(() => {});
+		compactGate.hold();
+		const runAutoCompaction = (
+			session as unknown as {
+				_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<void>;
+			}
+		)._runAutoCompaction.bind(session);
+
+		const original = session.prompt("original hook");
+		for (let i = 0; i < 20 && extensionRunner.emitInput.mock.calls.length === 0; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+		const compacting = runAutoCompaction("threshold", false);
+		await vi.advanceTimersByTimeAsync(0);
+		const later = session.prompt("later held");
+		const originalRejection = expect(original).rejects.toThrow("Session aborted");
+		const laterRejection = expect(later).rejects.toThrow("Session aborted");
+
+		await session.abort();
+		await Promise.all([originalRejection, laterRejection]);
+		releaseInput();
+		compactGate.release();
+		await compacting;
+		await vi.advanceTimersByTimeAsync(100);
+		expect(promptSpy).not.toHaveBeenCalled();
+		expect(steerSpy).not.toHaveBeenCalled();
+	});
+
+	it("does not release held input into a newly created session", async () => {
+		seedConversation(createAssistant("stop"));
+		compactGate.hold();
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		const previousSessionId = session.sessionId;
+		const runAutoCompaction = (
+			session as unknown as {
+				_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<void>;
+			}
+		)._runAutoCompaction.bind(session);
+		const compacting = runAutoCompaction("threshold", false);
+		await vi.advanceTimersByTimeAsync(0);
+		const held = session.prompt("held message");
+		const rejection = expect(held).rejects.toThrow("Session aborted");
+
+		await session.newSession();
+		await rejection;
+		compactGate.release();
+		await compacting;
+		expect(session.sessionId).not.toBe(previousSessionId);
+		expect(promptSpy).not.toHaveBeenCalled();
+		expect(JSON.stringify(session.messages)).not.toContain("held message");
+	});
+
+	it("silently skips a stale continuation and keeps recovery pending until the active run ends", async () => {
 		seedConversation(createAssistant("error", "prompt is too long"));
 		const continueSpy = vi
 			.spyOn(session.agent, "continue")
@@ -658,9 +1009,14 @@ describe("AgentSession auto-compaction queue resume", () => {
 		const warningSpy = vi.spyOn(session, "warnInSession");
 		const steerSpy = vi.spyOn(session.agent, "steer");
 		const recovery = Promise.withResolvers<void>();
+		let recoverySettled = false;
+		void recovery.promise.then(() => {
+			recoverySettled = true;
+		});
 		const internals = session as unknown as {
 			_recoveryPromise: Promise<void>;
 			_recoveryResolve: () => void;
+			_resolveRecovery: () => void;
 			_pendingNextTurnMessages: unknown[];
 		};
 		internals._recoveryPromise = recovery.promise;
@@ -674,7 +1030,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		await runAutoCompaction("overflow", true);
 		session.agent.state.isStreaming = true;
 		await vi.advanceTimersByTimeAsync(100);
-		session.agent.state.isStreaming = false;
+		await Promise.resolve();
 
 		expect(continueSpy).not.toHaveBeenCalled();
 		expect(warningSpy).not.toHaveBeenCalled();
@@ -682,7 +1038,176 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(session.agent.hasQueuedMessages()).toBe(false);
 		expect(internals._pendingNextTurnMessages).toEqual([]);
 		expect(session.messages.some((message) => JSON.stringify(message).includes("system_warning"))).toBe(false);
+		expect(recoverySettled).toBe(false);
+
+		session.agent.state.isStreaming = false;
+		// The active run's agent_end processing is the settlement boundary.
+		internals._resolveRecovery();
 		await recovery.promise;
+		await Promise.resolve();
+		expect(recoverySettled).toBe(true);
+	});
+
+	it("waits for a released run's agent_end before settling the original recovery", async () => {
+		compactGate.hold();
+		let callCount = 0;
+		let secondStarted = false;
+		let markSecondStarted!: () => void;
+		let finishSecondRun!: () => void;
+		const started = new Promise<void>((resolve) => {
+			markSecondStarted = resolve;
+		});
+		const finished = new Promise<void>((resolve) => {
+			finishSecondRun = resolve;
+		});
+		session.agent.streamFn = () => {
+			callCount += 1;
+			const stream = new MockAssistantStream();
+			if (callCount === 1) {
+				queueMicrotask(() => {
+					const message = createAssistant("error", "413 Payload Too Large");
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "error", reason: "error", error: message });
+				});
+			} else {
+				const message = createAssistant("stop");
+				message.content = [{ type: "text", text: "held answer" }];
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: message });
+					secondStarted = true;
+					markSecondStarted();
+				});
+				void finished.then(() => {
+					stream.push({ type: "done", reason: "stop", message });
+				});
+			}
+			return stream;
+		};
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		let originalSettled = false;
+		const prompted = session.prompt("original prompt").then(() => {
+			originalSettled = true;
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(compactGate.inFlight).toBe(1);
+
+		const heldPrompt = session.prompt("held message");
+		compactGate.release();
+		for (let i = 0; i < 10 && !secondStarted; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+		await started;
+		await vi.advanceTimersByTimeAsync(100);
+
+		expect(continueSpy).not.toHaveBeenCalled();
+		expect(originalSettled).toBe(false);
+		finishSecondRun();
+		await heldPrompt;
+		await prompted;
+		expect(originalSettled).toBe(true);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "stop",
+		});
+	});
+
+	it("does not run a stale continuation after a held prompt finishes", async () => {
+		seedConversation(createAssistant("error", "prompt is too long"));
+		compactGate.hold();
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		const warningSpy = vi.spyOn(session, "warnInSession").mockImplementation(() => {});
+		const runAutoCompaction = (
+			session as unknown as {
+				_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<void>;
+			}
+		)._runAutoCompaction.bind(session);
+
+		const compacting = runAutoCompaction("overflow", true);
+		await vi.advanceTimersByTimeAsync(0);
+		const heldPrompt = session.prompt("held message");
+		await vi.advanceTimersByTimeAsync(0);
+		compactGate.release();
+		await compacting;
+		await heldPrompt;
+		await vi.advanceTimersByTimeAsync(100);
+
+		expect(promptSpy).toHaveBeenCalledTimes(1);
+		expect(continueSpy).not.toHaveBeenCalled();
+		expect(warningSpy).not.toHaveBeenCalled();
+	});
+
+	it("waits for held input preparation before deciding whether to continue", async () => {
+		seedConversation(createAssistant("error", "prompt is too long"));
+		compactGate.hold();
+		let releaseHook!: () => void;
+		const hook = new Promise<void>((resolve) => {
+			releaseHook = resolve;
+		});
+		const extensionRunner = {
+			hasHandlers: vi.fn(() => false),
+			emit: vi.fn().mockResolvedValue({}),
+			emitBeforeAgentStart: vi.fn(() => hook),
+			getCommand: vi.fn(),
+			createCommandContext: vi.fn(),
+			emitError: vi.fn(),
+		};
+		(session as unknown as { _extensionRunner: typeof extensionRunner })._extensionRunner = extensionRunner;
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		const warningSpy = vi.spyOn(session, "warnInSession").mockImplementation(() => {});
+		const runAutoCompaction = (
+			session as unknown as {
+				_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<void>;
+			}
+		)._runAutoCompaction.bind(session);
+
+		const compacting = runAutoCompaction("overflow", true);
+		await vi.advanceTimersByTimeAsync(0);
+		const heldPrompt = session.prompt("held message");
+		await vi.advanceTimersByTimeAsync(0);
+		compactGate.release();
+		await compacting;
+		await vi.advanceTimersByTimeAsync(100);
+
+		expect(continueSpy).not.toHaveBeenCalled();
+		releaseHook();
+		await heldPrompt;
+		await vi.advanceTimersByTimeAsync(100);
+		expect(extensionRunner.emitBeforeAgentStart).toHaveBeenCalledTimes(1);
+		expect(promptSpy).toHaveBeenCalledTimes(1);
+		expect(continueSpy).not.toHaveBeenCalled();
+		expect(warningSpy).not.toHaveBeenCalled();
+	});
+
+	it("cleans up held input when a compaction-start listener throws", async () => {
+		seedConversation(createAssistant("stop"));
+		compactGate.hold();
+		let heldPrompt: Promise<void> | undefined;
+		session.subscribe((event) => {
+			if (event.type !== "auto_compaction_start") return;
+			heldPrompt = session.prompt("held message");
+			throw new Error("start listener failed");
+		});
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		const runAutoCompaction = (
+			session as unknown as {
+				_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<void>;
+			}
+		)._runAutoCompaction.bind(session);
+
+		const compacting = runAutoCompaction("threshold", false);
+		const heldRejection = expect(heldPrompt!).rejects.toThrow("Auto-compaction failed: start listener failed");
+		await compacting;
+		await heldRejection;
+		compactGate.release();
+
+		expect(promptSpy).not.toHaveBeenCalled();
+		expect((session as unknown as { _compactionInputHoldActive: boolean })._compactionInputHoldActive).toBe(false);
+		expect((session as unknown as { _compactionInputQueue: unknown[] })._compactionInputQueue).toEqual([]);
+
+		await session.prompt("after failure");
+		expect(promptSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("should preserve overflow cleanup and continuation when unconditional continuation is disabled", async () => {

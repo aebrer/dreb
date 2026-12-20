@@ -1,0 +1,68 @@
+import { describe, expect, it, vi } from "vitest";
+import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
+
+function makeMode() {
+	const mode = Object.create(InteractiveMode.prototype) as any;
+	const editor = {
+		text: "",
+		addToHistory: vi.fn(),
+		setText: vi.fn(function (this: { text: string }, text: string) {
+			this.text = text;
+		}),
+		getText: vi.fn(function (this: { text: string }) {
+			return this.text;
+		}),
+	};
+	Object.assign(mode, {
+		session: {
+			isAutoCompactionInProgress: false,
+			extensionRunner: { getCommand: vi.fn(() => ({})) },
+			prompt: vi.fn().mockResolvedValue(undefined),
+			steer: vi.fn().mockResolvedValue(undefined),
+			followUp: vi.fn().mockResolvedValue(undefined),
+			clearQueue: vi.fn(),
+		},
+		compactionQueuedMessages: [],
+		compactionFlushPromise: undefined,
+		editor,
+		updatePendingMessagesDisplay: vi.fn(),
+		showError: vi.fn(),
+		showStatus: vi.fn(),
+	});
+	return { mode, editor };
+}
+
+describe("interactive compaction input handoff", () => {
+	it("reserves interactive input in the session instead of a second queue", () => {
+		const { mode } = makeMode();
+		mode.session.isAutoCompactionInProgress = true;
+
+		mode.queueCompactionMessage("interactive message", "steer");
+
+		expect(mode.session.steer).toHaveBeenCalledWith("interactive message");
+		expect(mode.session.prompt).not.toHaveBeenCalled();
+		expect(mode.compactionQueuedMessages).toEqual([]);
+	});
+
+	it("restores only undispatched messages after a partial flush failure", async () => {
+		const { mode, editor } = makeMode();
+		mode.session.prompt
+			.mockResolvedValueOnce(undefined) // executed pre-command
+			.mockResolvedValueOnce(undefined) // first prompt, already handed off
+			.mockRejectedValueOnce(new Error("command failed"));
+		mode.compactionQueuedMessages = [
+			{ text: "/ok", mode: "steer" },
+			{ text: "first prompt", mode: "steer" },
+			{ text: "/bad", mode: "steer" },
+			{ text: "last message", mode: "steer" },
+		];
+
+		await mode.flushCompactionQueue();
+
+		expect(mode.session.prompt.mock.calls.map((call: unknown[]) => call[0])).toEqual(["/ok", "first prompt", "/bad"]);
+		expect(mode.session.clearQueue).not.toHaveBeenCalled();
+		expect(mode.compactionQueuedMessages).toEqual([]);
+		expect(editor.text).toBe("/bad\n\nlast message");
+		expect(mode.showError).toHaveBeenCalledWith(expect.stringContaining("command failed"));
+	});
+});

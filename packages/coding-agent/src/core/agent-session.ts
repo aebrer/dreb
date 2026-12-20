@@ -293,7 +293,10 @@ export interface PromptOptions {
 	source?: InputSource;
 }
 
+type BeforeAgentStartResult = Awaited<ReturnType<ExtensionRunner["emitBeforeAgentStart"]>>;
+
 interface HeldCompactionInput {
+	id: number;
 	text: string;
 	images?: ImageContent[];
 	options?: PromptOptions;
@@ -304,8 +307,34 @@ interface HeldCompactionInput {
 	resolveDispatch: () => void;
 	rejectDispatch: (reason?: unknown) => void;
 	dispatched: boolean;
+	/** True once agent.prompt() or a queue operation has been handed off. */
+	dispatchStarted: boolean;
+	startedRun: boolean;
 	/** False for raw prompts that still need extension/input/template processing. */
 	prepared: boolean;
+	/** Cached before_agent_start result so a held retry does not repeat extension side effects. */
+	beforeAgentStartPrepared: boolean;
+	beforeAgentStartResult?: BeforeAgentStartResult;
+	/** Final dispatch data cached before a hold checkpoint, so retries cannot lose context. */
+	preparedDispatchMessages?: AgentMessage[];
+	preparedDispatchSystemPrompt?: string;
+	/** Steer/follow-up entries remain queue-only even when the agent is idle. */
+	queueOnly: boolean;
+	state: "preparing" | "held" | "dispatched" | "settled" | "cancelled";
+	/** Invalidates an older asynchronous preparation when input is held or cancelled. */
+	operation: number;
+	superseded: boolean;
+	/** Original recovery/input work is settled by abort rather than rejected as a new held item. */
+	preserveOnLifecycle: boolean;
+	/** Resolves when the previous preparation attempt has stopped using this entry. */
+	preparationDone: Promise<void>;
+	resolvePreparation: () => void;
+}
+
+interface CompactionInputOperation {
+	entry: HeldCompactionInput;
+	id: number;
+	resolvePreparation: () => void;
 }
 
 /** Result from cycleModel() */
@@ -385,6 +414,9 @@ export class AgentSession {
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	/** The in-flight auto-compaction run (any start path), if any. */
 	private _autoCompactionInFlight: Promise<void> | undefined = undefined;
+	private _autoCompactionGeneration = 0;
+	private _sessionLifecycleGeneration = 0;
+	private _automaticContinuationTimers = new Set<ReturnType<typeof setTimeout>>();
 	/** Serializes auto-compaction checks so two never run concurrently. */
 	private _autoCompactionChain: Promise<void> = Promise.resolve();
 	/** Holds new input until the active auto-compaction has replaced the context. */
@@ -392,6 +424,12 @@ export class AgentSession {
 	/** True while held input is being dispatched in arrival order. */
 	private _compactionInputDraining = false;
 	private _compactionInputQueue: HeldCompactionInput[] = [];
+	/** Current drain, shared with the continuation timer so it can wait for dispatch. */
+	private _compactionInputDrainPromise: Promise<boolean> | undefined;
+	/** Idle-origin inputs reserve their arrival position before any asynchronous work. */
+	private _compactionInputEntries = new Map<number, HeldCompactionInput>();
+	private _nextCompactionInputId = 0;
+	private _compactionInputDrainGeneration = 0;
 	private _overflowRecoveryAttempted = false;
 
 	// Branch summarization state
@@ -1477,21 +1515,45 @@ export class AgentSession {
 	 * recovery, prompt() keeps waiting until the continued run's agent_end is processed; if the
 	 * continuation cannot start, recovery ends here.
 	 */
-	private _scheduleAutomaticContinuation(failurePrefix: string): void {
+	private _scheduleAutomaticContinuation(
+		failurePrefix: string,
+		getHeldInputDrain?: () => Promise<boolean> | undefined,
+	): void {
 		this._automaticContinuations++;
-		setTimeout(() => {
-			// A prompt released at the compaction boundary may already have started
-			// the next run. That run is the continuation; do not turn the stale
-			// timer into a session-visible warning or steer it into the live turn.
-			if (this.agent.state.isStreaming) {
-				this._resolveRecovery();
-				return;
-			}
+		const lifecycleGeneration = this._sessionLifecycleGeneration;
+		const autoCompactionGeneration = this._autoCompactionGeneration;
+		const isCurrent = () =>
+			lifecycleGeneration === this._sessionLifecycleGeneration &&
+			autoCompactionGeneration === this._autoCompactionGeneration;
+		const runContinuation = () => {
+			if (!isCurrent()) return;
+			// A released prompt or another active run owns the continuation. Leave
+			// recovery pending so that run's agent_end can settle it, without warning
+			// or steering a session-visible message into the live turn.
+			if (this.agent.state.isStreaming) return;
 			this.agent.continue().catch((err) => {
 				this._resolveRecovery();
 				this.warnInSession(`${failurePrefix}: ${err instanceof Error ? err.message : String(err)}`);
 			});
+		};
+		const timer = setTimeout(() => {
+			this._automaticContinuationTimers.delete(timer);
+			if (!isCurrent()) return;
+			const heldInputDrain = getHeldInputDrain?.();
+			if (heldInputDrain) {
+				// The held input may still be preparing, or may already have finished.
+				// Its dispatch result determines whether a separate continuation is needed.
+				void heldInputDrain.then(
+					(startedRun) => {
+						if (!startedRun) runContinuation();
+					},
+					() => runContinuation(),
+				);
+				return;
+			}
+			runContinuation();
 		}, 100);
+		this._automaticContinuationTimers.add(timer);
 	}
 
 	/** Resolve the pending retry promise */
@@ -1806,9 +1868,15 @@ export class AgentSession {
 	get isCompacting(): boolean {
 		return (
 			this._autoCompactionAbortController !== undefined ||
+			this._compactionInputDraining ||
 			this._compactionAbortController !== undefined ||
 			this._branchSummaryAbortController !== undefined
 		);
+	}
+
+	/** True while the session-owned auto-compaction input handoff is active. */
+	get isAutoCompactionInProgress(): boolean {
+		return this._autoCompactionAbortController !== undefined || this._compactionInputDraining;
 	}
 
 	/** All messages including custom types like BashExecutionMessage */
@@ -2211,17 +2279,18 @@ export class AgentSession {
 		if (this.agent.hasQueuedMessages()) throw new Error("Automation turn has undelivered queued messages");
 	}
 
-	/** Queue an already-prepared input without starting a run against the old context. */
-	private _holdCompactionInput(
+	/** Create an input reservation synchronously, before any extension or credential await. */
+	private _createCompactionInput(
 		text: string,
 		images: ImageContent[] | undefined,
 		options: PromptOptions | undefined,
-		waitForCompletion = true,
 		prepared = true,
-	): Promise<void> {
+		queueOnly = false,
+	): HeldCompactionInput {
 		const done = Promise.withResolvers<void>();
 		const dispatch = Promise.withResolvers<void>();
 		const entry: HeldCompactionInput = {
+			id: ++this._nextCompactionInputId,
 			text,
 			images: images ? [...images] : undefined,
 			options: options ? { ...options } : undefined,
@@ -2232,23 +2301,207 @@ export class AgentSession {
 			resolveDispatch: dispatch.resolve,
 			rejectDispatch: dispatch.reject,
 			dispatched: false,
+			dispatchStarted: false,
+			startedRun: false,
 			prepared,
+			beforeAgentStartPrepared: false,
+			queueOnly,
+			state: "preparing",
+			operation: 0,
+			superseded: false,
+			preserveOnLifecycle: false,
+			preparationDone: Promise.resolve(),
+			resolvePreparation: () => undefined,
 		};
-		this._compactionInputQueue.push(entry);
-		// A failed compaction can reject dispatch before the drain starts. Keep an
-		// observer for that internal promise; callers still receive the original rejection.
+		this._compactionInputEntries.set(entry.id, entry);
+		// Keep observers on both internal promises. Callers still receive the original
+		// rejection, while a failed compaction cannot create an unhandled rejection.
 		void entry.dispatch.catch(() => undefined);
-		// Queue-only callers await dispatch rather than the run. Keep a rejection
-		// observer for their completion promise without hiding it from prompt callers.
-		if (!waitForCompletion) void entry.done.catch(() => undefined);
+		void entry.done.catch(() => undefined);
+		return entry;
+	}
+
+	/** Insert a reservation by arrival id, including an earlier prompt that was still preparing. */
+	private _enqueueCompactionInput(entry: HeldCompactionInput, supersede = true): void {
+		if (entry.state === "settled" || entry.state === "cancelled") return;
+		if (this._compactionInputQueue.includes(entry)) return;
+		entry.state = "held";
+		if (supersede) entry.superseded = true;
+		const nextIndex = this._compactionInputQueue.findIndex((queued) => queued.id > entry.id);
+		if (nextIndex === -1) this._compactionInputQueue.push(entry);
+		else this._compactionInputQueue.splice(nextIndex, 0, entry);
+	}
+
+	/** Queue an input created by a legacy (streaming-origin) prompt path. */
+	private _holdCompactionInput(
+		text: string,
+		images: ImageContent[] | undefined,
+		options: PromptOptions | undefined,
+		waitForCompletion = true,
+		prepared = true,
+		queueOnly = false,
+	): Promise<void> {
+		const entry = this._createCompactionInput(text, images, options, prepared, queueOnly);
+		this._enqueueCompactionInput(entry);
 		return waitForCompletion ? entry.done : entry.dispatch;
 	}
 
-	/** Start ordered delivery of input held by an auto-compaction. */
-	private _releaseCompactionInputs(): void {
-		if (this._compactionInputDraining || this._compactionInputQueue.length === 0) return;
+	/** Move an already-preparing reservation into the hold without creating a second caller promise. */
+	private _holdExistingCompactionInput(entry: HeldCompactionInput, operation?: CompactionInputOperation): void {
+		// Release a drain waiting for this operation's preparation, but do not
+		// allocate the next operation id here; the drain does that after waiting.
+		if (operation) operation.resolvePreparation();
+		else entry.resolvePreparation();
+		entry.superseded = true;
+		this._enqueueCompactionInput(entry);
+	}
+
+	/** Enroll every idle-origin, not-yet-dispatched input when compaction begins. */
+	private _beginCompactionInputHold(): void {
+		this._compactionInputHoldActive = true;
+		for (const entry of [...this._compactionInputEntries.values()]) {
+			if (entry.state === "settled" || entry.state === "cancelled") continue;
+			if (entry.dispatchStarted || entry.dispatched) {
+				// The original prompt/agent run already owns its abort settlement path.
+				entry.preserveOnLifecycle = true;
+				continue;
+			}
+			if (entry.state !== "preparing") continue;
+			// Let an already-running input hook reach its hold checkpoint. It will
+			// prepare the entry once, then hand it to the drain instead of running the
+			// extension hook a second time. It is not yet handed to the agent, so an
+			// abort must reject it rather than silently settling its caller.
+			this._enqueueCompactionInput(entry, false);
+		}
+	}
+
+	private _isCompactionInputOperationActive(operation: CompactionInputOperation | undefined): boolean {
+		return !operation || (operation.entry.operation === operation.id && !operation.entry.superseded);
+	}
+
+	/** Redirect an older operation to the hold as soon as it reaches a safe checkpoint. */
+	private _holdOperationForCompaction(operation: CompactionInputOperation | undefined): boolean {
+		if (!operation || !this._compactionInputHoldActive || this._compactionInputDraining) return false;
+		this._holdExistingCompactionInput(operation.entry, operation);
+		return true;
+	}
+
+	/**
+	 * Start one preparation attempt for a reservation. A held entry may first wait for
+	 * the older attempt to stop, preventing duplicate extension hooks or dispatch.
+	 */
+	private _startCompactionInputOperation(entry: HeldCompactionInput, held = false): void {
+		const previousPreparation = entry.preparationDone;
+		const previousOperationId = entry.operation;
+		// An idle-origin operation may still be in its first input hook. Wait for
+		// that operation to reach a hold/dispatch checkpoint before activating this
+		// one; allocating its id early would invalidate the hook and duplicate it.
+		const waitForPrevious = held && previousOperationId > 0;
+		const id = previousOperationId + 1;
+		const preparation = Promise.withResolvers<void>();
+		const operation: CompactionInputOperation = { entry, id, resolvePreparation: preparation.resolve };
+		const activate = (): boolean => {
+			if (entry.state === "cancelled" || entry.state === "settled") return false;
+			if (entry.dispatched || entry.dispatchStarted) return false;
+			entry.operation = id;
+			entry.superseded = false;
+			entry.state = "preparing";
+			entry.preparationDone = preparation.promise;
+			entry.resolvePreparation = preparation.resolve;
+			return true;
+		};
+		if (!waitForPrevious) activate();
+		const onDispatch = (startedRun: boolean) => {
+			if (!this._isCompactionInputOperationActive(operation)) return;
+			entry.dispatchStarted = true;
+			entry.dispatched = true;
+			entry.startedRun ||= startedRun;
+			entry.state = "dispatched";
+			// The next operation only needs to know that preparation/hand-off is
+			// complete, not that the resulting agent run has finished.
+			preparation.resolve();
+			entry.resolveDispatch();
+		};
+		const run = (async () => {
+			if (waitForPrevious) {
+				await previousPreparation;
+				// The older operation may have dispatched or settled while we waited.
+				if (entry.state === "cancelled" || entry.state === "settled") return;
+				if (entry.dispatched || entry.dispatchStarted) return;
+				if (entry.operation !== previousOperationId || !activate()) return;
+			}
+			if (!this._isCompactionInputOperationActive(operation)) return;
+			if (entry.prepared) {
+				await this._promptPrepared(
+					entry.text,
+					entry.images,
+					entry.options,
+					onDispatch,
+					held,
+					entry.queueOnly,
+					operation,
+				);
+			} else {
+				await this._prompt(entry.text, entry.options, onDispatch, held, operation);
+			}
+		})();
+		const cleanup = () => {
+			if (
+				this._compactionInputEntries.get(entry.id) === entry &&
+				(entry.state === "settled" || entry.state === "cancelled")
+			) {
+				this._compactionInputEntries.delete(entry.id);
+			}
+		};
+		void run.then(
+			() => {
+				preparation.resolve();
+				if (!this._isCompactionInputOperationActive(operation)) return;
+				if (!entry.dispatched) {
+					// An extension input handler can consume a prompt without starting a run.
+					entry.dispatched = true;
+					entry.dispatchStarted = true;
+					entry.resolveDispatch();
+				}
+				entry.state = "settled";
+				entry.resolveDone();
+				cleanup();
+			},
+			(error) => {
+				preparation.resolve();
+				if (!this._isCompactionInputOperationActive(operation)) return;
+				if (!entry.dispatched) entry.rejectDispatch(error);
+				entry.state = "settled";
+				entry.rejectDone(error);
+				cleanup();
+			},
+		);
+	}
+
+	/**
+	 * Start ordered delivery of input held by an auto-compaction. The result says
+	 * whether any held entry started a run, allowing the continuation timer to
+	 * wait for dispatch instead of racing it.
+	 */
+	private _releaseCompactionInputs(): Promise<boolean> {
+		if (this._compactionInputDrainPromise) return this._compactionInputDrainPromise;
+		if (this._compactionInputQueue.length === 0) return Promise.resolve(false);
 		this._compactionInputDraining = true;
-		void this._drainCompactionInputs();
+		const drainGeneration = ++this._compactionInputDrainGeneration;
+		const drain = this._drainCompactionInputs(drainGeneration);
+		this._compactionInputDrainPromise = drain;
+		// The timer and the compaction handoff both observe this promise. Keep an
+		// observer here as well so an unexpected drain failure is never unhandled.
+		void drain.catch(() => undefined);
+		void drain.then(
+			() => {
+				if (this._compactionInputDrainPromise === drain) this._compactionInputDrainPromise = undefined;
+			},
+			() => {
+				if (this._compactionInputDrainPromise === drain) this._compactionInputDrainPromise = undefined;
+			},
+		);
+		return drain;
 	}
 
 	/**
@@ -2256,57 +2509,71 @@ export class AgentSession {
 	 * before handing the next input to the active stream. This preserves explicit
 	 * steering/follow-up choices and avoids creating competing runs.
 	 */
-	private async _drainCompactionInputs(): Promise<void> {
-		let dispatchedAny = false;
+	private async _drainCompactionInputs(drainGeneration: number): Promise<boolean> {
+		let startedRun = false;
 		try {
-			while (this._compactionInputQueue.length > 0) {
-				const entry = this._compactionInputQueue.shift()!;
-				const needsDefaultBehavior = dispatchedAny || this.isStreaming;
-				const options =
-					needsDefaultBehavior && !entry.options?.streamingBehavior
-						? { ...entry.options, streamingBehavior: "steer" as const }
-						: entry.options;
-				const onDispatch = () => {
-					entry.dispatched = true;
-					dispatchedAny = true;
-					entry.resolveDispatch();
-				};
-				const run = entry.prepared
-					? this._promptPrepared(entry.text, entry.images, options, onDispatch, true)
-					: this._prompt(entry.text, options, onDispatch, true);
-				run.then(
-					() => {
-						if (!entry.dispatched) entry.resolveDispatch();
-						entry.resolveDone();
-					},
-					(error) => {
-						if (!entry.dispatched) entry.rejectDispatch(error);
-						entry.rejectDone(error);
-					},
-				);
-				try {
-					await entry.dispatch;
-				} catch {
-					// The run rejection is delivered to the input caller above;
-					// continue releasing later inputs rather than stranding them.
+			for (;;) {
+				while (this._compactionInputQueue.length > 0) {
+					if (drainGeneration !== this._compactionInputDrainGeneration) return startedRun;
+					// Keep an entry visible until its dispatch settles so pending/clear APIs
+					// can still see and cancel input that is preparing asynchronously.
+					const entry = this._compactionInputQueue[0];
+					if (entry.state === "settled" || entry.state === "cancelled") {
+						this._compactionInputQueue.shift();
+						continue;
+					}
+					const needsDefaultBehavior = startedRun || this.isStreaming;
+					entry.options =
+						needsDefaultBehavior && !entry.options?.streamingBehavior
+							? { ...entry.options, streamingBehavior: "steer" as const }
+							: entry.options;
+					this._startCompactionInputOperation(entry, true);
+					try {
+						await entry.dispatch;
+					} catch {
+						// The run rejection is delivered to the input caller above;
+						// continue releasing later inputs rather than stranding them.
+					}
+					if (drainGeneration !== this._compactionInputDrainGeneration) return startedRun;
+					if (this._compactionInputQueue[0] === entry) this._compactionInputQueue.shift();
+					startedRun ||= entry.startedRun;
 				}
+				// Include input submitted by a listener in the same handoff checkpoint.
+				await Promise.resolve();
+				if (drainGeneration !== this._compactionInputDrainGeneration) return startedRun;
+				if (this._compactionInputQueue.length === 0) return startedRun;
 			}
 		} finally {
-			this._compactionInputDraining = false;
-			// Input can arrive from an async compaction-end listener while the
-			// drain is unwinding. Keep that input in the same ordered queue.
-			if (this._compactionInputQueue.length > 0) this._releaseCompactionInputs();
+			if (drainGeneration === this._compactionInputDrainGeneration) this._compactionInputDraining = false;
 		}
 	}
 
 	/** Return held input to callers when compaction cannot install a new context. */
-	private _rejectCompactionInputs(reason: unknown): void {
+	private _rejectCompactionInputs(reason: unknown, includePreparing = false, lifecycle = false): void {
 		// Keep the hold in place until the compaction run's finally block. End-event
 		// listeners can still submit input; it must not start against the old context.
-		const queued = this._compactionInputQueue.splice(0);
-		for (const entry of queued) {
-			if (!entry.dispatched) entry.rejectDispatch(reason);
-			entry.rejectDone(reason);
+		const entries = new Set(this._compactionInputQueue.splice(0));
+		for (const entry of this._compactionInputEntries.values()) {
+			if (entry.state === "settled" || entry.state === "cancelled") continue;
+			// Lifecycle cancellation also settles an idle-origin reservation that has
+			// not reached the queue yet. Ordinary compaction failure only touches held
+			// or superseded entries, leaving an already-running prompt alone.
+			if (includePreparing || (entry.superseded && !entry.dispatchStarted && !entry.dispatched)) entries.add(entry);
+		}
+		for (const entry of entries) {
+			entry.resolvePreparation();
+			entry.superseded = true;
+			entry.state = "cancelled";
+			if (lifecycle && (entry.preserveOnLifecycle || entry.dispatchStarted || entry.dispatched)) {
+				// Abort/compaction cancellation settles work already handed to the agent;
+				// newly submitted, undispatched held input receives the visible rejection.
+				entry.resolveDispatch();
+				entry.resolveDone();
+			} else {
+				if (!entry.dispatched) entry.rejectDispatch(reason);
+				entry.rejectDone(reason);
+			}
+			if (this._compactionInputEntries.get(entry.id) === entry) this._compactionInputEntries.delete(entry.id);
 		}
 	}
 
@@ -2321,17 +2588,30 @@ export class AgentSession {
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
 		if (this._configuringAutomation) throw new Error("Automation configuration is in progress");
-		// isStreaming is still false during asynchronous credential checks and input hooks.
+		const immediateCommand = this._isImmediateExtensionCommand(text, options);
+		// Idle prompts reserve their arrival position before input hooks, credentials,
+		// or the pre-prompt compaction check can yield. Streaming-origin prompts retain
+		// the existing steer/follow-up path unless a drain is already in progress.
+		const useReservation = !immediateCommand && (!this.isStreaming || this._compactionInputDraining);
 		this._promptsInFlight++;
 		try {
-			const holdAtEntry = this._compactionInputDraining || (this._compactionInputHoldActive && !this.isStreaming);
-			if (holdAtEntry && !this._isImmediateExtensionCommand(text, options)) {
-				// Reserve the arrival position before any asynchronous input hooks.
-				// The raw request is processed only after the compacted context is live.
-				await this._holdCompactionInput(text, options?.images, options, true, false);
+			if (!useReservation) {
+				const holdAtEntry = this._compactionInputDraining || (this._compactionInputHoldActive && !this.isStreaming);
+				if (holdAtEntry && !immediateCommand) {
+					await this._holdCompactionInput(text, options?.images, options, true, false);
+					return;
+				}
+				await this._prompt(text, options);
 				return;
 			}
-			await this._prompt(text, options);
+
+			const entry = this._createCompactionInput(text, options?.images, options, false, false);
+			if (this._compactionInputDraining || (this._compactionInputHoldActive && !this.isStreaming)) {
+				this._enqueueCompactionInput(entry);
+			} else {
+				this._startCompactionInputOperation(entry);
+			}
+			await entry.done;
 		} finally {
 			this._promptsInFlight--;
 		}
@@ -2340,15 +2620,18 @@ export class AgentSession {
 	private async _prompt(
 		text: string,
 		options?: PromptOptions,
-		onDispatch?: () => void,
+		onDispatch?: (startedRun: boolean) => void,
 		skipCompactionHold = false,
+		operation?: CompactionInputOperation,
 	): Promise<void> {
+		if (!this._isCompactionInputOperationActive(operation)) return;
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 
 		// Handle extension commands first (execute immediately, even during streaming)
 		// Extension commands manage their own LLM interaction via dreb.sendMessage()
 		if (expandPromptTemplates && text.startsWith("/")) {
 			const handled = await this._tryExecuteExtensionCommand(text);
+			if (!this._isCompactionInputOperationActive(operation)) return;
 			if (handled) {
 				// Extension command executed, no prompt to send
 				return;
@@ -2364,6 +2647,7 @@ export class AgentSession {
 				currentImages,
 				options?.source ?? "interactive",
 			);
+			if (!this._isCompactionInputOperationActive(operation)) return;
 			if (inputResult.action === "handled") {
 				return;
 			}
@@ -2379,17 +2663,34 @@ export class AgentSession {
 			expandedText = this._expandSkillCommand(expandedText);
 			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 		}
+		if (operation) {
+			operation.entry.text = expandedText;
+			operation.entry.images = currentImages ? [...currentImages] : undefined;
+			operation.entry.options = options ? { ...options } : undefined;
+			operation.entry.prepared = true;
+		}
 
-		// A mid-turn compaction already has an active stream: retain the normal
-		// steer/follow-up path. At an idle compaction boundary, hold the complete
-		// prepared request until replaceMessages() has installed the new context.
-		const holdForCompaction = this._compactionInputDraining || (this._compactionInputHoldActive && !this.isStreaming);
+		// Reserved input stays in the session handoff even if a stream started while
+		// its hooks were pending. Legacy streaming-origin input retains the normal
+		// steer/follow-up path for mid-turn compaction.
+		const holdForCompaction =
+			this._compactionInputDraining ||
+			(this._compactionInputHoldActive && (operation !== undefined || !this.isStreaming));
 		if (!skipCompactionHold && holdForCompaction) {
-			await this._holdCompactionInput(expandedText, currentImages, options);
+			if (operation) this._holdExistingCompactionInput(operation.entry, operation);
+			else await this._holdCompactionInput(expandedText, currentImages, options);
 			return;
 		}
 
-		await this._promptPrepared(expandedText, currentImages, options, onDispatch, skipCompactionHold);
+		await this._promptPrepared(
+			expandedText,
+			currentImages,
+			options,
+			onDispatch,
+			skipCompactionHold,
+			false,
+			operation,
+		);
 	}
 
 	/** Dispatch a prepared prompt, or queue it when a stream is already active. */
@@ -2397,21 +2698,60 @@ export class AgentSession {
 		expandedText: string,
 		currentImages: ImageContent[] | undefined,
 		options?: PromptOptions,
-		onDispatch?: () => void,
+		onDispatch?: (startedRun: boolean) => void,
 		skipCompactionCheck = false,
+		queueOnly = false,
+		operation?: CompactionInputOperation,
 	): Promise<void> {
-		if (this.isStreaming) {
-			if (!options?.streamingBehavior) {
+		if (!this._isCompactionInputOperationActive(operation)) return;
+		if (this._holdOperationForCompaction(operation)) return;
+		if (this.isStreaming || queueOnly) {
+			const streamingBehavior = options?.streamingBehavior ?? (queueOnly ? "steer" : undefined);
+			if (!streamingBehavior) {
 				throw new Error(
 					"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
 				);
 			}
-			if (options.streamingBehavior === "followUp") {
+			if (operation && onDispatch) operation.entry.dispatchStarted = true;
+			if (streamingBehavior === "followUp") {
 				await this._queueFollowUp(expandedText, currentImages);
 			} else {
 				await this._queueSteer(expandedText, currentImages);
 			}
-			onDispatch?.();
+			onDispatch?.(false);
+			return;
+		}
+
+		const dispatch = async (messagesToSend: AgentMessage[], systemPrompt: string): Promise<void> => {
+			// Keep the nudge in the system instructions, not in the user's agreement or feedback.
+			if (this._automationTurn?.nudge) systemPrompt += `\n\n${guardNudge}`;
+			if (!this._isCompactionInputOperationActive(operation)) return;
+			if (operation && onDispatch) operation.entry.dispatchStarted = true;
+			this.agent.setSystemPrompt(systemPrompt);
+			const promptPromise = this.agent.prompt(messagesToSend);
+			if (onDispatch) {
+				let promptFailed = false;
+				void promptPromise.catch(() => {
+					promptFailed = true;
+				});
+				// Let an immediately rejected prompt win the race. Once the agent has had a
+				// chance to reject, the handoff is safe without waiting for the whole run.
+				queueMicrotask(() => {
+					if (!promptFailed) onDispatch(true);
+				});
+			}
+			await promptPromise;
+			await this._waitForAutomaticFollowUps();
+		};
+
+		// A hold can begin while before_agent_start is pending. Reuse the final
+		// dispatch payload instead of consuming nextTurn messages or running hooks twice.
+		const preparedMessages = operation?.entry.preparedDispatchMessages;
+		if (preparedMessages && operation) {
+			if (!this._isCompactionInputOperationActive(operation)) return;
+			this._flushPendingBashMessages();
+			this._flushPendingCancellationNotices();
+			await dispatch(preparedMessages, operation.entry.preparedDispatchSystemPrompt ?? this._baseSystemPrompt);
 			return;
 		}
 
@@ -2430,6 +2770,8 @@ export class AgentSession {
 
 		// Validate API key
 		const apiKey = await this._modelRegistry.getApiKey(this.model);
+		if (!this._isCompactionInputOperationActive(operation)) return;
+		if (this._holdOperationForCompaction(operation)) return;
 		if (!apiKey) {
 			const isOAuth = this._modelRegistry.isUsingOAuth(this.model);
 			if (isOAuth) {
@@ -2454,6 +2796,8 @@ export class AgentSession {
 				await this._checkCompaction(lastAssistant, false, true);
 			}
 		}
+		if (!this._isCompactionInputOperationActive(operation)) return;
+		if (this._holdOperationForCompaction(operation)) return;
 
 		// Build messages array (custom message if any, then user message)
 		const messages: AgentMessage[] = [];
@@ -2478,11 +2822,20 @@ export class AgentSession {
 		// Emit before_agent_start extension event
 		let systemPrompt = this._baseSystemPrompt;
 		if (this._extensionRunner) {
-			const result = await this._extensionRunner.emitBeforeAgentStart(
-				expandedText,
-				currentImages,
-				this._baseSystemPrompt,
-			);
+			let result: BeforeAgentStartResult;
+			if (operation?.entry.beforeAgentStartPrepared) {
+				result = operation.entry.beforeAgentStartResult;
+			} else {
+				result = await this._extensionRunner.emitBeforeAgentStart(
+					expandedText,
+					currentImages,
+					this._baseSystemPrompt,
+				);
+				if (operation) {
+					operation.entry.beforeAgentStartPrepared = true;
+					operation.entry.beforeAgentStartResult = result;
+				}
+			}
 			// Add all custom messages from extensions
 			if (result?.messages) {
 				for (const msg of result.messages) {
@@ -2498,24 +2851,22 @@ export class AgentSession {
 			}
 			systemPrompt = result?.systemPrompt ?? systemPrompt;
 		}
-		// Keep the nudge in the system instructions, not in the user's agreement or feedback.
-		if (this._automationTurn?.nudge) systemPrompt += `\n\n${guardNudge}`;
-		this.agent.setSystemPrompt(systemPrompt);
-
-		const promptPromise = this.agent.prompt(messages);
-		if (onDispatch) {
-			let promptFailed = false;
-			void promptPromise.catch(() => {
-				promptFailed = true;
-			});
-			// Let an immediately rejected prompt win the race. Once the agent has had a
-			// chance to reject, the handoff is safe without waiting for the whole run.
-			queueMicrotask(() => {
-				if (!promptFailed) onDispatch();
-			});
+		if (!this._isCompactionInputOperationActive(operation)) return;
+		if (operation) {
+			operation.entry.preparedDispatchMessages = messages;
+			operation.entry.preparedDispatchSystemPrompt = systemPrompt;
+		} else if (this._compactionInputHoldActive && !this._compactionInputDraining) {
+			// Immediate/legacy callers do not have a reservation object. Preserve the
+			// already-prepared payload if compaction began while their hook was pending.
+			const entry = this._createCompactionInput(expandedText, currentImages, options, true, false);
+			entry.preparedDispatchMessages = messages;
+			entry.preparedDispatchSystemPrompt = systemPrompt;
+			this._enqueueCompactionInput(entry);
+			await entry.done;
+			return;
 		}
-		await promptPromise;
-		await this._waitForAutomaticFollowUps();
+		if (this._holdOperationForCompaction(operation)) return;
+		await dispatch(messages, systemPrompt);
 	}
 
 	/** Whether prompt() can execute this command synchronously without holding it. */
@@ -2612,17 +2963,21 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
-		const holdForCompaction = this._compactionInputDraining || (this._compactionInputHoldActive && !this.isStreaming);
-		if (holdForCompaction) {
-			await this._holdCompactionInput(
+		const useReservation = !this.isStreaming || this._compactionInputDraining;
+		if (useReservation) {
+			const entry = this._createCompactionInput(
 				expandedText,
 				images,
-				{
-					expandPromptTemplates: false,
-					streamingBehavior: "steer",
-				},
-				false,
+				{ expandPromptTemplates: false, streamingBehavior: "steer" },
+				true,
+				true,
 			);
+			if (this._compactionInputDraining || (this._compactionInputHoldActive && !this.isStreaming)) {
+				this._enqueueCompactionInput(entry);
+			} else {
+				this._startCompactionInputOperation(entry);
+			}
+			await entry.dispatch;
 			return;
 		}
 		await this._queueSteer(expandedText, images);
@@ -2645,17 +3000,21 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
-		const holdForCompaction = this._compactionInputDraining || (this._compactionInputHoldActive && !this.isStreaming);
-		if (holdForCompaction) {
-			await this._holdCompactionInput(
+		const useReservation = !this.isStreaming || this._compactionInputDraining;
+		if (useReservation) {
+			const entry = this._createCompactionInput(
 				expandedText,
 				images,
-				{
-					expandPromptTemplates: false,
-					streamingBehavior: "followUp",
-				},
-				false,
+				{ expandPromptTemplates: false, streamingBehavior: "followUp" },
+				true,
+				true,
 			);
+			if (this._compactionInputDraining || (this._compactionInputHoldActive && !this.isStreaming)) {
+				this._enqueueCompactionInput(entry);
+			} else {
+				this._startCompactionInputOperation(entry);
+			}
+			await entry.dispatch;
 			return;
 		}
 		await this._queueFollowUp(expandedText, images);
@@ -2797,6 +3156,25 @@ export class AgentSession {
 		});
 	}
 
+	/** Held entries that have not been handed to the agent can still be inspected or cleared. */
+	private _cancellableCompactionInputs(): HeldCompactionInput[] {
+		const entries = new Map<number, HeldCompactionInput>();
+		for (const entry of this._compactionInputQueue) entries.set(entry.id, entry);
+		for (const entry of this._compactionInputEntries.values()) {
+			if (entry.superseded && !entry.dispatchStarted && !entry.dispatched) entries.set(entry.id, entry);
+		}
+		return [...entries.values()]
+			.filter(
+				(entry) =>
+					!entry.dispatchStarted && !entry.dispatched && entry.state !== "cancelled" && entry.state !== "settled",
+			)
+			.sort((a, b) => a.id - b.id);
+	}
+
+	private _compactionInputPayload(entry: HeldCompactionInput): { text: string; images?: ImageContent[] } {
+		return { text: entry.text, images: entry.images ? [...entry.images] : undefined };
+	}
+
 	/**
 	 * Clear all queued messages and return them.
 	 * Useful for restoring to editor when user aborts.
@@ -2808,14 +3186,39 @@ export class AgentSession {
 		steeringMessages: Array<{ text: string; images?: ImageContent[] }>;
 		followUpMessages: Array<{ text: string; images?: ImageContent[] }>;
 	} {
-		const steeringMessages = this._steeringMessages.map((message) => ({
-			text: message.text,
-			images: message.images ? [...message.images] : undefined,
-		}));
-		const followUpMessages = this._followUpMessages.map((message) => ({
-			text: message.text,
-			images: message.images ? [...message.images] : undefined,
-		}));
+		const held = this._cancellableCompactionInputs();
+		if (held.length > 0) {
+			const heldIds = new Set(held.map((entry) => entry.id));
+			this._compactionInputQueue = this._compactionInputQueue.filter((entry) => !heldIds.has(entry.id));
+			for (const entry of held) {
+				entry.resolvePreparation();
+				entry.superseded = true;
+				entry.state = "cancelled";
+				entry.rejectDispatch(new Error("Queued message cleared"));
+				entry.rejectDone(new Error("Queued message cleared"));
+				if (this._compactionInputEntries.get(entry.id) === entry) this._compactionInputEntries.delete(entry.id);
+			}
+		}
+		const heldSteering = held
+			.filter((entry) => entry.options?.streamingBehavior !== "followUp")
+			.map((entry) => this._compactionInputPayload(entry));
+		const heldFollowUp = held
+			.filter((entry) => entry.options?.streamingBehavior === "followUp")
+			.map((entry) => this._compactionInputPayload(entry));
+		const steeringMessages = [
+			...this._steeringMessages.map((message) => ({
+				text: message.text,
+				images: message.images ? [...message.images] : undefined,
+			})),
+			...heldSteering,
+		];
+		const followUpMessages = [
+			...this._followUpMessages.map((message) => ({
+				text: message.text,
+				images: message.images ? [...message.images] : undefined,
+			})),
+			...heldFollowUp,
+		];
 		const steering = steeringMessages.map((message) => message.text);
 		const followUp = followUpMessages.map((message) => message.text);
 		this._steeringMessages = [];
@@ -2826,27 +3229,39 @@ export class AgentSession {
 
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
-		return this._steeringMessages.length + this._followUpMessages.length;
+		return this._steeringMessages.length + this._followUpMessages.length + this._cancellableCompactionInputs().length;
 	}
 
 	/** Get pending steering message text (read-only compatibility view). */
 	getSteeringMessages(): readonly string[] {
-		return this._steeringMessages.map((message) => message.text);
+		const held = this._cancellableCompactionInputs()
+			.filter((entry) => entry.options?.streamingBehavior !== "followUp")
+			.map((entry) => entry.text);
+		return [...this._steeringMessages.map((message) => message.text), ...held];
 	}
 
 	/** Get pending follow-up message text (read-only compatibility view). */
 	getFollowUpMessages(): readonly string[] {
-		return this._followUpMessages.map((message) => message.text);
+		const held = this._cancellableCompactionInputs()
+			.filter((entry) => entry.options?.streamingBehavior === "followUp")
+			.map((entry) => entry.text);
+		return [...this._followUpMessages.map((message) => message.text), ...held];
 	}
 
 	/** Get full pending steering payloads, including inline image attachments. */
 	getSteeringMessagePayloads(): readonly { text: string; images?: ImageContent[] }[] {
-		return this._steeringMessages;
+		const held = this._cancellableCompactionInputs()
+			.filter((entry) => entry.options?.streamingBehavior !== "followUp")
+			.map((entry) => this._compactionInputPayload(entry));
+		return [...this._steeringMessages, ...held];
 	}
 
 	/** Get full pending follow-up payloads, including inline image attachments. */
 	getFollowUpMessagePayloads(): readonly { text: string; images?: ImageContent[] }[] {
-		return this._followUpMessages;
+		const held = this._cancellableCompactionInputs()
+			.filter((entry) => entry.options?.streamingBehavior === "followUp")
+			.map((entry) => this._compactionInputPayload(entry));
+		return [...this._followUpMessages, ...held];
 	}
 
 	get resourceLoader(): ResourceLoader {
@@ -2859,6 +3274,16 @@ export class AgentSession {
 	async abort(): Promise<void> {
 		this.invalidateAutomationDraft();
 		this._automationTurn?.abort.abort();
+		if (
+			this._autoCompactionAbortController ||
+			this._compactionInputHoldActive ||
+			this._compactionInputDraining ||
+			this._compactionInputDrainPromise ||
+			this._compactionInputQueue.length > 0 ||
+			this._automaticContinuationTimers.size > 0
+		) {
+			this._cancelAutoCompactionForLifecycle("Session aborted");
+		}
 		this.abortRetry();
 		// Like abortRetry(), release prompt() callers waiting for automatic context recovery.
 		this._resolveRecovery();
@@ -3321,12 +3746,49 @@ export class AgentSession {
 		}
 	}
 
+	private _cancelAutomaticContinuations(): void {
+		for (const timer of this._automaticContinuationTimers) clearTimeout(timer);
+		this._automaticContinuationTimers.clear();
+	}
+
+	private _isAutoCompactionCurrent(controller: AbortController, generation: number): boolean {
+		return (
+			this._autoCompactionAbortController === controller &&
+			this._autoCompactionGeneration === generation &&
+			!controller.signal.aborted
+		);
+	}
+
+	/** Invalidate an old compaction before aborting or changing sessions. */
+	private _cancelAutoCompactionForLifecycle(reason: string): void {
+		this._autoCompactionGeneration++;
+		this._sessionLifecycleGeneration++;
+		const controller = this._autoCompactionAbortController;
+		this._autoCompactionAbortController = undefined;
+		controller?.abort();
+		this._compactionInputHoldActive = false;
+		this._compactionInputDrainGeneration++;
+		this._compactionInputDraining = false;
+		this._compactionInputDrainPromise = undefined;
+		this._rejectCompactionInputs(new Error(reason), true, true);
+		this._cancelAutomaticContinuations();
+	}
+
 	/**
 	 * Cancel in-progress compaction (manual or auto).
 	 */
 	abortCompaction(): void {
 		this._compactionAbortController?.abort();
-		this._autoCompactionAbortController?.abort();
+		if (
+			this._autoCompactionAbortController ||
+			this._compactionInputHoldActive ||
+			this._compactionInputDraining ||
+			this._compactionInputDrainPromise ||
+			this._compactionInputQueue.length ||
+			this._automaticContinuationTimers.size
+		) {
+			this._cancelAutoCompactionForLifecycle("Auto-compaction cancelled");
+		}
 	}
 
 	/**
@@ -3589,15 +4051,21 @@ export class AgentSession {
 		requestWillFollow = false,
 	): Promise<void> {
 		const settings = this.settingsManager.getCompactionSettings();
+		this._cancelAutomaticContinuations();
+		const abortController = new AbortController();
+		const autoCompactionGeneration = ++this._autoCompactionGeneration;
+		this._autoCompactionAbortController = abortController;
 
 		// Set the session hold before notifying listeners: a start-event listener can
 		// submit input synchronously, and that input must not reach the old context.
-		this._compactionInputHoldActive = true;
-		this._autoCompactionAbortController = new AbortController();
-		this._emit({ type: "auto_compaction_start", reason });
+		this._beginCompactionInputHold();
 		let compactionInstalled = false;
+		let heldInputDrain: Promise<boolean> | undefined;
 
 		try {
+			// Keep notification inside the cleanup region: a synchronous listener
+			// exception must reject held input and clear the hold/controller.
+			this._emit({ type: "auto_compaction_start", reason });
 			if (!this.model) {
 				this._emitAutoCompactionEnd({
 					type: "auto_compaction_end",
@@ -3609,6 +4077,7 @@ export class AgentSession {
 			}
 
 			const apiKey = await this._modelRegistry.getApiKey(this.model);
+			if (!this._isAutoCompactionCurrent(abortController, autoCompactionGeneration)) return;
 			if (!apiKey) {
 				this._emitAutoCompactionEnd({
 					type: "auto_compaction_end",
@@ -3641,8 +4110,9 @@ export class AgentSession {
 					preparation,
 					branchEntries: pathEntries,
 					customInstructions: undefined,
-					signal: this._autoCompactionAbortController.signal,
+					signal: abortController.signal,
 				})) as SessionBeforeCompactResult | undefined;
+				if (!this._isAutoCompactionCurrent(abortController, autoCompactionGeneration)) return;
 
 				if (extensionResult?.cancel) {
 					this._emitAutoCompactionEnd({
@@ -3678,7 +4148,7 @@ export class AgentSession {
 					this.model,
 					apiKey,
 					undefined,
-					this._autoCompactionAbortController.signal,
+					abortController.signal,
 					this.sessionId,
 				);
 				summary = compactResult.summary;
@@ -3687,7 +4157,8 @@ export class AgentSession {
 				details = compactResult.details;
 			}
 
-			if (this._autoCompactionAbortController.signal.aborted) {
+			if (!this._isAutoCompactionCurrent(abortController, autoCompactionGeneration)) return;
+			if (abortController.signal.aborted) {
 				this._emitAutoCompactionEnd({
 					type: "auto_compaction_end",
 					result: undefined,
@@ -3720,6 +4191,7 @@ export class AgentSession {
 					fromExtension,
 				});
 			}
+			if (!this._isAutoCompactionCurrent(abortController, autoCompactionGeneration)) return;
 
 			const result: CompactionResult = {
 				summary,
@@ -3772,9 +4244,10 @@ export class AgentSession {
 			);
 
 			if (shouldContinue) {
-				this._scheduleAutomaticContinuation("Agent failed to continue after compaction");
+				this._scheduleAutomaticContinuation("Agent failed to continue after compaction", () => heldInputDrain);
 			}
 		} catch (error) {
+			if (!this._isAutoCompactionCurrent(abortController, autoCompactionGeneration)) return;
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
 			this._emitAutoCompactionEnd(
 				{
@@ -3790,12 +4263,20 @@ export class AgentSession {
 				compactionInstalled,
 			);
 		} finally {
-			this._autoCompactionAbortController = undefined;
-			this._compactionInputHoldActive = false;
-			if (compactionInstalled) {
-				this._releaseCompactionInputs();
-			} else {
-				this._rejectCompactionInputs(new Error("Auto-compaction did not complete"));
+			// A stale run must never clear or release the next session's hold.
+			if (
+				this._autoCompactionAbortController === abortController &&
+				this._autoCompactionGeneration === autoCompactionGeneration
+			) {
+				this._autoCompactionAbortController = undefined;
+				this._compactionInputHoldActive = false;
+				if (compactionInstalled) {
+					if (this._compactionInputDraining || this._compactionInputQueue.length > 0) {
+						heldInputDrain = this._releaseCompactionInputs();
+					}
+				} else {
+					this._rejectCompactionInputs(new Error("Auto-compaction did not complete"));
+				}
 			}
 		}
 	}
