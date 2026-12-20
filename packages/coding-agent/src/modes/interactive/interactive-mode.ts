@@ -38,7 +38,12 @@ import {
 } from "@dreb/tui";
 import { spawn, spawnSync } from "child_process";
 import { APP_NAME, getAgentDir, getAuthPath, getDebugLogPath, getUpdateInstruction, VERSION } from "../../config.js";
-import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../core/agent-session.js";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	parseSkillBlock,
+	promptDispatchCallback,
+} from "../../core/agent-session.js";
 import { BuddyManager, checkOllama } from "../../core/buddy/buddy-manager.js";
 import { Rarity, Stat } from "../../core/buddy/buddy-types.js";
 import { BuddyController } from "../../core/buddy/index.js";
@@ -254,6 +259,10 @@ export class InteractiveMode {
 	// Messages queued while compaction is running
 	private compactionQueuedMessages: CompactionQueuedMessage[] = [];
 	private compactionFlushPromise: Promise<void> | undefined;
+	private compactionInputSequence = 0;
+	private compactionRestoreQueue: Array<{ text: string; sequence: number }> = [];
+	private compactionRestoreScheduled = false;
+	private compactionRestoreGeneration = 0;
 
 	// Shutdown state
 	private shutdownRequested = false;
@@ -3691,6 +3700,9 @@ export class InteractiveMode {
 			}
 			return 0;
 		}
+		// A dequeue/Escape has already restored these inputs. Advance the generation
+		// so their session rejection handlers do not restore duplicate copies.
+		this.compactionRestoreGeneration++;
 		const queuedText = allQueued.join("\n\n");
 		const currentText = options?.currentText ?? this.editor.getText();
 		const combinedText = [queuedText, currentText].filter((t) => t.trim()).join("\n\n");
@@ -3703,7 +3715,23 @@ export class InteractiveMode {
 		return allQueued.length;
 	}
 
+	private scheduleCompactionRestore(text: string, sequence: number): void {
+		this.compactionRestoreQueue.push({ text, sequence });
+		if (this.compactionRestoreScheduled) return;
+		this.compactionRestoreScheduled = true;
+		queueMicrotask(() => {
+			this.compactionRestoreScheduled = false;
+			const restored = this.compactionRestoreQueue.splice(0).sort((a, b) => a.sequence - b.sequence);
+			const queuedText = restored.map((message) => message.text).join("\n\n");
+			const currentText = this.editor.getText();
+			this.editor.setText([queuedText, currentText].filter((value) => value.trim()).join("\n\n"));
+			this.updatePendingMessagesDisplay();
+		});
+	}
+
 	private queueCompactionMessage(text: string, mode: "steer" | "followUp"): void {
+		const sequence = this.compactionInputSequence++;
+		const restoreGeneration = this.compactionRestoreGeneration;
 		this.editor.addToHistory?.(text);
 		this.editor.setText("");
 		if (this.session.isAutoCompactionInProgress) {
@@ -3712,11 +3740,17 @@ export class InteractiveMode {
 			// be able to start a turn after compaction, while later input can steer or
 			// follow up behind that run. Explicit session.steer()/followUp() callers
 			// retain their queue-only behavior when no later raw prompt needs a turn.
-			const delivery =
-				mode === "followUp"
-					? this.session.prompt(text, { streamingBehavior: "followUp" })
-					: this.session.prompt(text);
+			let dispatched = false;
+			const delivery = this.session.prompt(text, {
+				...(mode === "followUp" ? { streamingBehavior: "followUp" as const } : {}),
+				[promptDispatchCallback]: () => {
+					dispatched = true;
+				},
+			});
 			void delivery.catch((error) => {
+				if (!dispatched && restoreGeneration === this.compactionRestoreGeneration) {
+					this.scheduleCompactionRestore(text, sequence);
+				}
 				this.showError(`Failed to send queued message: ${error instanceof Error ? error.message : String(error)}`);
 				this.updatePendingMessagesDisplay();
 			});
@@ -3822,22 +3856,18 @@ export class InteractiveMode {
 			const agentStarted = new Promise<void>((resolve) => {
 				notifyAgentStarted = resolve;
 			});
-			const unsubscribeFromAgent = this.agent?.subscribe((event) => {
-				if (event.type === "agent_start") notifyAgentStarted?.();
-			});
-			const promptOutcome = this.session.prompt(firstPrompt.text).then(
-				() => ({ status: "fulfilled" as const }),
-				(error: unknown) => ({ status: "rejected" as const, error }),
-			);
-			let handoff: "started" | "settled";
-			try {
-				handoff = await Promise.race([
-					agentStarted.then(() => "started" as const),
-					promptOutcome.then(() => "settled" as const),
-				]);
-			} finally {
-				unsubscribeFromAgent?.();
-			}
+			const promptOutcome = this.session
+				.prompt(firstPrompt.text, {
+					[promptDispatchCallback]: () => notifyAgentStarted?.(),
+				})
+				.then(
+					() => ({ status: "fulfilled" as const }),
+					(error: unknown) => ({ status: "rejected" as const, error }),
+				);
+			const handoff = await Promise.race([
+				agentStarted.then(() => "started" as const),
+				promptOutcome.then(() => "settled" as const),
+			]);
 			if (handoff === "settled") {
 				const outcome = await promptOutcome;
 				if (outcome.status === "rejected") {

@@ -160,6 +160,29 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.replaceMessages([user, assistant]);
 	}
 
+	function captureRequestContexts(): string[][] {
+		const requestContexts: string[][] = [];
+		session.agent.streamFn = (_requestModel, context) => {
+			requestContexts.push(context.messages.map((message) => noticeText(message)));
+			const stream = new MockAssistantStream();
+			const message = createAssistant("stop");
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+			});
+			return stream;
+		};
+		return requestContexts;
+	}
+
+	function runAutoCompactionForTest(reason: "overflow" | "threshold", willRetry: boolean): Promise<void> {
+		return (
+			session as unknown as {
+				_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<void>;
+			}
+		)._runAutoCompaction(reason, willRetry);
+	}
+
 	/** Reject every request for its size, as a gateway body-size limit does. Returns the request count. */
 	function rejectEveryRequestForSize(): () => number {
 		let callCount = 0;
@@ -2525,5 +2548,192 @@ describe("AgentSession auto-compaction queue resume", () => {
 			expect(sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(1);
 			expect(session.isCompacting).toBe(false);
 		});
+	});
+
+	it("cancels a fired continuation handoff without stale continuation or pending recovery", async () => {
+		seedConversation(createAssistant("error", "prompt is too long"));
+		let releaseInput!: () => void;
+		const input = new Promise<void>((resolve) => {
+			releaseInput = resolve;
+		});
+		const extensionRunner = {
+			hasHandlers: vi.fn((event: string) => event === "input"),
+			emitInput: vi.fn(() => input.then(() => ({ action: "handled" as const }))),
+			emit: vi.fn().mockResolvedValue({}),
+			emitBeforeAgentStart: vi.fn().mockResolvedValue({}),
+			getCommand: vi.fn(),
+			createCommandContext: vi.fn(),
+			emitError: vi.fn(),
+		};
+		(session as unknown as { _extensionRunner: typeof extensionRunner })._extensionRunner = extensionRunner;
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		const warningSpy = vi.spyOn(session, "warnInSession").mockImplementation(() => {});
+
+		await runAutoCompactionForTest("overflow", true);
+		const prompted = session.prompt("post-release prompt");
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(100);
+
+		const internals = session as unknown as {
+			_automaticContinuationTimers: Set<unknown>;
+			_automaticContinuationHandoffs: Set<unknown>;
+			_recoveryPromise: Promise<void>;
+			_recoveryResolve: () => void;
+		};
+		expect(internals._automaticContinuationTimers.size).toBe(0);
+		expect(internals._automaticContinuationHandoffs.size).toBe(1);
+		const recovery = Promise.withResolvers<void>();
+		internals._recoveryPromise = recovery.promise;
+		internals._recoveryResolve = recovery.resolve;
+		let recoverySettled = false;
+		void recovery.promise.then(() => {
+			recoverySettled = true;
+		});
+		const rejection = expect(prompted).rejects.toThrow("Auto-compaction cancelled");
+
+		session.abortCompaction();
+		releaseInput();
+		await rejection;
+		await recovery.promise;
+		await Promise.resolve();
+		expect(recoverySettled).toBe(true);
+
+		await vi.advanceTimersByTimeAsync(100);
+		expect(continueSpy).not.toHaveBeenCalled();
+		expect(warningSpy).not.toHaveBeenCalled();
+	});
+
+	it("delivers held queue-only input through continuation without a later prompt", async () => {
+		seedConversation(createAssistant("stop"));
+		compactGate.hold();
+		const requestContexts = captureRequestContexts();
+		const compacting = runAutoCompactionForTest("threshold", false);
+		await vi.advanceTimersByTimeAsync(0);
+		const heldSteer = session.steer("held steer");
+		compactGate.release();
+		await compacting;
+		await heldSteer;
+		await vi.advanceTimersByTimeAsync(100);
+		await session.agent.waitForIdle();
+
+		expect(requestContexts).toHaveLength(1);
+		expect(requestContexts[0].some((text) => text.includes("held steer"))).toBe(true);
+		expect(session.pendingMessageCount).toBe(0);
+	});
+
+	it.each(["steer", "followUp"] as const)("keeps post-release %s input ahead of a later raw prompt", async (mode) => {
+		seedConversation(createAssistant("stop"));
+		compactGate.hold();
+		const requestContexts = captureRequestContexts();
+		const compacting = runAutoCompactionForTest("threshold", false);
+		await vi.advanceTimersByTimeAsync(0);
+		const heldInput = mode === "followUp" ? session.followUp("queue first") : session.steer("queue first");
+		compactGate.release();
+		await compacting;
+		await heldInput;
+		const later = session.prompt("later prompt");
+		await later;
+		await vi.advanceTimersByTimeAsync(100);
+		await session.agent.waitForIdle();
+
+		const requestOrder = requestContexts.flat();
+		expect(requestOrder.indexOf("queue first")).toBeLessThan(requestOrder.indexOf("later prompt"));
+	});
+
+	it("keeps pre-prepared prompts in arrival order during a drain", async () => {
+		seedConversation(createAssistant("stop"));
+		let releaseA!: () => void;
+		let releaseB!: () => void;
+		const gateA = new Promise<void>((resolve) => {
+			releaseA = resolve;
+		});
+		const gateB = new Promise<void>((resolve) => {
+			releaseB = resolve;
+		});
+		const extensionRunner = {
+			hasHandlers: vi.fn(() => false),
+			emitInput: vi.fn().mockResolvedValue({ action: "continue" }),
+			emit: vi.fn().mockResolvedValue({}),
+			emitBeforeAgentStart: vi.fn((text: string) => (text === "A" ? gateA : gateB).then(() => ({}))),
+			getCommand: vi.fn(),
+			createCommandContext: vi.fn(),
+			emitError: vi.fn(),
+		};
+		(session as unknown as { _extensionRunner: typeof extensionRunner })._extensionRunner = extensionRunner;
+		let finishFirstRun!: () => void;
+		const firstRun = new Promise<void>((resolve) => {
+			finishFirstRun = resolve;
+		});
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+			session.agent.state.isStreaming = true;
+			await firstRun;
+			session.agent.state.isStreaming = false;
+		});
+		const steerSpy = vi.spyOn(session.agent, "steer").mockImplementation(() => {});
+		const originalA = session.prompt("A");
+		const originalB = session.prompt("B");
+		for (let i = 0; i < 20 && extensionRunner.emitBeforeAgentStart.mock.calls.length < 2; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+		expect(extensionRunner.emitBeforeAgentStart).toHaveBeenCalledTimes(2);
+
+		compactGate.hold();
+		const compacting = runAutoCompactionForTest("threshold", false);
+		await vi.advanceTimersByTimeAsync(0);
+		compactGate.release();
+		await compacting;
+
+		releaseB();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(promptSpy).not.toHaveBeenCalled();
+
+		releaseA();
+		for (let i = 0; i < 20 && promptSpy.mock.calls.length === 0; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+		expect(promptSpy).toHaveBeenCalledTimes(1);
+		expect(JSON.stringify(promptSpy.mock.calls[0][0])).toContain("A");
+		for (let i = 0; i < 20 && steerSpy.mock.calls.length === 0; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+		}
+		expect(noticeText(steerSpy.mock.calls[0]?.[0])).toBe("B");
+		finishFirstRun();
+		await Promise.all([originalA, originalB]);
+		await vi.advanceTimersByTimeAsync(100);
+	});
+
+	it("delivers queue-only input submitted by a successful compaction end listener", async () => {
+		seedConversation(createAssistant("stop"));
+		const requestContexts = captureRequestContexts();
+		let endDelivery: Promise<void> | undefined;
+		session.subscribe((event) => {
+			if (event.type !== "auto_compaction_end" || !event.result) return;
+			endDelivery = session.steer("end-event steer");
+		});
+		await runAutoCompactionForTest("threshold", false);
+		await endDelivery;
+		await vi.advanceTimersByTimeAsync(100);
+		await session.agent.waitForIdle();
+
+		expect(requestContexts).toHaveLength(1);
+		expect(requestContexts[0].some((text) => text.includes("end-event steer"))).toBe(true);
+	});
+
+	it("preserves arrival order across queue-only delivery modes", async () => {
+		seedConversation(createAssistant("stop"));
+		compactGate.hold();
+		const requestContexts = captureRequestContexts();
+		const compacting = runAutoCompactionForTest("threshold", false);
+		await vi.advanceTimersByTimeAsync(0);
+		const first = session.followUp("follow first");
+		const second = session.steer("steer second");
+		compactGate.release();
+		await compacting;
+		await Promise.all([first, second]);
+		await vi.advanceTimersByTimeAsync(100);
+		await session.agent.waitForIdle();
+
+		const requestOrder = requestContexts.flat();
+		expect(requestOrder.indexOf("follow first")).toBeLessThan(requestOrder.indexOf("steer second"));
 	});
 });

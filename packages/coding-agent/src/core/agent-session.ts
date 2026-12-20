@@ -281,6 +281,9 @@ export interface ExtensionBindings {
 	onError?: ExtensionErrorListener;
 }
 
+/** @internal Identifies the exact prompt handoff for interactive callers. Symbol keys are not RPC-serialized. */
+export const promptDispatchCallback = Symbol("dreb.promptDispatchCallback");
+
 /** Options for AgentSession.prompt() */
 export interface PromptOptions {
 	/** Whether to expand file-based prompt templates (default: true) */
@@ -291,6 +294,8 @@ export interface PromptOptions {
 	streamingBehavior?: "steer" | "followUp";
 	/** Source of input for extension input event handlers. Defaults to "interactive". */
 	source?: InputSource;
+	/** @internal Called immediately before this exact prompt is handed to the agent. */
+	[promptDispatchCallback]?: (messages: AgentMessage[]) => void;
 }
 
 type BeforeAgentStartResult = Awaited<ReturnType<ExtensionRunner["emitBeforeAgentStart"]>>;
@@ -327,8 +332,6 @@ interface HeldCompactionInput {
 	/** Invalidates an older asynchronous preparation when input is held or cancelled. */
 	operation: number;
 	superseded: boolean;
-	/** Original recovery/input work is settled by abort rather than rejected as a new held item. */
-	preserveOnLifecycle: boolean;
 	/** Resolves when the previous preparation attempt has stopped using this entry. */
 	preparationDone: Promise<void>;
 	resolvePreparation: () => void;
@@ -338,6 +341,14 @@ interface CompactionInputOperation {
 	entry: HeldCompactionInput;
 	id: number;
 	resolvePreparation: () => void;
+	/** Identifies the drain that owns this operation, if any. */
+	drainGeneration?: number;
+}
+
+interface AutomaticContinuationHandoff {
+	started: boolean;
+	cancelled: boolean;
+	compaction: boolean;
 }
 
 /** Result from cycleModel() */
@@ -421,8 +432,9 @@ export class AgentSession {
 	private _autoCompactionEndGeneration = 0;
 	private _autoCompactionEndAllowInput = false;
 	private _compactionLifecycleCancellationInProgress = false;
-	private _sessionLifecycleGeneration = 0;
 	private _automaticContinuationTimers = new Set<ReturnType<typeof setTimeout>>();
+	/** Scheduled or active automatic continuations, including fired handoffs still awaiting input. */
+	private _automaticContinuationHandoffs = new Set<AutomaticContinuationHandoff>();
 	/** Serializes auto-compaction checks so two never run concurrently. */
 	private _autoCompactionChain: Promise<void> = Promise.resolve();
 	/** Holds new input until the active auto-compaction has replaced the context. */
@@ -1186,7 +1198,7 @@ export class AgentSession {
 		settleHeldInputs = true,
 	): void {
 		this._autoCompactionEndGeneration = this._autoCompactionGeneration;
-		const unsuccessful = !compactionInstalled && (!event.result || event.aborted || event.errorMessage !== undefined);
+		const unsuccessful = !compactionInstalled;
 		if (settleHeldInputs && unsuccessful) {
 			this._rejectCompactionInputs(
 				event.errorMessage
@@ -1534,34 +1546,63 @@ export class AgentSession {
 	private _scheduleAutomaticContinuation(
 		failurePrefix: string,
 		getHeldInputDrain?: () => Promise<boolean> | undefined,
+		compaction = false,
 	): void {
 		this._automaticContinuations++;
-		const lifecycleGeneration = this._sessionLifecycleGeneration;
 		const autoCompactionGeneration = this._autoCompactionGeneration;
-		const isCurrent = () =>
-			lifecycleGeneration === this._sessionLifecycleGeneration &&
-			autoCompactionGeneration === this._autoCompactionGeneration;
+		const isCurrent = () => autoCompactionGeneration === this._autoCompactionGeneration;
+		const handoff: AutomaticContinuationHandoff = { started: false, cancelled: false, compaction };
+		const settle = () => {
+			this._automaticContinuationHandoffs.delete(handoff);
+		};
+		const handleError = (err: unknown) => {
+			settle();
+			this._resolveRecovery();
+			this.warnInSession(`${failurePrefix}: ${err instanceof Error ? err.message : String(err)}`);
+		};
 		const runContinuation = () => {
-			if (!isCurrent()) return;
+			if (handoff.cancelled || !isCurrent()) {
+				settle();
+				return;
+			}
 			// A released prompt or another active run owns the continuation. Leave
 			// recovery pending so that run's agent_end can settle it, without warning
 			// or steering a session-visible message into the live turn.
-			if (this.agent.state.isStreaming) return;
-			this.agent.continue().catch((err) => {
-				this._resolveRecovery();
-				this.warnInSession(`${failurePrefix}: ${err instanceof Error ? err.message : String(err)}`);
-			});
+			if (this.agent.state.isStreaming) {
+				settle();
+				return;
+			}
+			handoff.started = true;
+			try {
+				const continuation = this.agent.continue();
+				void continuation.then(
+					() => settle(),
+					(err) => handleError(err),
+				);
+			} catch (err) {
+				handleError(err);
+			}
 		};
 		const timer = setTimeout(() => {
 			this._automaticContinuationTimers.delete(timer);
-			if (!isCurrent()) return;
-			const heldInputDrain = getHeldInputDrain?.();
+			if (handoff.cancelled || !isCurrent()) {
+				settle();
+				return;
+			}
+			let heldInputDrain: Promise<boolean> | undefined;
+			try {
+				heldInputDrain = getHeldInputDrain?.();
+			} catch (err) {
+				handleError(err);
+				return;
+			}
 			if (heldInputDrain) {
 				// The held input may still be preparing, or may already have finished.
 				// Its dispatch result determines whether a separate continuation is needed.
 				void heldInputDrain.then(
 					(startedRun) => {
 						if (!startedRun) runContinuation();
+						else settle();
 					},
 					() => runContinuation(),
 				);
@@ -1570,6 +1611,32 @@ export class AgentSession {
 			runContinuation();
 		}, 100);
 		this._automaticContinuationTimers.add(timer);
+		this._automaticContinuationHandoffs.add(handoff);
+	}
+
+	/** Start delivery for queue-only input released into an idle compacted agent. */
+	private _continueAfterCompactionInput(): void {
+		if (this.agent.state.isStreaming) return;
+		const handoff: AutomaticContinuationHandoff = { started: true, cancelled: false, compaction: true };
+		this._automaticContinuationHandoffs.add(handoff);
+		this._automaticContinuations++;
+		const settle = () => {
+			this._automaticContinuationHandoffs.delete(handoff);
+		};
+		const handleError = (err: unknown) => {
+			settle();
+			if (this.agent.state.isStreaming) return;
+			this._resolveRecovery();
+			this.warnInSession(
+				`Agent failed to continue after compaction: ${err instanceof Error ? err.message : String(err)}`,
+			);
+		};
+		try {
+			const continuation = this.agent.continue();
+			void continuation.then(settle, handleError);
+		} catch (err) {
+			handleError(err);
+		}
 	}
 
 	/** Resolve the pending retry promise */
@@ -2327,7 +2394,6 @@ export class AgentSession {
 			state: "preparing",
 			operation: 0,
 			superseded: false,
-			preserveOnLifecycle: false,
 			preparationDone: Promise.resolve(),
 			resolvePreparation: () => undefined,
 		};
@@ -2355,13 +2421,10 @@ export class AgentSession {
 		text: string,
 		images: ImageContent[] | undefined,
 		options: PromptOptions | undefined,
-		waitForCompletion = true,
-		prepared = true,
-		queueOnly = false,
 	): Promise<void> {
-		const entry = this._createCompactionInput(text, images, options, prepared, queueOnly);
+		const entry = this._createCompactionInput(text, images, options);
 		this._enqueueCompactionInput(entry);
-		return waitForCompletion ? entry.done : entry.dispatch;
+		return entry.done;
 	}
 
 	/** Move an already-preparing reservation into the hold without creating a second caller promise. */
@@ -2381,7 +2444,6 @@ export class AgentSession {
 			if (entry.state === "settled" || entry.state === "cancelled") continue;
 			if (entry.dispatchStarted || entry.dispatched) {
 				// The original prompt/agent run already owns its abort settlement path.
-				entry.preserveOnLifecycle = true;
 				continue;
 			}
 			entry.compactionGeneration = this._autoCompactionGeneration;
@@ -2400,14 +2462,18 @@ export class AgentSession {
 
 	/** Redirect an older operation to the hold as soon as it reaches a safe checkpoint. */
 	private _holdOperationForCompaction(operation: CompactionInputOperation | undefined): boolean {
-		if (
-			!operation ||
-			!this._compactionInputHoldActive ||
-			this._compactionInputDraining ||
-			operation.entry.allowFailedCompactionEnd
-		) {
-			return false;
+		if (!operation || operation.entry.allowFailedCompactionEnd) return false;
+		const ownsCurrentDrain =
+			operation.drainGeneration !== undefined && operation.drainGeneration === this._compactionInputDrainGeneration;
+		if (this._compactionInputDraining) {
+			if (ownsCurrentDrain) return false;
+			// The compaction finally block clears the hold before the drain finishes.
+			// Older operations must still rejoin that drain rather than dispatching
+			// against the newly installed context out of arrival order.
+			this._holdExistingCompactionInput(operation.entry, operation);
+			return true;
 		}
+		if (!this._compactionInputHoldActive) return false;
 		this._holdExistingCompactionInput(operation.entry, operation);
 		return true;
 	}
@@ -2416,7 +2482,7 @@ export class AgentSession {
 	 * Start one preparation attempt for a reservation. A held entry may first wait for
 	 * the older attempt to stop, preventing duplicate extension hooks or dispatch.
 	 */
-	private _startCompactionInputOperation(entry: HeldCompactionInput, held = false): void {
+	private _startCompactionInputOperation(entry: HeldCompactionInput, held = false, drainGeneration?: number): void {
 		const previousPreparation = entry.preparationDone;
 		const previousOperationId = entry.operation;
 		// An idle-origin operation may still be in its first input hook. Wait for
@@ -2425,7 +2491,12 @@ export class AgentSession {
 		const waitForPrevious = held && previousOperationId > 0;
 		const id = previousOperationId + 1;
 		const preparation = Promise.withResolvers<void>();
-		const operation: CompactionInputOperation = { entry, id, resolvePreparation: preparation.resolve };
+		const operation: CompactionInputOperation = {
+			entry,
+			id,
+			resolvePreparation: preparation.resolve,
+			drainGeneration,
+		};
 		const activate = (): boolean => {
 			if (entry.state === "cancelled" || entry.state === "settled") return false;
 			if (entry.dispatched || entry.dispatchStarted) return false;
@@ -2619,7 +2690,7 @@ export class AgentSession {
 						needsDefaultBehavior && !entry.options?.streamingBehavior
 							? { ...entry.options, streamingBehavior: "steer" as const }
 							: entry.options;
-					this._startCompactionInputOperation(entry, true);
+					this._startCompactionInputOperation(entry, true, drainGeneration);
 					try {
 						await entry.dispatch;
 					} catch {
@@ -2656,7 +2727,7 @@ export class AgentSession {
 			entry.resolvePreparation();
 			entry.superseded = true;
 			entry.state = "cancelled";
-			if (lifecycle && (entry.preserveOnLifecycle || entry.dispatchStarted || entry.dispatched)) {
+			if (lifecycle && (entry.dispatchStarted || entry.dispatched)) {
 				// Abort/compaction cancellation settles work already handed to the agent;
 				// newly submitted, undispatched held input receives the visible rejection.
 				entry.resolveDispatch();
@@ -2792,8 +2863,19 @@ export class AgentSession {
 	): Promise<void> {
 		if (!this._isCompactionInputOperationActive(operation)) return;
 		if (this._holdOperationForCompaction(operation)) return;
-		if (this.isStreaming || queueOnly) {
-			const streamingBehavior = options?.streamingBehavior ?? (queueOnly ? "steer" : undefined);
+		const compactionContinuationActive =
+			this._hasCompactionContinuationHandoff() && (this.isStreaming || this.agent.hasQueuedMessages());
+		if (this.isStreaming || queueOnly || compactionContinuationActive) {
+			const defaultStreamingBehavior =
+				!queueOnly &&
+				compactionContinuationActive &&
+				this._steeringMessages.length === 0 &&
+				this._followUpMessages.length > 0
+					? "followUp"
+					: "steer";
+			const streamingBehavior =
+				options?.streamingBehavior ??
+				(queueOnly || compactionContinuationActive ? defaultStreamingBehavior : undefined);
 			if (!streamingBehavior) {
 				throw new Error(
 					"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
@@ -2804,6 +2886,16 @@ export class AgentSession {
 				await this._queueFollowUp(expandedText, currentImages);
 			} else {
 				await this._queueSteer(expandedText, currentImages);
+			}
+			if (
+				queueOnly &&
+				!this.isStreaming &&
+				this._compactionInputDraining &&
+				this._automaticContinuationHandoffs.size === 0
+			) {
+				// Start immediately so later input steers behind this run instead of being
+				// queued into a different agent queue ahead of it.
+				this._continueAfterCompactionInput();
 			}
 			onDispatch?.(false);
 			return;
@@ -2816,15 +2908,17 @@ export class AgentSession {
 			if (operation && onDispatch) operation.entry.dispatchStarted = true;
 			this.agent.setSystemPrompt(systemPrompt);
 			const promptPromise = this.agent.prompt(messagesToSend);
-			if (onDispatch) {
+			if (onDispatch || options?.[promptDispatchCallback]) {
 				let promptFailed = false;
 				void promptPromise.catch(() => {
 					promptFailed = true;
 				});
 				// Let an immediately rejected prompt win the race. Once the agent has had a
-				// chance to reject, the handoff is safe without waiting for the whole run.
+				// chance to reject, the exact handoff is safe without waiting for the whole run.
 				queueMicrotask(() => {
-					if (!promptFailed) onDispatch(true);
+					if (promptFailed) return;
+					options?.[promptDispatchCallback]?.(messagesToSend);
+					onDispatch?.(true);
 				});
 			}
 			await promptPromise;
@@ -3311,6 +3405,10 @@ export class AgentSession {
 		this._steeringMessages = [];
 		this._followUpMessages = [];
 		this.agent.clearAllQueues();
+		const hadPendingContinuation =
+			this._automaticContinuationTimers.size > 0 || this._hasPendingAutomaticContinuation();
+		this._cancelAutomaticContinuations();
+		if (hadPendingContinuation && !this.isStreaming) this._resolveRecovery();
 		return { steering, followUp, steeringMessages, followUpMessages };
 	}
 
@@ -3368,7 +3466,8 @@ export class AgentSession {
 				this._compactionInputDraining ||
 				this._compactionInputDrainPromise ||
 				this._compactionInputQueue.length > 0 ||
-				this._automaticContinuationTimers.size > 0
+				this._automaticContinuationTimers.size > 0 ||
+				this._hasPendingAutomaticContinuation()
 			) {
 				this._cancelAutoCompactionForLifecycle("Session aborted");
 			}
@@ -3836,9 +3935,31 @@ export class AgentSession {
 		}
 	}
 
+	private _hasCompactionContinuationHandoff(): boolean {
+		for (const handoff of this._automaticContinuationHandoffs) {
+			if (handoff.compaction) return true;
+		}
+		return false;
+	}
+
+	private _hasPendingAutomaticContinuation(): boolean {
+		for (const handoff of this._automaticContinuationHandoffs) {
+			if (!handoff.started && !handoff.cancelled) return true;
+		}
+		return false;
+	}
+
 	private _cancelAutomaticContinuations(): void {
 		for (const timer of this._automaticContinuationTimers) clearTimeout(timer);
 		this._automaticContinuationTimers.clear();
+		for (const handoff of [...this._automaticContinuationHandoffs]) {
+			if (!handoff.started) {
+				// A fired timer may already be awaiting its input handoff. Mark it
+				// cancelled so its eventual callback cannot start a stale continuation.
+				handoff.cancelled = true;
+				this._automaticContinuationHandoffs.delete(handoff);
+			}
+		}
 	}
 
 	private _isAutoCompactionCurrent(controller: AbortController, generation: number): boolean {
@@ -3871,7 +3992,6 @@ export class AgentSession {
 		} finally {
 			try {
 				this._autoCompactionGeneration++;
-				this._sessionLifecycleGeneration++;
 				const controller = this._autoCompactionAbortController;
 				this._autoCompactionAbortController = undefined;
 				controller?.abort();
@@ -3901,7 +4021,8 @@ export class AgentSession {
 			this._compactionInputDraining ||
 			this._compactionInputDrainPromise ||
 			this._compactionInputQueue.length ||
-			this._automaticContinuationTimers.size
+			this._automaticContinuationTimers.size ||
+			this._hasPendingAutomaticContinuation()
 		) {
 			this._cancelAutoCompactionForLifecycle("Auto-compaction cancelled");
 		}
@@ -4281,15 +4402,6 @@ export class AgentSession {
 			}
 
 			if (!this._isAutoCompactionCurrent(abortController, autoCompactionGeneration)) return;
-			if (abortController.signal.aborted) {
-				this._emitAutoCompactionEnd({
-					type: "auto_compaction_end",
-					result: undefined,
-					aborted: true,
-					willRetry: requestWillFollow,
-				});
-				return;
-			}
 
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension);
 			const newEntries = this.sessionManager.getEntries();
@@ -4370,8 +4482,10 @@ export class AgentSession {
 			if (!this._isAutoCompactionCurrent(abortController, autoCompactionGeneration)) return;
 
 			if (shouldContinue) {
-				this._scheduleAutomaticContinuation("Agent failed to continue after compaction", () =>
-					this._waitForCompactionInputHandoff(),
+				this._scheduleAutomaticContinuation(
+					"Agent failed to continue after compaction",
+					() => this._waitForCompactionInputHandoff(),
+					true,
 				);
 			}
 		} catch (error) {
