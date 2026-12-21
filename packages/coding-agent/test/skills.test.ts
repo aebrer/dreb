@@ -646,8 +646,8 @@ describe("skills", () => {
 			);
 			const implementVerification = implementMode.slice(implementMode.indexOf("### Step 7i"));
 			const fixMode = body.slice(body.indexOf("## Fix Mode"));
-			const fixExecution = fixMode.slice(fixMode.indexOf("### Step 6f"), fixMode.indexOf("### Step 7f"));
-			const fixVerification = fixMode.slice(fixMode.indexOf("### Step 7f"));
+			const fixExecution = fixMode.slice(fixMode.indexOf("### Step 5f"), fixMode.indexOf("### Step 6f"));
+			const fixVerification = fixMode.slice(fixMode.indexOf("### Step 6f"));
 
 			expect(sharedRules).toContain("These rules apply in both implement and fix modes");
 			expect(sharedRules).toContain("The parent model owns implementation reasoning");

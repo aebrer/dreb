@@ -156,15 +156,7 @@ Find the review (`<!-- mach6-review -->`) and assessment (`<!-- mach6-assessment
 
 Read ALL PR comments, find review/assessment comments, present the merge blockers from the latest assessment comment, and ask which to fix.
 
-### Step 5f: Batch sizing
-
-- **Simple fixes** (typos, naming, imports): ~10 per batch
-- **Moderate fixes** (logic changes, refactors): ~6 per batch
-- **Complex fixes** (architecture, new features): ~3 per batch
-
-If more than batch size, fix first batch and tell user to re-run.
-
-### Step 6f: Implement fixes
+### Step 5f: Implement fixes
 
 For each authorized finding, the parent must verify the assessment against the current code, decide the exact fix, identify affected files and patterns, and define the regression tests and validation before editing or delegating.
 
@@ -184,7 +176,7 @@ Do not ask `feature-dev` to determine the design. Resolve ambiguity before deleg
 
 Defer only review-surfaced items that are factually valid but outside the authoritative PR scope. User-approved requirements are in scope. Update task tracking per finding.
 
-### Step 7f: Verify
+### Step 6f: Verify
 
 After all `feature-dev` agents complete:
 - Run tests and linting
