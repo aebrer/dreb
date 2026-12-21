@@ -226,10 +226,110 @@ describe("replay-based compaction summarization", () => {
 		expect(result.summary).toContain("Rolled back summary");
 		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
 		// Rolled-back messages join the kept tail: firstKeptEntryId moves to the
-		// first rolled-back message (index 0 after dropping four trailing ones).
-		expect(result.firstKeptEntryId).toBe("entry-0");
+		// first rolled-back message (index 1 after dropping four trailing ones;
+		// message 0 stays in the replayed prefix).
+		expect(result.firstKeptEntryId).toBe("entry-1");
 		const replayed = completeSimpleMock.mock.calls[0][1].messages;
 		expect(replayed).toHaveLength(2); // one kept prefix message + instruction
+		expect(JSON.stringify(replayed[0])).toContain("message 0");
+	});
+
+	it("never starts the kept tail at a toolResult when rolling back", async () => {
+		completeSimpleMock.mockResolvedValue(summaryResponse("## Goal\nTool tail summary"));
+		// Window fits only the user message and the assistant tool call; the
+		// tool result and trailing user message roll back. The boundary must
+		// snap back to the assistant so the call/result pair stays verbatim.
+		const messages: AgentMessage[] = [
+			userMessage(`u0: ${"x".repeat(2000)}`),
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "x" } }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "reasoning-model",
+				usage: {
+					input: 10,
+					output: 10,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 20,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: Date.now(),
+			},
+			{
+				role: "toolResult",
+				toolCallId: "tc1",
+				toolName: "read",
+				content: [{ type: "text", text: "x".repeat(2000) }],
+				isError: false,
+				timestamp: Date.now(),
+			},
+			userMessage(`u3: ${"x".repeat(2000)}`),
+		];
+		const tightSettings: CompactionSettings = { enabled: true, reserveTokens: 1000, keepRecentTokens: 20000 };
+
+		const result = await compact(
+			makePreparation(messages, tightSettings),
+			createModel(true),
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			makeReplay({ contextWindow: 2000 }),
+		);
+
+		expect(result.summary).toContain("Tool tail summary");
+		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+		// First rolled-back message is the toolResult (index 2); the kept tail
+		// starts at the preceding assistant tool call (index 1) instead.
+		expect(result.firstKeptEntryId).toBe("entry-1");
+		const replayed = completeSimpleMock.mock.calls[0][1].messages;
+		expect(replayed).toHaveLength(3); // user + assistant + instruction
+	});
+
+	it("falls back when no valid cut point precedes a rolled-back toolResult", async () => {
+		completeSimpleMock
+			.mockResolvedValueOnce(summaryResponse("## Goal\nReplay summary"))
+			.mockResolvedValueOnce(summaryResponse("## Goal\nFallback summary"));
+		// Only the first toolResult fits the replay; the boundary walk runs off
+		// the front of messagesToSummarize, so the replay is discarded.
+		const messages: AgentMessage[] = [
+			{
+				role: "toolResult",
+				toolCallId: "tc0",
+				toolName: "read",
+				content: [{ type: "text", text: "x".repeat(2000) }],
+				isError: false,
+				timestamp: Date.now(),
+			},
+			{
+				role: "toolResult",
+				toolCallId: "tc1",
+				toolName: "read",
+				content: [{ type: "text", text: "x".repeat(2000) }],
+				isError: false,
+				timestamp: Date.now(),
+			},
+			userMessage(`u2: ${"x".repeat(2000)}`),
+		];
+		const tightSettings: CompactionSettings = { enabled: true, reserveTokens: 1000, keepRecentTokens: 20000 };
+
+		const result = await compact(
+			makePreparation(messages, tightSettings),
+			createModel(true),
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			makeReplay({ contextWindow: 2000 }),
+		);
+
+		expect(result.summary).toContain("Fallback summary");
+		expect(completeSimpleMock).toHaveBeenCalledTimes(2);
+		expect(completeSimpleMock.mock.calls[1][1].systemPrompt).toBe(SUMMARIZATION_SYSTEM_PROMPT);
+		expect(result.firstKeptEntryId).toBe("kept-entry");
 	});
 
 	it("falls back when the replay does not fit even fully rolled back", async () => {

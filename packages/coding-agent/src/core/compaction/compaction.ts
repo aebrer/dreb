@@ -870,10 +870,28 @@ export async function compact(
 			sessionId,
 		);
 		if (replayed) {
-			summary = replayed.text;
+			// The kept tail must start at the first rolled-back message, at a
+			// valid cut point: never at a toolResult, whose tool call would be
+			// summarized away and orphan the result. Walk back to the preceding
+			// assistant (or other valid) message so the call/result pair is
+			// kept verbatim. If the walk runs off the front of
+			// messagesToSummarize, discard the replay and fall back to the
+			// serialization path with the original firstKeptEntryId.
+			let boundaryValid = true;
 			if (replayed.rolledBackCount > 0) {
-				const rolledBackId = summarizeEntryIds[messagesToSummarize.length - replayed.rolledBackCount - 1];
-				if (rolledBackId) effectiveFirstKeptEntryId = rolledBackId;
+				let keptIndex = messagesToSummarize.length - replayed.rolledBackCount;
+				while (keptIndex >= 0 && messagesToSummarize[keptIndex].role === "toolResult") {
+					keptIndex--;
+				}
+				const keptId = keptIndex >= 0 ? summarizeEntryIds[keptIndex] : undefined;
+				if (keptId) {
+					effectiveFirstKeptEntryId = keptId;
+				} else {
+					boundaryValid = false;
+				}
+			}
+			if (boundaryValid) {
+				summary = replayed.text;
 			}
 		}
 	}
