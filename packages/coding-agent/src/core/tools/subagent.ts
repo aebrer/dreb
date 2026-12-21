@@ -2443,8 +2443,7 @@ export interface SubagentToolOptions {
 	defaultThinkingLevel?: () => ThinkingLevel;
 	/**
 	 * Maximum children this parent tool instance may run concurrently. Must be at least one.
-	 * Used for the model-visible description and, when `concurrencyGate` is omitted, to size a
-	 * fresh per-instance gate.
+	 * Used when `concurrencyGate` is omitted to size a fresh per-instance gate.
 	 */
 	maxConcurrentSubagents?: number;
 	/**
@@ -2717,7 +2716,7 @@ export function createSubagentToolDefinition(
 		description:
 			"Run focused, independent work in a child agent when the task matches that agent's defined role " +
 			"(Explore for concrete evidence gathering, Sandbox for isolated /tmp-only analysis). " +
-			`Supports \`task\` for a single task, \`tasks\` for parallel execution in one call (up to 8, max ${maxConcurrentSubagents} concurrent), ` +
+			"Supports `task` for a single task, `tasks` for parallel execution in one call (up to 8), " +
 			"and `chain` for a sequential pipeline with {previous} substitution. " +
 			"All subagents run in background — returns immediately, notifies on completion.",
 		promptSnippet: "Run role-matched work in independent child agents",

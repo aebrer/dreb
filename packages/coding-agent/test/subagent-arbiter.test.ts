@@ -939,7 +939,8 @@ describe("pre-spawn subagent arbitration", () => {
 					if (completedCount === 8) resolveCompleted();
 				},
 			});
-			expect(tool.description).toContain(`max ${expectedLimit} concurrent`);
+			expect(tool.description).toContain("(up to 8)");
+			expect(tool.description).not.toContain(`max ${expectedLimit} concurrent`);
 
 			await tool.execute(
 				"call",
