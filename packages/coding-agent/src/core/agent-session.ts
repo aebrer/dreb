@@ -449,6 +449,8 @@ export class AgentSession {
 	private _compactionInputEntries = new Map<number, HeldCompactionInput>();
 	private _nextCompactionInputId = 0;
 	private _compactionInputDrainGeneration = 0;
+	/** Incremented when a non-empty clear supersedes compaction input or continuation work. */
+	private _compactionInputClearGeneration = 0;
 	private _compactionInputHandoffStartedRun = false;
 	private _overflowRecoveryAttempted = false;
 
@@ -1540,6 +1542,51 @@ export class AgentSession {
 	}
 
 	/**
+	 * Settle recovery only after any active run and its queued agent events reach a
+	 * completion boundary. `isStreaming` alone is cleared before the session has
+	 * finished processing the corresponding `agent_end` event.
+	 */
+	private _resolveRecoveryAfterAgentEvents(): void {
+		const settle = () => {
+			if (!this.isStreaming && this._agentEventsInFlight === 0 && !this._hasPendingAutomaticContinuation()) {
+				this._resolveRecovery();
+			}
+		};
+		if (this.isStreaming || this._agentEventsInFlight > 0) {
+			const eventQueue = this._agentEventQueue;
+			void eventQueue.then(settle, settle);
+			return;
+		}
+		settle();
+	}
+
+	/** Restore ordinary queue ordering after a cancelled or failed compaction handoff. */
+	private _clearCompactionOrderingWhenIdle(): void {
+		const generation = this._autoCompactionGeneration;
+		const clear = () => {
+			if (generation !== this._autoCompactionGeneration) return;
+			if (
+				this._compactionInputHoldActive ||
+				this._compactionInputDraining ||
+				this._compactionInputDrainPromise ||
+				this.isStreaming ||
+				this._agentEventsInFlight > 0
+			) {
+				return;
+			}
+			this.agent.clearQueuedMessageOrdering();
+		};
+		const drain = this._compactionInputDrainPromise;
+		if (drain || this.isStreaming || this._agentEventsInFlight > 0) {
+			const waits: Promise<unknown>[] = [this.agent.waitForIdle(), this._agentEventQueue];
+			if (drain) waits.push(drain);
+			void Promise.allSettled(waits).then(clear, clear);
+			return;
+		}
+		clear();
+	}
+
+	/**
 	 * Continue the agent after an automatic compaction or a K3 context-tier upgrade. During context
 	 * recovery, prompt() keeps waiting until the continued run's agent_end is processed; if the
 	 * continuation cannot start, recovery ends here.
@@ -2442,6 +2489,8 @@ export class AgentSession {
 	/** Enroll every idle-origin, not-yet-dispatched input when compaction begins. */
 	private _beginCompactionInputHold(): void {
 		this._compactionInputHoldActive = true;
+		// Preserve the arrival order of any agent-level input that predates the hold.
+		this.agent.markQueuedMessagesOrdered();
 		for (const entry of [...this._compactionInputEntries.values()]) {
 			if (entry.state === "settled" || entry.state === "cancelled") continue;
 			if (entry.dispatchStarted || entry.dispatched) {
@@ -2866,8 +2915,14 @@ export class AgentSession {
 	): Promise<void> {
 		if (!this._isCompactionInputOperationActive(operation)) return;
 		if (this._holdOperationForCompaction(operation)) return;
+		const compactionOrdered =
+			this._compactionInputHoldActive ||
+			this._compactionInputDraining ||
+			this._hasCompactionContinuationHandoff() ||
+			this.agent.hasOrderedQueuedMessages();
 		const compactionContinuationActive =
-			this._hasCompactionContinuationHandoff() && (this.isStreaming || this.agent.hasQueuedMessages());
+			(this._hasCompactionContinuationHandoff() || this.agent.hasOrderedQueuedMessages()) &&
+			(this.isStreaming || this.agent.hasQueuedMessages());
 		if (this.isStreaming || queueOnly || compactionContinuationActive) {
 			const defaultStreamingBehavior =
 				!queueOnly &&
@@ -2886,13 +2941,15 @@ export class AgentSession {
 			}
 			if (operation && onDispatch) operation.entry.dispatchStarted = true;
 			if (streamingBehavior === "followUp") {
-				this._queueFollowUp(expandedText, currentImages);
+				this._queueFollowUp(expandedText, currentImages, compactionOrdered);
 			} else {
-				this._queueSteer(expandedText, currentImages);
+				this._queueSteer(expandedText, currentImages, compactionOrdered);
 			}
-			if (queueOnly && !this.isStreaming && this._compactionInputDraining) {
+			if (!this.isStreaming && (this._compactionInputDraining || this.agent.hasOrderedQueuedMessages())) {
 				// Take ownership of the first idle handoff before yielding so later input
 				// queues behind this run and clear/abort microtasks cannot split the handoff.
+				// Raw prompts need the same consumer as queue-only input; otherwise abort
+				// can cancel the only scheduled continuation and strand the queued message.
 				this._cancelCompactionContinuationHandoffs();
 				this._continueAfterCompactionInput();
 			}
@@ -3160,7 +3217,11 @@ export class AgentSession {
 			await entry.dispatch;
 			return;
 		}
-		this._queueSteer(expandedText, images);
+		this._queueSteer(
+			expandedText,
+			images,
+			this.agent.hasOrderedQueuedMessages() || this._hasCompactionContinuationHandoff(),
+		);
 	}
 
 	/**
@@ -3197,39 +3258,49 @@ export class AgentSession {
 			await entry.dispatch;
 			return;
 		}
-		this._queueFollowUp(expandedText, images);
+		this._queueFollowUp(
+			expandedText,
+			images,
+			this.agent.hasOrderedQueuedMessages() || this._hasCompactionContinuationHandoff(),
+		);
 	}
 
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
-	private _queueSteer(text: string, images?: ImageContent[]): void {
+	private _queueSteer(text: string, images?: ImageContent[], ordered = false): void {
 		this._steeringMessages.push({ text, images: images ? [...images] : undefined });
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
-		this.agent.steer({
-			role: "user",
-			content,
-			timestamp: Date.now(),
-		});
+		this.agent.steer(
+			{
+				role: "user",
+				content,
+				timestamp: Date.now(),
+			},
+			{ ordered },
+		);
 	}
 
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
-	private _queueFollowUp(text: string, images?: ImageContent[]): void {
+	private _queueFollowUp(text: string, images?: ImageContent[], ordered = false): void {
 		this._followUpMessages.push({ text, images: images ? [...images] : undefined });
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
-		this.agent.followUp({
-			role: "user",
-			content,
-			timestamp: Date.now(),
-		});
+		this.agent.followUp(
+			{
+				role: "user",
+				content,
+				timestamp: Date.now(),
+			},
+			{ ordered },
+		);
 	}
 
 	/**
@@ -3410,10 +3481,13 @@ export class AgentSession {
 		this._followUpMessages = [];
 		this.agent.clearAllQueues();
 		if (clearedMessages) {
+			// A non-empty clear also invalidates continuation work that has not been
+			// scheduled yet, including a synchronous auto_compaction_end listener.
+			this._compactionInputClearGeneration++;
 			const hadPendingContinuation =
 				this._automaticContinuationTimers.size > 0 || this._hasPendingAutomaticContinuation();
 			this._cancelAutomaticContinuations();
-			if (hadPendingContinuation && !this.isStreaming) this._resolveRecovery();
+			if (hadPendingContinuation) this._resolveRecoveryAfterAgentEvents();
 		}
 		return { steering, followUp, steeringMessages, followUpMessages };
 	}
@@ -3483,6 +3557,7 @@ export class AgentSession {
 			this._resolveRecovery();
 			this.agent.abort();
 			await this.agent.waitForIdle();
+			this._clearCompactionOrderingWhenIdle();
 		}
 	}
 
@@ -4020,10 +4095,11 @@ export class AgentSession {
 				this._compactionInputDrainPromise = undefined;
 				this._rejectCompactionInputs(new Error(reason), true, true);
 				this._cancelAutomaticContinuations();
-				// With no active run there is no later agent_end to settle recovery.
-				// Otherwise the active run owns that boundary, even when its continuation
-				// timer is cancelled.
-				if (!this.isStreaming) this._resolveRecovery();
+				this._clearCompactionOrderingWhenIdle();
+				// With no active run or queued event there is no later agent_end to settle
+				// recovery. Otherwise the active run/event boundary owns settlement, even
+				// when its continuation timer is cancelled.
+				this._resolveRecoveryAfterAgentEvents();
 			} finally {
 				this._compactionLifecycleCancellationInProgress = false;
 			}
@@ -4046,6 +4122,7 @@ export class AgentSession {
 		) {
 			this._cancelAutoCompactionForLifecycle("Auto-compaction cancelled");
 		}
+		this._clearCompactionOrderingWhenIdle();
 	}
 
 	/**
@@ -4308,6 +4385,7 @@ export class AgentSession {
 		requestWillFollow = false,
 	): Promise<void> {
 		const settings = this.settingsManager.getCompactionSettings();
+		const compactionInputClearGeneration = this._compactionInputClearGeneration;
 		this._cancelAutomaticContinuations();
 		this._compactionInputHandoffStartedRun = false;
 		// A previous compaction may still be draining input whose preparation is
@@ -4500,6 +4578,13 @@ export class AgentSession {
 			// An end-event listener may synchronously cancel this compaction. Do
 			// not capture the new generation and schedule stale continuation work.
 			if (!this._isAutoCompactionCurrent(abortController, autoCompactionGeneration)) return;
+			// A non-empty clear in that listener also supersedes the continuation that
+			// has not been scheduled yet. Empty clears deliberately leave it intact.
+			if (compactionInputClearGeneration !== this._compactionInputClearGeneration) {
+				this._cancelAutomaticContinuations();
+				this._resolveRecoveryAfterAgentEvents();
+				return;
+			}
 
 			if (shouldContinue) {
 				this._scheduleAutomaticContinuation(
@@ -4538,6 +4623,7 @@ export class AgentSession {
 					}
 				} else {
 					this._rejectCompactionInputs(new Error("Auto-compaction did not complete"));
+					this._clearCompactionOrderingWhenIdle();
 				}
 			}
 		}

@@ -106,7 +106,12 @@ describe("AgentSession mid-turn compaction", () => {
 	});
 
 	async function runToolLoop(
-		options: { compactionEnabled?: boolean; cancelCompaction?: boolean; queueDuringCompaction?: boolean } = {},
+		options: {
+			compactionEnabled?: boolean;
+			cancelCompaction?: boolean;
+			queueDuringCompaction?: boolean;
+			mixedQueueDuringCompaction?: boolean;
+		} = {},
 	) {
 		const baseModel = findModel("anthropic", "sonnet")!;
 		const model = { ...baseModel, contextWindow: 20_000 };
@@ -173,7 +178,15 @@ describe("AgentSession mid-turn compaction", () => {
 		agent.setTools([tool]);
 		const continueSpy = vi.spyOn(agent, "continue").mockResolvedValue();
 		const events: Array<{ type: string; willRetry?: boolean }> = [];
+		const queuedDeliveries: Promise<void>[] = [];
 		let queuedDeliveryError: unknown;
+		const trackDelivery = (delivery: Promise<void>) => {
+			queuedDeliveries.push(
+				delivery.catch((error) => {
+					queuedDeliveryError = error;
+				}),
+			);
+		};
 		session.subscribe((event) => {
 			if (event.type === "auto_compaction_start") events.push({ type: event.type });
 			if (event.type === "auto_compaction_end") {
@@ -182,15 +195,19 @@ describe("AgentSession mid-turn compaction", () => {
 					const delivery = event.willRetry
 						? session!.steer("queued during compaction")
 						: session!.prompt("queued during compaction");
-					void delivery.catch((error) => {
-						queuedDeliveryError = error;
-					});
+					trackDelivery(delivery);
+				}
+				if (options.mixedQueueDuringCompaction) {
+					trackDelivery(session!.followUp("held follow"));
+					trackDelivery(session!.steer("held steer"));
+					trackDelivery(session!.prompt("held raw"));
 				}
 			}
 		});
 
 		await session.prompt("start");
 		await new Promise((resolve) => setTimeout(resolve, 120));
+		await Promise.all(queuedDeliveries);
 		return { agent, continueSpy, events, requestContexts, requestModels, sessionManager, queuedDeliveryError };
 	}
 
@@ -218,6 +235,20 @@ describe("AgentSession mid-turn compaction", () => {
 		expect(toolCallIds).toEqual(["tool-1", "tool-2"]);
 		expect(toolResultIds).toEqual(["tool-1", "tool-2"]);
 		expect(result.sessionManager.getEntries().some((entry) => entry.type === "compaction")).toBe(true);
+	});
+
+	it("preserves mixed held input arrival order during mid-turn compaction", async () => {
+		const result = await runToolLoop({ mixedQueueDuringCompaction: true });
+		const requestOrder = result.requestContexts.flatMap((messages) => messages.map((message) => textOf(message)));
+		const firstIndex = (text: string) => requestOrder.findIndex((candidate) => candidate.includes(text));
+		const followUpIndex = firstIndex("held follow");
+		const steerIndex = firstIndex("held steer");
+		const rawIndex = firstIndex("held raw");
+
+		expect(result.queuedDeliveryError).toBeUndefined();
+		expect(followUpIndex).toBeGreaterThanOrEqual(0);
+		expect(steerIndex).toBeGreaterThan(followUpIndex);
+		expect(rawIndex).toBeGreaterThan(steerIndex);
 	});
 
 	it("does not compact mid-turn when automatic compaction is disabled", async () => {

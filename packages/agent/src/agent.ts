@@ -154,6 +154,13 @@ export interface AgentOptions {
 	onWarning?: (code: string, message: string) => void;
 }
 
+interface QueuedAgentMessage {
+	message: AgentMessage;
+	sequence: number;
+	ordered: boolean;
+	mode: "steer" | "followUp";
+}
+
 export class Agent {
 	private _state: AgentState = {
 		systemPrompt: "",
@@ -172,8 +179,9 @@ export class Agent {
 	private _beforeLlmCall?: (context: AgentContext, signal?: AbortSignal) => Promise<BeforeLlmCallResult | undefined>;
 	private convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 	private transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
-	private steeringQueue: AgentMessage[] = [];
-	private followUpQueue: AgentMessage[] = [];
+	private steeringQueue: QueuedAgentMessage[] = [];
+	private followUpQueue: QueuedAgentMessage[] = [];
+	private nextQueueSequence = 0;
 	private steeringMode: "all" | "one-at-a-time";
 	private followUpMode: "all" | "one-at-a-time";
 	public streamFn: StreamFn;
@@ -387,16 +395,26 @@ export class Agent {
 	 * Delivered after the current assistant turn finishes executing its tool calls,
 	 * before the next LLM call.
 	 */
-	steer(m: AgentMessage) {
-		this.steeringQueue.push(m);
+	steer(m: AgentMessage, options?: { ordered?: boolean }) {
+		this.steeringQueue.push({
+			message: m,
+			sequence: ++this.nextQueueSequence,
+			ordered: options?.ordered === true,
+			mode: "steer",
+		});
 	}
 
 	/**
 	 * Queue a follow-up message to be processed after the agent finishes.
 	 * Delivered only when agent has no more tool calls or steering messages.
 	 */
-	followUp(m: AgentMessage) {
-		this.followUpQueue.push(m);
+	followUp(m: AgentMessage, options?: { ordered?: boolean }) {
+		this.followUpQueue.push({
+			message: m,
+			sequence: ++this.nextQueueSequence,
+			ordered: options?.ordered === true,
+			mode: "followUp",
+		});
 	}
 
 	clearSteeringQueue() {
@@ -416,32 +434,82 @@ export class Agent {
 		return this.steeringQueue.length > 0 || this.followUpQueue.length > 0;
 	}
 
+	/** Mark existing queued input as part of an arrival-ordered compaction handoff. */
+	markQueuedMessagesOrdered(): void {
+		for (const entry of [...this.steeringQueue, ...this.followUpQueue]) entry.ordered = true;
+	}
+
+	hasOrderedQueuedMessages(): boolean {
+		return this.steeringQueue.some((entry) => entry.ordered) || this.followUpQueue.some((entry) => entry.ordered);
+	}
+
+	/** Restore ordinary queue behavior after a compaction handoff ends. */
+	clearQueuedMessageOrdering(): void {
+		for (const entry of [...this.steeringQueue, ...this.followUpQueue]) entry.ordered = false;
+	}
+
+	private queuedEntries(): QueuedAgentMessage[] {
+		return [...this.steeringQueue, ...this.followUpQueue].sort((a, b) => a.sequence - b.sequence);
+	}
+
+	private removeQueuedEntries(entries: QueuedAgentMessage[]): void {
+		const sequences = new Set(entries.map((entry) => entry.sequence));
+		this.steeringQueue = this.steeringQueue.filter((entry) => !sequences.has(entry.sequence));
+		this.followUpQueue = this.followUpQueue.filter((entry) => !sequences.has(entry.sequence));
+	}
+
 	private dequeueSteeringMessages(): AgentMessage[] {
+		const all = this.queuedEntries();
+		if (all.some((entry) => entry.ordered)) {
+			// A follow-up is a barrier for later steering while a compaction handoff
+			// is active. This keeps the model context in arrival order without
+			// changing the ordinary steering/follow-up priority outside that handoff.
+			if (all[0]?.mode === "followUp") return [];
+			const selected: QueuedAgentMessage[] = [];
+			for (const entry of all) {
+				if (entry.mode !== "steer") break;
+				selected.push(entry);
+				if (this.steeringMode === "one-at-a-time") break;
+			}
+			this.removeQueuedEntries(selected);
+			return selected.map((entry) => entry.message);
+		}
+
 		if (this.steeringMode === "one-at-a-time") {
 			if (this.steeringQueue.length > 0) {
 				const first = this.steeringQueue[0];
 				this.steeringQueue = this.steeringQueue.slice(1);
-				return [first];
+				return [first.message];
 			}
 			return [];
 		}
 
-		const steering = this.steeringQueue.slice();
+		const steering = this.steeringQueue.map((entry) => entry.message);
 		this.steeringQueue = [];
 		return steering;
 	}
 
 	private dequeueFollowUpMessages(): AgentMessage[] {
+		const all = this.queuedEntries();
+		if (all.some((entry) => entry.ordered)) {
+			// At the wind-down boundary, drain the ordered handoff in arrival order.
+			// This includes a follow-up that was held behind an earlier steering
+			// barrier, as well as any steering that arrived during wind-down.
+			const selected = this.followUpMode === "one-at-a-time" ? all.slice(0, 1) : all;
+			this.removeQueuedEntries(selected);
+			return selected.map((entry) => entry.message);
+		}
+
 		if (this.followUpMode === "one-at-a-time") {
 			if (this.followUpQueue.length > 0) {
 				const first = this.followUpQueue[0];
 				this.followUpQueue = this.followUpQueue.slice(1);
-				return [first];
+				return [first.message];
 			}
 			return [];
 		}
 
-		const followUp = this.followUpQueue.slice();
+		const followUp = this.followUpQueue.map((entry) => entry.message);
 		this.followUpQueue = [];
 		return followUp;
 	}
@@ -518,8 +586,27 @@ export class Agent {
 		}
 
 		// Queued input owns the next request regardless of the current tail role.
-		// Otherwise a user tail can continue the old context and let a later steering
-		// message overtake an earlier queued follow-up.
+		// Compaction-marked input uses one arrival-ordered path across both roles.
+		const ordered = this.queuedEntries();
+		if (ordered.some((entry) => entry.ordered)) {
+			const first = ordered[0];
+			const mode = first.mode;
+			const batchMode = mode === "steer" ? this.steeringMode : this.followUpMode;
+			const batch: QueuedAgentMessage[] = [];
+			for (const entry of ordered) {
+				if (entry.mode !== mode) break;
+				batch.push(entry);
+				if (batchMode === "one-at-a-time") break;
+			}
+			this.removeQueuedEntries(batch);
+			await this._runLoop(
+				batch.map((entry) => entry.message),
+				{ skipInitialSteeringPoll: true },
+			);
+			return;
+		}
+
+		// Otherwise retain the existing steering-first behavior for ordinary queues.
 		const queuedSteering = this.dequeueSteeringMessages();
 		if (queuedSteering.length > 0) {
 			await this._runLoop(queuedSteering, { skipInitialSteeringPoll: true });

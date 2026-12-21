@@ -393,6 +393,51 @@ describe("Agent", () => {
 		expect(requestTexts[0]).toContain("Queued follow-up");
 	});
 
+	it("continue() preserves ordered queue batching modes", async () => {
+		const run = async (queue: "steer" | "followUp") => {
+			const requestTexts: string[][] = [];
+			const agent = new Agent({
+				steeringMode: "all",
+				followUpMode: "all",
+				streamFn: (_model, context) => {
+					requestTexts.push(
+						context.messages.map((message) => {
+							if (typeof message.content === "string") return message.content;
+							return message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+						}),
+					);
+					const stream = new MockAssistantStream();
+					queueMicrotask(() => {
+						stream.push({ type: "done", reason: "stop", message: createAssistantMessage("Processed") });
+					});
+					return stream;
+				},
+			});
+			agent.replaceMessages([
+				{
+					role: "user",
+					content: [{ type: "text", text: "Initial" }],
+					timestamp: Date.now() - 10,
+				},
+			]);
+			for (const text of ["A", "B"]) {
+				agent[queue](
+					{
+						role: "user",
+						content: [{ type: "text", text }],
+						timestamp: Date.now(),
+					},
+					{ ordered: true },
+				);
+			}
+			await agent.continue();
+			return requestTexts;
+		};
+
+		expect(await run("steer")).toEqual([["Initial", "A", "B"]]);
+		expect(await run("followUp")).toEqual([["Initial", "A", "B"]]);
+	});
+
 	it("continue() should keep one-at-a-time steering semantics from assistant tail", async () => {
 		let responseCount = 0;
 		const agent = new Agent({
