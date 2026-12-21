@@ -1,0 +1,254 @@
+import type { AgentMessage, ThinkingLevel } from "@dreb/agent-core";
+import type { AssistantMessage, Model, Tool } from "@dreb/ai";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	type CompactionPreparation,
+	type CompactionSettings,
+	compact,
+	type ReplayContext,
+	SUMMARIZATION_SYSTEM_PROMPT,
+} from "../src/core/compaction/index.js";
+import { createFileOps } from "../src/core/compaction/utils.js";
+
+const { completeSimpleMock } = vi.hoisted(() => ({
+	completeSimpleMock: vi.fn(),
+}));
+
+vi.mock("@dreb/ai", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("@dreb/ai")>();
+	return {
+		...actual,
+		completeSimple: completeSimpleMock,
+	};
+});
+
+function createModel(reasoning: boolean): Model<"anthropic-messages"> {
+	return {
+		id: reasoning ? "reasoning-model" : "non-reasoning-model",
+		name: reasoning ? "Reasoning Model" : "Non-reasoning Model",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		baseUrl: "https://api.anthropic.com",
+		reasoning,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200000,
+		maxTokens: 8192,
+	};
+}
+
+function summaryResponse(text: string, stopReason: AssistantMessage["stopReason"] = "stop"): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "reasoning-model",
+		usage: {
+			input: 10,
+			output: 10,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 20,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason,
+		timestamp: Date.now(),
+	};
+}
+
+function userMessage(text: string): AgentMessage {
+	return { role: "user", content: text, timestamp: Date.now() };
+}
+
+const tools: Tool[] = [
+	{
+		name: "read",
+		description: "Read files",
+		parameters: { type: "object", properties: {} } as unknown as Tool["parameters"],
+	},
+];
+
+function makePreparation(messages: AgentMessage[], settings: CompactionSettings): CompactionPreparation {
+	return {
+		firstKeptEntryId: "kept-entry",
+		messagesToSummarize: messages,
+		summarizeEntryIds: messages.map((_, i) => `entry-${i}`),
+		turnPrefixMessages: [],
+		isSplitTurn: false,
+		tokensBefore: 1000,
+		fileOps: createFileOps(),
+		settings,
+	};
+}
+
+function makeReplay(overrides: Partial<ReplayContext> = {}): ReplayContext {
+	return {
+		systemPrompt: "REPLAY SYSTEM PROMPT",
+		tools,
+		thinkingLevel: "medium",
+		contextWindow: 200000,
+		hasTransformingExtensionHandlers: false,
+		...overrides,
+	};
+}
+
+const settings: CompactionSettings = { enabled: true, reserveTokens: 2000, keepRecentTokens: 20000 };
+
+describe("replay-based compaction summarization", () => {
+	beforeEach(() => {
+		completeSimpleMock.mockReset();
+	});
+
+	it("replays the session system prompt, tools, and thinking level with the instruction appended", async () => {
+		completeSimpleMock.mockResolvedValue(summaryResponse("## Goal\nReplayed summary"));
+
+		const result = await compact(
+			makePreparation([userMessage("first"), userMessage("second")], settings),
+			createModel(true),
+			"test-key",
+			undefined,
+			undefined,
+			"compaction-session-uuid",
+			makeReplay(),
+		);
+
+		expect(result.summary).toContain("Replayed summary");
+		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+		const [model, context, options] = completeSimpleMock.mock.calls[0];
+		expect(model.id).toBe("reasoning-model");
+		expect(context.systemPrompt).toBe("REPLAY SYSTEM PROMPT");
+		expect(context.tools).toEqual(tools);
+		expect(context.messages).toHaveLength(3);
+		expect(context.messages.at(-1)?.role).toBe("user");
+		expect(JSON.stringify(context.messages.at(-1))).toContain("Do not call any tools");
+		expect(options).toMatchObject({
+			maxTokens: 1600,
+			reasoning: "medium",
+			apiKey: "test-key",
+			sessionId: "compaction-session-uuid",
+		});
+	});
+
+	it("omits reasoning when the session thinking level is off", async () => {
+		completeSimpleMock.mockResolvedValue(summaryResponse("## Goal\nOff summary"));
+
+		await compact(
+			makePreparation([userMessage("first")], settings),
+			createModel(true),
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			makeReplay({ thinkingLevel: "off" as ThinkingLevel }),
+		);
+
+		expect(completeSimpleMock.mock.calls[0][2]).not.toHaveProperty("reasoning");
+	});
+
+	it("falls back to the serialization path when the replay response calls a tool", async () => {
+		completeSimpleMock
+			.mockResolvedValueOnce({
+				...summaryResponse(""),
+				content: [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "x" } }],
+			})
+			.mockResolvedValueOnce(summaryResponse("## Goal\nFallback summary"));
+
+		const result = await compact(
+			makePreparation([userMessage("first")], settings),
+			createModel(true),
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			makeReplay(),
+		);
+
+		expect(result.summary).toContain("Fallback summary");
+		expect(completeSimpleMock).toHaveBeenCalledTimes(2);
+		expect(completeSimpleMock.mock.calls[1][1].systemPrompt).toBe(SUMMARIZATION_SYSTEM_PROMPT);
+	});
+
+	it("falls back when the replay response is truncated or empty", async () => {
+		completeSimpleMock
+			.mockResolvedValueOnce(summaryResponse("partial", "length"))
+			.mockResolvedValueOnce(summaryResponse("## Goal\nFallback summary"));
+
+		const result = await compact(
+			makePreparation([userMessage("first")], settings),
+			createModel(true),
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			makeReplay(),
+		);
+
+		expect(result.summary).toContain("Fallback summary");
+		expect(completeSimpleMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("skips replay when extension context handlers are active", async () => {
+		completeSimpleMock.mockResolvedValue(summaryResponse("## Goal\nDefault summary"));
+
+		const result = await compact(
+			makePreparation([userMessage("first")], settings),
+			createModel(true),
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			makeReplay({ hasTransformingExtensionHandlers: true }),
+		);
+
+		expect(result.summary).toContain("Default summary");
+		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+		expect(completeSimpleMock.mock.calls[0][1].systemPrompt).toBe(SUMMARIZATION_SYSTEM_PROMPT);
+	});
+
+	it("rolls trailing messages back into the kept tail when the replay does not fit", async () => {
+		completeSimpleMock.mockResolvedValue(summaryResponse("## Goal\nRolled back summary"));
+		// reserveTokens 1000 -> summary budget 800. Window 2000 leaves ~1000
+		// tokens for prefix + instruction; five 500-token messages do not fit.
+		const messages = Array.from({ length: 5 }, (_, i) => userMessage(`message ${i}: ${"x".repeat(2000)}`));
+		const tightSettings: CompactionSettings = { enabled: true, reserveTokens: 1000, keepRecentTokens: 20000 };
+
+		const result = await compact(
+			makePreparation(messages, tightSettings),
+			createModel(true),
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			makeReplay({ contextWindow: 2000 }),
+		);
+
+		expect(result.summary).toContain("Rolled back summary");
+		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+		// Rolled-back messages join the kept tail: firstKeptEntryId moves to the
+		// first rolled-back message (index 0 after dropping four trailing ones).
+		expect(result.firstKeptEntryId).toBe("entry-0");
+		const replayed = completeSimpleMock.mock.calls[0][1].messages;
+		expect(replayed).toHaveLength(2); // one kept prefix message + instruction
+	});
+
+	it("falls back when the replay does not fit even fully rolled back", async () => {
+		completeSimpleMock.mockResolvedValue(summaryResponse("## Goal\nFallback summary"));
+		const tightSettings: CompactionSettings = { enabled: true, reserveTokens: 1000, keepRecentTokens: 20000 };
+
+		const result = await compact(
+			makePreparation([userMessage("first")], tightSettings),
+			createModel(true),
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			makeReplay({ contextWindow: 500 }),
+		);
+
+		// Summary budget (800) alone exceeds the window, so replay never runs.
+		expect(result.summary).toContain("Fallback summary");
+		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+		expect(completeSimpleMock.mock.calls[0][1].systemPrompt).toBe(SUMMARIZATION_SYSTEM_PROMPT);
+	});
+});

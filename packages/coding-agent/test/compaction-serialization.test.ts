@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { serializeConversation } from "../src/core/compaction/utils.js";
 
 describe("serializeConversation", () => {
-	it("should truncate long tool results", () => {
+	it("should serialize long tool results in full", () => {
 		const longContent = "x".repeat(5000);
 		const messages: Message[] = [
 			{
@@ -18,11 +18,8 @@ describe("serializeConversation", () => {
 
 		const result = serializeConversation(messages);
 
-		expect(result).toContain("[Tool result]:");
-		expect(result).toContain("[... 3000 more characters truncated]");
-		expect(result).not.toContain("x".repeat(3000));
-		// First 2000 chars should be present
-		expect(result).toContain("x".repeat(2000));
+		expect(result).toBe(`[Tool result]: ${longContent}`);
+		expect(result).not.toContain("truncated");
 	});
 
 	it("should not truncate short tool results", () => {

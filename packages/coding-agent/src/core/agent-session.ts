@@ -61,6 +61,7 @@ import {
 	estimateTokens,
 	generateBranchSummary,
 	prepareCompaction,
+	type ReplayContext,
 	shouldCompact,
 } from "./compaction/index.js";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.js";
@@ -2982,6 +2983,25 @@ export class AgentSession {
 	// =========================================================================
 
 	/**
+	 * Live session state for replay-based compaction summarization: the summary
+	 * request replays the prefix the server just prefilled on the last real
+	 * request, so the prefix cache hits. Undefined when no model is selected.
+	 */
+	private _replayContext(): ReplayContext | undefined {
+		if (!this.model) return undefined;
+		return {
+			systemPrompt: this.agent.state.systemPrompt,
+			tools: this.agent.state.tools,
+			thinkingLevel: this.agent.state.thinkingLevel,
+			contextWindow: this.model.contextWindow ?? 0,
+			hasTransformingExtensionHandlers: Boolean(
+				this._extensionRunner?.hasHandlers("context") ||
+					this._extensionRunner?.hasHandlers("before_provider_request"),
+			),
+		};
+	}
+
+	/**
 	 * Manually compact the session context.
 	 * Aborts current agent operation first.
 	 * @param customInstructions Optional instructions for the compaction summary
@@ -3056,6 +3076,7 @@ export class AgentSession {
 					customInstructions,
 					this._compactionAbortController.signal,
 					this.sessionId,
+					this._replayContext(),
 				);
 				summary = result.summary;
 				firstKeptEntryId = result.firstKeptEntryId;
@@ -3460,6 +3481,7 @@ export class AgentSession {
 					undefined,
 					this._autoCompactionAbortController.signal,
 					this.sessionId,
+					this._replayContext(),
 				);
 				summary = compactResult.summary;
 				firstKeptEntryId = compactResult.firstKeptEntryId;
