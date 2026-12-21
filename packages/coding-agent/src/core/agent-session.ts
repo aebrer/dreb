@@ -1443,6 +1443,15 @@ export class AgentSession {
 	private _scheduleAutomaticContinuation(failurePrefix: string): void {
 		this._automaticContinuations++;
 		setTimeout(() => {
+			if (this.agent.state.isStreaming) {
+				// A run already started against the compacted context (e.g. a message
+				// delivered at the compaction boundary). continue() would throw
+				// "Agent is already processing", and warning about it only misleads
+				// both the agent and the user. Skip silently; the in-flight run
+				// carries the compacted context.
+				this._resolveRecovery();
+				return;
+			}
 			this.agent.continue().catch((err) => {
 				this._resolveRecovery();
 				this.warnInSession(`${failurePrefix}: ${err instanceof Error ? err.message : String(err)}`);
