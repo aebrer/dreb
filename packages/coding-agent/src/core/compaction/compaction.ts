@@ -5,8 +5,8 @@
  * and after compaction the session is reloaded.
  */
 
-import type { AgentMessage } from "@dreb/agent-core";
-import type { AssistantMessage, Model, Usage } from "@dreb/ai";
+import type { AgentMessage, ThinkingLevel } from "@dreb/agent-core";
+import type { AssistantMessage, Model, Tool, Usage } from "@dreb/ai";
 import { completeSimple } from "@dreb/ai";
 import {
 	convertToLlm,
@@ -584,6 +584,115 @@ export async function generateSummary(
 	return textContent;
 }
 
+/**
+ * Live session state used to build a summary request that replays the exact
+ * prefix the server just prefilled on the last real request, so the prefix
+ * cache hits. Any mismatch (model switched mid-session, non-deterministic
+ * extension transforms) is a cache miss — never a wrong summary.
+ */
+export interface ReplayContext {
+	systemPrompt: string;
+	tools: Tool[];
+	thinkingLevel: ThinkingLevel;
+	contextWindow: number;
+	/** Extension `context` / `before_provider_request` handlers rewrite the
+	 * request, so a replayed prefix would diverge. Skip replay when active. */
+	hasTransformingExtensionHandlers: boolean;
+}
+
+interface ReplaySummaryResult {
+	text: string;
+	/** Number of trailing messagesToSummarize entries rolled back into the kept tail. */
+	rolledBackCount: number;
+}
+
+/**
+ * Try to summarize by replaying the live request prefix. Returns undefined
+ * when replay is unavailable or the response is not a clean summary, in
+ * which case the caller falls back to the default serialization path.
+ */
+async function tryReplaySummary(
+	currentMessages: AgentMessage[],
+	model: Model<any>,
+	reserveTokens: number,
+	apiKey: string,
+	replay: ReplayContext,
+	signal?: AbortSignal,
+	customInstructions?: string,
+	previousSummary?: string,
+	sessionId?: string,
+): Promise<ReplaySummaryResult | undefined> {
+	if (replay.hasTransformingExtensionHandlers || replay.contextWindow <= 0) return undefined;
+
+	const maxTokens = Math.floor(0.8 * reserveTokens);
+
+	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+	if (customInstructions) {
+		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+	}
+	let instructionText = "";
+	if (previousSummary) {
+		instructionText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
+	}
+	instructionText += `${basePrompt}\n\nDo not continue the task. Do not call any tools. Output only the structured summary.`;
+
+	// Roll trailing messages back until the replayed prefix plus instruction
+	// plus summary budget fits the window. Rolled-back messages join the kept
+	// tail verbatim (the caller moves firstKeptEntryId), so nothing is lost.
+	const instructionTokens = estimateTokens({
+		role: "user",
+		content: instructionText,
+		timestamp: Date.now(),
+	} as AgentMessage);
+	const replayMessages = currentMessages.slice();
+	let rolledBackCount = 0;
+	while (replayMessages.length > 0) {
+		const estimated = replayMessages.reduce((total, m) => total + estimateTokens(m), 0);
+		if (estimated + instructionTokens + maxTokens <= replay.contextWindow) break;
+		replayMessages.pop();
+		rolledBackCount++;
+	}
+	if (replayMessages.length === 0) return undefined;
+
+	let response: AssistantMessage;
+	try {
+		response = await completeSimple(
+			model,
+			{
+				systemPrompt: replay.systemPrompt,
+				messages: [
+					...convertToLlm(replayMessages),
+					{
+						role: "user" as const,
+						content: [{ type: "text" as const, text: instructionText }],
+						timestamp: Date.now(),
+					},
+				],
+				tools: replay.tools,
+			},
+			{
+				maxTokens,
+				signal,
+				apiKey,
+				...(replay.thinkingLevel === "off" ? {} : { reasoning: replay.thinkingLevel }),
+				...(sessionId ? { sessionId } : {}),
+			},
+		);
+	} catch {
+		return undefined;
+	}
+
+	if (response.stopReason !== "stop") return undefined;
+	if (response.content.some((c) => c.type === "toolCall")) return undefined;
+	const text = response.content
+		.filter((c): c is { type: "text"; text: string } => c.type === "text")
+		.map((c) => c.text)
+		.join("\n");
+	if (!text.trim()) return undefined;
+
+	return { text, rolledBackCount };
+}
+
 // ============================================================================
 // Compaction Preparation (for extensions)
 // ============================================================================
@@ -593,6 +702,9 @@ export interface CompactionPreparation {
 	firstKeptEntryId: string;
 	/** Messages that will be summarized and discarded */
 	messagesToSummarize: AgentMessage[];
+	/** Entry UUIDs parallel to `messagesToSummarize`, so a rolled-back trailing
+	 * message can be re-included in the kept tail by moving `firstKeptEntryId`. */
+	summarizeEntryIds: string[];
 	/** Messages that will be turned into turn prefix summary (if splitting) */
 	turnPrefixMessages: AgentMessage[];
 	/** Whether this is a split turn (cut point in middle of turn) */
@@ -645,9 +757,13 @@ export function prepareCompaction(
 
 	// Messages to summarize (will be discarded after summary)
 	const messagesToSummarize: AgentMessage[] = [];
+	const summarizeEntryIds: string[] = [];
 	for (let i = boundaryStart; i < historyEnd; i++) {
 		const msg = getMessageFromEntry(pathEntries[i]);
-		if (msg) messagesToSummarize.push(msg);
+		if (msg) {
+			messagesToSummarize.push(msg);
+			summarizeEntryIds.push(pathEntries[i].id);
+		}
 	}
 
 	// Messages for turn prefix summary (if splitting a turn)
@@ -679,6 +795,7 @@ export function prepareCompaction(
 	return {
 		firstKeptEntryId,
 		messagesToSummarize,
+		summarizeEntryIds,
 		turnPrefixMessages,
 		isSplitTurn: cutPoint.isSplitTurn,
 		tokensBefore,
@@ -721,10 +838,12 @@ export async function compact(
 	customInstructions?: string,
 	signal?: AbortSignal,
 	sessionId?: string,
+	replay?: ReplayContext,
 ): Promise<CompactionResult> {
 	const {
 		firstKeptEntryId,
 		messagesToSummarize,
+		summarizeEntryIds,
 		turnPrefixMessages,
 		isSplitTurn,
 		tokensBefore,
@@ -733,9 +852,51 @@ export async function compact(
 		settings,
 	} = preparation;
 
-	// Generate summaries (can be parallel if both needed) and merge into one
-	let summary: string;
+	// Replay-based summarization reuses the live request prefix so the server's
+	// prefix cache hits. Only the non-split path replays; split turns keep the
+	// serialization path so turn-prefix boundaries stay exact.
+	let effectiveFirstKeptEntryId = firstKeptEntryId;
+	let summary: string | undefined;
+	if (!isSplitTurn && replay) {
+		const replayed = await tryReplaySummary(
+			messagesToSummarize,
+			model,
+			settings.reserveTokens,
+			apiKey,
+			replay,
+			signal,
+			customInstructions,
+			previousSummary,
+			sessionId,
+		);
+		if (replayed) {
+			// The kept tail must start at the first rolled-back message, at a
+			// valid cut point: never at a toolResult, whose tool call would be
+			// summarized away and orphan the result. Walk back to the preceding
+			// assistant (or other valid) message so the call/result pair is
+			// kept verbatim. If the walk runs off the front of
+			// messagesToSummarize, discard the replay and fall back to the
+			// serialization path with the original firstKeptEntryId.
+			let boundaryValid = true;
+			if (replayed.rolledBackCount > 0) {
+				let keptIndex = messagesToSummarize.length - replayed.rolledBackCount;
+				while (keptIndex >= 0 && messagesToSummarize[keptIndex].role === "toolResult") {
+					keptIndex--;
+				}
+				const keptId = keptIndex >= 0 ? summarizeEntryIds[keptIndex] : undefined;
+				if (keptId) {
+					effectiveFirstKeptEntryId = keptId;
+				} else {
+					boundaryValid = false;
+				}
+			}
+			if (boundaryValid) {
+				summary = replayed.text;
+			}
+		}
+	}
 
+	// Generate summaries (can be parallel if both needed) and merge into one
 	if (isSplitTurn && turnPrefixMessages.length > 0) {
 		// Generate both summaries in parallel
 		const [historyResult, turnPrefixResult] = await Promise.all([
@@ -755,8 +916,8 @@ export async function compact(
 		]);
 		// Merge into single summary
 		summary = `${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`;
-	} else {
-		// Just generate history summary
+	} else if (summary === undefined) {
+		// Just generate history summary (default serialization path)
 		summary = await generateSummary(
 			messagesToSummarize,
 			model,
@@ -773,13 +934,13 @@ export async function compact(
 	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
 	summary += formatFileOperations(readFiles, modifiedFiles);
 
-	if (!firstKeptEntryId) {
+	if (!effectiveFirstKeptEntryId) {
 		throw new Error("First kept entry has no UUID - session may need migration");
 	}
 
 	return {
 		summary,
-		firstKeptEntryId,
+		firstKeptEntryId: effectiveFirstKeptEntryId,
 		tokensBefore,
 		details: { readFiles, modifiedFiles } as CompactionDetails,
 	};

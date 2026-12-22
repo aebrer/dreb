@@ -340,6 +340,51 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(events).toEqual([{ type: "auto_compaction_end", willRetry: true }]);
 	});
 
+	it("should hold an incoming prompt until in-flight compaction completes, then dispatch without warning", async () => {
+		seedConversation(createAssistant("error", "prompt is too long"));
+		const order: string[] = [];
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+			order.push("prompt_dispatched");
+		});
+		const warningSpy = vi.spyOn(session, "warnInSession");
+		session.subscribe((event) => {
+			if (event.type === "auto_compaction_end") order.push("compaction_end");
+		});
+
+		compactGate.hold();
+		const prompted = session.prompt("new work");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(promptSpy).not.toHaveBeenCalled();
+		expect(session.isCompacting).toBe(true);
+
+		compactGate.release();
+		await prompted;
+		await vi.advanceTimersByTimeAsync(100);
+
+		expect(order).toEqual(["compaction_end", "prompt_dispatched"]);
+		expect(warningSpy).not.toHaveBeenCalledWith(expect.stringContaining("failed to continue"));
+	});
+
+	it("should skip a scheduled continuation silently when a run is already in flight", async () => {
+		seedConversation(createAssistant("error", "prompt is too long"));
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		const warningSpy = vi.spyOn(session, "warnInSession");
+		const runAutoCompaction = (
+			session as unknown as {
+				_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<void>;
+			}
+		)._runAutoCompaction.bind(session);
+
+		await runAutoCompaction("overflow", true);
+		// A message delivered at the compaction boundary already started a run
+		// against the compacted context.
+		session.agent.state.isStreaming = true;
+		await vi.advanceTimersByTimeAsync(100);
+
+		expect(continueSpy).not.toHaveBeenCalled();
+		expect(warningSpy).not.toHaveBeenCalled();
+	});
+
 	it("should preserve overflow cleanup and continuation when unconditional continuation is disabled", async () => {
 		seedConversation(createAssistant("error", "prompt is too long"));
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
