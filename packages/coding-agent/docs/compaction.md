@@ -62,7 +62,7 @@ The setting never invents work: when the last message is a normally completed as
 
 1. **Find cut point**: Walk backwards from newest message, accumulating token estimates until `keepRecentTokens` (default 20k, configurable in `~/.dreb/agent/settings.json` or `<project-dir>/.dreb/settings.json`) is reached
 2. **Extract messages**: Collect messages from previous compaction (or start) up to cut point
-3. **Generate summary**: Call LLM to summarize with structured format
+3. **Generate summary**: Call LLM to summarize with structured format (prefix replay when available — see [How the Summary Request Is Built](#how-the-summary-request-is-built))
 4. **Append entry**: Save `CompactionEntry` with summary and `firstKeptEntryId`
 5. **Reload**: Session reloads, using summary + messages from `firstKeptEntryId` onwards
 
@@ -270,9 +270,20 @@ path/to/changed.ts
 </modified-files>
 ```
 
-### Message Serialization
+### How the Summary Request Is Built
 
-Before summarization, messages are serialized to text via [`serializeConversation()`](https://github.com/aebrer/dreb/blob/master/packages/coding-agent/src/core/compaction/utils.ts):
+By default, summarization **replays the live request prefix** instead of serializing the conversation into one cold prompt. The summary request is built like a real turn: the session's system prompt, tools, and thinking level, followed by the messages being summarized as live conversation messages, with the summarize instruction appended as a final user message. The server prefilled that identical prefix on the previous real request, so the prefix cache hits and only the instruction and summary tokens are new — which matters most on local stacks, where a cold prefill of the full history can take minutes.
+
+Replay is skipped and the serialization fallback is used when:
+
+- The compaction is a split turn (split summaries keep exact turn-prefix boundaries).
+- An extension has active `context` or `before_provider_request` handlers that would transform the request.
+- The replay response is not a clean summary: a non-`stop` reason (provider error or length truncation), tool-call content, or empty text all fall back.
+- The replay request fails, or the replayed prefix does not fit the context window even after rollback (below).
+
+If the replayed messages plus instruction plus summary budget would not fit the model's context window, trailing messages are rolled back out of the summary request into the kept tail verbatim — `firstKeptEntryId` moves earlier, so nothing is lost. The new boundary always lands on a valid cut point, never at a tool result whose tool call would be summarized away. If the walk runs off the front of the messages being summarized, the replay is discarded and the fallback runs with the original boundary.
+
+**Fallback: message serialization.** When replay is unavailable or rejected, messages are serialized to text via [`serializeConversation()`](https://github.com/aebrer/dreb/blob/master/packages/coding-agent/src/core/compaction/utils.ts):
 
 ```
 [User]: What they said
@@ -282,9 +293,7 @@ Before summarization, messages are serialized to text via [`serializeConversatio
 [Tool result]: Output from tool
 ```
 
-This prevents the model from treating it as a conversation to continue.
-
-Tool results are truncated to 2000 characters during serialization. Content beyond that limit is replaced with a marker indicating how many characters were truncated. This keeps summarization requests within reasonable token budgets, since tool results (especially from `read` and `bash`) are typically the largest contributors to context size.
+This prevents the model from treating it as a conversation to continue. Tool results are serialized in full — there is no truncation, so summaries see complete `read` and `bash` output. The fallback prompt is not size-checked, so an oversized fallback conversation can exceed the context window; that failure surfaces like any other compaction failure.
 
 ## Custom Summarization via Extensions
 
