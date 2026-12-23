@@ -167,8 +167,7 @@ describe("AgentSession session ID wiring (non-live, LLM boundary mocked)", () =>
 
 		sessionManager = SessionManager.inMemory();
 		settingsManager = SettingsManager.create(tempDir, tempDir);
-		// Force a deep cut point so compaction exercises both summary paths
-		// (normal history summary and split-turn summary) deterministically.
+		// Force a deep cut point so compaction splits a turn deterministically.
 		settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
 		const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
 		authStorage.setRuntimeApiKey("anthropic", "test-key");
@@ -211,10 +210,10 @@ describe("AgentSession session ID wiring (non-live, LLM boundary mocked)", () =>
 		expect(promptText(call)).not.toContain("PREFIX of a turn that was too large to keep");
 	});
 
-	it("forwards the session ID to both LLM calls when a manual compaction splits a turn", async () => {
+	it("forwards the session ID to the single summary LLM call when a manual compaction splits a turn", async () => {
 		// u1 → a1 | u2 → a2 → a3: with keepRecentTokens=1 the cut lands on the
-		// final assistant (mid-turn), so compact() fans out to BOTH the history
-		// generateSummary and the turn-prefix generateTurnPrefixSummary.
+		// final assistant (mid-turn), but the discarded range is summarized in
+		// one call over the complete turns plus the turn prefix.
 		sessionManager.appendMessage(userMsg("first question"));
 		sessionManager.appendMessage(assistantMsg("first answer"));
 		sessionManager.appendMessage(userMsg("second question"));
@@ -223,15 +222,12 @@ describe("AgentSession session ID wiring (non-live, LLM boundary mocked)", () =>
 
 		await session.compact();
 
-		expect(completeSimpleMock).toHaveBeenCalledTimes(2);
-		const calls = llmCalls();
-		for (const call of calls) {
-			expect(call.model).toBe(session.model);
-			expect(call.options).toMatchObject({ apiKey: "test-key", sessionId: sessionIdOf(session) });
-		}
-		const texts = calls.map(promptText);
-		expect(texts.filter((text) => text.includes("a conversation to summarize"))).toHaveLength(1);
-		expect(texts.filter((text) => text.includes("PREFIX of a turn that was too large to keep"))).toHaveLength(1);
+		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+		const [call] = llmCalls();
+		expect(call.model).toBe(session.model);
+		expect(call.options).toMatchObject({ apiKey: "test-key", sessionId: sessionIdOf(session) });
+		expect(promptText(call)).toContain("a conversation to summarize");
+		expect(promptText(call)).not.toContain("PREFIX of a turn that was too large to keep");
 	});
 
 	it("forwards the session ID to the summary LLM call on auto compaction", async () => {

@@ -122,9 +122,7 @@ Split turn (one huge turn exceeds budget):
   turnPrefixMessages = [usr, ass, tool, ass, tool, tool]
 ```
 
-For split turns, dreb generates two summaries and merges them:
-1. **History summary**: Previous context (if any)
-2. **Turn prefix summary**: The early part of the split turn
+A split turn is not a special case for summarization. The discarded range — complete turns before the split turn plus the early part of the split turn — is one contiguous run of messages, summarized in a single summary (replay-based when available, see [How the Summary Request Is Built](#how-the-summary-request-is-built)). The kept tail, starting at `firstKeptEntryId`, is appended verbatim.
 
 ### Cut Point Rules
 
@@ -276,7 +274,6 @@ By default, summarization **replays the live request prefix** instead of seriali
 
 Replay is skipped and the serialization fallback is used when:
 
-- The compaction is a split turn (split summaries keep exact turn-prefix boundaries).
 - An extension has active `context` or `before_provider_request` handlers that would transform the request.
 - The replay response is not a clean summary: a non-`stop` reason (provider error or length truncation), tool-call content, or empty text all fall back.
 - The replay request fails, or the replayed prefix does not fit the context window even after rollback (below).
