@@ -707,6 +707,10 @@ export interface CompactionPreparation {
 	summarizeEntryIds: string[];
 	/** Messages that will be turned into turn prefix summary (if splitting) */
 	turnPrefixMessages: AgentMessage[];
+	/** Entry UUIDs parallel to `turnPrefixMessages`, so a rolled-back trailing
+	 * turn-prefix message can be re-included in the kept tail by moving
+	 * `firstKeptEntryId` into the turn prefix. */
+	turnPrefixEntryIds: string[];
 	/** Whether this is a split turn (cut point in middle of turn) */
 	isSplitTurn: boolean;
 	tokensBefore: number;
@@ -768,10 +772,14 @@ export function prepareCompaction(
 
 	// Messages for turn prefix summary (if splitting a turn)
 	const turnPrefixMessages: AgentMessage[] = [];
+	const turnPrefixEntryIds: string[] = [];
 	if (cutPoint.isSplitTurn) {
 		for (let i = cutPoint.turnStartIndex; i < cutPoint.firstKeptEntryIndex; i++) {
 			const msg = getMessageFromEntry(pathEntries[i]);
-			if (msg) turnPrefixMessages.push(msg);
+			if (msg) {
+				turnPrefixMessages.push(msg);
+				turnPrefixEntryIds.push(pathEntries[i].id);
+			}
 		}
 	}
 
@@ -797,6 +805,7 @@ export function prepareCompaction(
 		messagesToSummarize,
 		summarizeEntryIds,
 		turnPrefixMessages,
+		turnPrefixEntryIds,
 		isSplitTurn: cutPoint.isSplitTurn,
 		tokensBefore,
 		previousSummary,
@@ -808,21 +817,6 @@ export function prepareCompaction(
 // ============================================================================
 // Main compaction function
 // ============================================================================
-
-const TURN_PREFIX_SUMMARIZATION_PROMPT = `This is the PREFIX of a turn that was too large to keep. The SUFFIX (recent work) is retained.
-
-Summarize the prefix to provide context for the retained suffix:
-
-## Original Request
-[What did the user ask for in this turn?]
-
-## Early Progress
-- [Key decisions and work done in the prefix]
-
-## Context for Suffix
-- [Information needed to understand the retained recent work]
-
-Be concise. Focus on what's needed to understand the kept suffix.`;
 
 /**
  * Generate summaries for compaction using prepared data.
@@ -845,21 +839,27 @@ export async function compact(
 		messagesToSummarize,
 		summarizeEntryIds,
 		turnPrefixMessages,
-		isSplitTurn,
+		turnPrefixEntryIds,
 		tokensBefore,
 		previousSummary,
 		fileOps,
 		settings,
 	} = preparation;
 
+	// The discarded range is one contiguous run: complete turns plus, for a
+	// split turn, the early part of the split turn. Summarize it as a whole;
+	// the kept tail follows verbatim either way. Non-split compactions are
+	// the same path with an empty turn prefix.
+	const discardedMessages = [...messagesToSummarize, ...turnPrefixMessages];
+	const discardedEntryIds = [...summarizeEntryIds, ...turnPrefixEntryIds];
+
 	// Replay-based summarization reuses the live request prefix so the server's
-	// prefix cache hits. Only the non-split path replays; split turns keep the
-	// serialization path so turn-prefix boundaries stay exact.
+	// prefix cache hits.
 	let effectiveFirstKeptEntryId = firstKeptEntryId;
 	let summary: string | undefined;
-	if (!isSplitTurn && replay) {
+	if (replay) {
 		const replayed = await tryReplaySummary(
-			messagesToSummarize,
+			discardedMessages,
 			model,
 			settings.reserveTokens,
 			apiKey,
@@ -874,16 +874,18 @@ export async function compact(
 			// valid cut point: never at a toolResult, whose tool call would be
 			// summarized away and orphan the result. Walk back to the preceding
 			// assistant (or other valid) message so the call/result pair is
-			// kept verbatim. If the walk runs off the front of
-			// messagesToSummarize, discard the replay and fall back to the
-			// serialization path with the original firstKeptEntryId.
+			// kept verbatim. If the walk runs off the front of the discarded
+			// range, discard the replay and fall back to the serialization
+			// path with the original firstKeptEntryId. Rollback may move
+			// firstKeptEntryId into the turn prefix; rolled-back messages
+			// join the kept tail verbatim, so nothing is lost.
 			let boundaryValid = true;
 			if (replayed.rolledBackCount > 0) {
-				let keptIndex = messagesToSummarize.length - replayed.rolledBackCount;
-				while (keptIndex >= 0 && messagesToSummarize[keptIndex].role === "toolResult") {
+				let keptIndex = discardedMessages.length - replayed.rolledBackCount;
+				while (keptIndex >= 0 && discardedMessages[keptIndex].role === "toolResult") {
 					keptIndex--;
 				}
-				const keptId = keptIndex >= 0 ? summarizeEntryIds[keptIndex] : undefined;
+				const keptId = keptIndex >= 0 ? discardedEntryIds[keptIndex] : undefined;
 				if (keptId) {
 					effectiveFirstKeptEntryId = keptId;
 				} else {
@@ -896,30 +898,10 @@ export async function compact(
 		}
 	}
 
-	// Generate summaries (can be parallel if both needed) and merge into one
-	if (isSplitTurn && turnPrefixMessages.length > 0) {
-		// Generate both summaries in parallel
-		const [historyResult, turnPrefixResult] = await Promise.all([
-			messagesToSummarize.length > 0
-				? generateSummary(
-						messagesToSummarize,
-						model,
-						settings.reserveTokens,
-						apiKey,
-						signal,
-						customInstructions,
-						previousSummary,
-						sessionId,
-					)
-				: Promise.resolve("No prior history."),
-			generateTurnPrefixSummary(turnPrefixMessages, model, settings.reserveTokens, apiKey, signal, sessionId),
-		]);
-		// Merge into single summary
-		summary = `${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`;
-	} else if (summary === undefined) {
-		// Just generate history summary (default serialization path)
+	if (summary === undefined) {
+		// Serialization fallback over the whole discarded range.
 		summary = await generateSummary(
-			messagesToSummarize,
+			discardedMessages,
 			model,
 			settings.reserveTokens,
 			apiKey,
@@ -944,43 +926,4 @@ export async function compact(
 		tokensBefore,
 		details: { readFiles, modifiedFiles } as CompactionDetails,
 	};
-}
-
-/**
- * Generate a summary for a turn prefix (when splitting a turn).
- */
-async function generateTurnPrefixSummary(
-	messages: AgentMessage[],
-	model: Model<any>,
-	reserveTokens: number,
-	apiKey: string,
-	signal?: AbortSignal,
-	sessionId?: string,
-): Promise<string> {
-	const maxTokens = Math.floor(0.5 * reserveTokens); // Smaller budget for turn prefix
-	const llmMessages = convertToLlm(messages);
-	const conversationText = serializeConversation(llmMessages);
-	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-	const summarizationMessages = [
-		{
-			role: "user" as const,
-			content: [{ type: "text" as const, text: promptText }],
-			timestamp: Date.now(),
-		},
-	];
-
-	const response = await completeSimple(
-		model,
-		{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages },
-		{ maxTokens, signal, apiKey, ...(sessionId ? { sessionId } : {}) },
-	);
-
-	if (response.stopReason === "error") {
-		throw new Error(`Turn prefix summarization failed: ${response.errorMessage || "Unknown error"}`);
-	}
-
-	return response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map((c) => c.text)
-		.join("\n");
 }
