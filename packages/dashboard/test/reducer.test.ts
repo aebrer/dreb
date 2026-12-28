@@ -821,6 +821,80 @@ describe("applySessionEvent — session-level events", () => {
 		expect(state.entries[0]).toMatchObject({ kind: "summary", label: "compaction", tokensBefore: 52410 });
 	});
 
+	it("status line says compacting context until the summary usage lands", () => {
+		const state = makeState();
+		applySessionEvent(state, { type: "auto_compaction_start", reason: "threshold" });
+		expect(state.statusEntries.find((e) => e.key === "compaction")?.text).toBe("compacting context…");
+	});
+
+	it("status line switches to fast compacting context above the threshold", () => {
+		const state = makeState();
+		applySessionEvent(state, { type: "auto_compaction_start", reason: "threshold" });
+		applySessionEvent(state, {
+			type: "compaction_summary_usage",
+			usage: {
+				input: 10,
+				output: 5,
+				cacheRead: 900,
+				cacheWrite: 0,
+				totalTokens: 915,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			cacheHitRate: 0.9,
+			fast: true,
+			summaryPath: "replay",
+		});
+		expect(state.statusEntries.find((e) => e.key === "compaction")?.text).toBe("fast compacting context…");
+		applySessionEvent(state, {
+			type: "auto_compaction_end",
+			result: { tokensBefore: 1000, summary: "s" },
+			aborted: false,
+			willRetry: false,
+		});
+		expect(state.statusEntries.some((e) => e.key === "compaction")).toBe(false);
+	});
+
+	it("status line switches to slow compacting context at or below the threshold", () => {
+		const state = makeState();
+		applySessionEvent(state, { type: "auto_compaction_start", reason: "overflow" });
+		applySessionEvent(state, {
+			type: "compaction_summary_usage",
+			usage: {
+				input: 100,
+				output: 5,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 105,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			cacheHitRate: 0,
+			fast: false,
+			summaryPath: "serialization",
+		});
+		expect(state.statusEntries.find((e) => e.key === "compaction")?.text).toBe("slow compacting context…");
+	});
+
+	it("a new compaction start resets the speed back to unknown", () => {
+		const state = makeState();
+		applySessionEvent(state, { type: "auto_compaction_start", reason: "threshold" });
+		applySessionEvent(state, {
+			type: "compaction_summary_usage",
+			usage: {
+				input: 10,
+				output: 5,
+				cacheRead: 900,
+				cacheWrite: 0,
+				totalTokens: 915,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			cacheHitRate: 0.98,
+			fast: true,
+			summaryPath: "replay",
+		});
+		applySessionEvent(state, { type: "auto_compaction_start", reason: "threshold" });
+		expect(state.statusEntries.find((e) => e.key === "compaction")?.text).toBe("compacting context…");
+	});
+
 	it("does not duplicate a summary entry already present from snapshot hydration", () => {
 		const state = makeState();
 		state.entries = messagesToEntries([

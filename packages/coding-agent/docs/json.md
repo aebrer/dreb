@@ -15,6 +15,7 @@ type AgentSessionEvent =
   | AgentEvent
   | { type: "auto_compaction_start"; reason: "threshold" | "overflow" }
   | { type: "auto_compaction_end"; result: CompactionResult | undefined; aborted: boolean; willRetry: boolean; errorMessage?: string }
+  | { type: "compaction_summary_usage"; usage: Usage; cacheHitRate: number; fast: boolean; summaryPath: "replay" | "serialization" }
   | { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
   | { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
   | { type: "background_agent_start"; agentId: string; agentType: string; taskSummary: string; sessionDir?: string }

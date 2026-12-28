@@ -9,11 +9,13 @@ import {
 	calculateContextTokens,
 	compact,
 	DEFAULT_COMPACTION_SETTINGS,
+	estimateContextTokens,
 	findCutPoint,
 	getLastAssistantUsage,
 	prepareCompaction,
 	shouldCompact,
 } from "../src/core/compaction/index.js";
+import { createCompactionSummaryMessage } from "../src/core/messages.js";
 import {
 	buildSessionContext,
 	type CompactionEntry,
@@ -280,6 +282,82 @@ describe("findCutPoint", () => {
 			expect(result.isSplitTurn).toBe(true);
 			expect(result.turnStartIndex).toBe(2); // Turn 2 starts at index 2
 		}
+	});
+});
+
+describe("prepareCompaction — conversation range", () => {
+	// 4000 chars estimate to exactly 1000 tokens, so cut positions are exact.
+	const LONG = "x".repeat(4000);
+
+	// Assistants without usage make estimateContextTokens fall back to pure
+	// per-message estimation, keeping tokensBefore assertions content-sensitive.
+	function bareAssistantMessage(text: string): AssistantMessage {
+		return {
+			role: "assistant",
+			content: [{ type: "text", text }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			stopReason: "stop",
+			timestamp: Date.now(),
+		} as AssistantMessage;
+	}
+
+	it("first compaction summarizes from the start of the conversation", () => {
+		const u1 = createMessageEntry(createUserMessage(LONG));
+		const a1 = createMessageEntry(bareAssistantMessage(LONG));
+		const u2 = createMessageEntry(createUserMessage(LONG));
+		const a2 = createMessageEntry(bareAssistantMessage(LONG));
+		const settings: CompactionSettings = { enabled: true, reserveTokens: 2048, keepRecentTokens: 2000 };
+
+		const preparation = prepareCompaction([u1, a1, u2, a2], settings);
+
+		expect(preparation).toBeDefined();
+		expect(preparation!.messagesToSummarize).toHaveLength(2);
+		expect(preparation!.summarizeEntryIds).toEqual([u1.id, a1.id]);
+		expect(preparation!.previousSummary).toBeUndefined();
+		expect(preparation!.previousSummaryMessage).toBeUndefined();
+		expect(preparation!.firstKeptEntryId).toBe(u2.id);
+		expect(preparation!.tokensBefore).toBe(
+			estimateContextTokens([u1.message, a1.message, u2.message, a2.message]).tokens,
+		);
+	});
+
+	it("iterative compaction re-summarizes the previous kept tail and anchors the prefix", () => {
+		const u1 = createMessageEntry(createUserMessage(LONG));
+		const a1 = createMessageEntry(bareAssistantMessage(LONG));
+		const u2 = createMessageEntry(createUserMessage(LONG));
+		const a2 = createMessageEntry(bareAssistantMessage(LONG));
+		// Previous compaction kept from u2 onward.
+		const compaction = createCompactionEntry("PREV SUMMARY", u2.id);
+		const u3 = createMessageEntry(createUserMessage(LONG));
+		const a3 = createMessageEntry(bareAssistantMessage(LONG));
+		const u4 = createMessageEntry(createUserMessage(LONG));
+		const a4 = createMessageEntry(bareAssistantMessage(LONG));
+		// keepRecentTokens 4000 keeps u3..a4; the cut lands on u3 (a user
+		// message), so everything from the previous kept boundary (u2) up to
+		// the cut is summarized — the old kept tail included.
+		const settings: CompactionSettings = { enabled: true, reserveTokens: 2048, keepRecentTokens: 4000 };
+
+		const preparation = prepareCompaction([u1, a1, u2, a2, compaction, u3, a3, u4, a4], settings);
+
+		expect(preparation).toBeDefined();
+		// The old kept tail (u2, a2) is re-summarized; the compaction entry
+		// itself is skipped (its summary message is the anchor, not a range
+		// member).
+		expect(preparation!.summarizeEntryIds).toEqual([u2.id, a2.id]);
+		expect(preparation!.messagesToSummarize).toHaveLength(2);
+		expect(preparation!.previousSummary).toBe("PREV SUMMARY");
+		expect(preparation!.previousSummaryMessage?.role).toBe("compactionSummary");
+		expect((preparation!.previousSummaryMessage as { summary: string }).summary).toBe("PREV SUMMARY");
+		expect(preparation!.firstKeptEntryId).toBe(u3.id);
+
+		const anchor = createCompactionSummaryMessage("PREV SUMMARY", 10000, compaction.timestamp);
+		expect(preparation!.previousSummaryMessage).toEqual(anchor);
+		// tokensBefore covers the whole live context: anchor + kept tail + new.
+		expect(preparation!.tokensBefore).toBe(
+			estimateContextTokens([anchor, u2.message, a2.message, u3.message, a3.message, u4.message, a4.message]).tokens,
+		);
 	});
 });
 

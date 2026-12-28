@@ -10,6 +10,7 @@ import type { AssistantMessage, Model, Tool, Usage } from "@dreb/ai";
 import { completeSimple } from "@dreb/ai";
 import {
 	convertToLlm,
+	convertToLlmWithBlockImages,
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
@@ -33,6 +34,13 @@ import {
 export interface CompactionDetails {
 	readFiles: string[];
 	modifiedFiles: string[];
+	/** Usage from the summary LLM request, so cache hits and misses are
+	 * inspectable after the fact in the session log. */
+	summaryUsage?: Usage;
+	/** Which summary path produced the summary. */
+	summaryPath?: "replay" | "serialization";
+	/** Why replay did not produce the summary, when it did not. */
+	fallbackReason?: string;
 }
 
 /**
@@ -97,8 +105,33 @@ export interface CompactionResult<T = unknown> {
 	summary: string;
 	firstKeptEntryId: string;
 	tokensBefore: number;
+	/** Usage from the summary LLM request. Undefined only when an extension
+	 * provided the compaction content and no summary request ran. */
+	usage?: Usage;
+	/** Which summary path produced the summary. */
+	summaryPath?: "replay" | "serialization";
+	/** Why replay did not produce the summary, when it did not. */
+	fallbackReason?: string;
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
 	details?: T;
+}
+
+/**
+ * Cache hit rate of a summary request: cacheRead / (cacheRead + input).
+ * Both zero yields 0 — nothing was read, so nothing was reused.
+ */
+export function computeCacheHitRate(usage: Usage | undefined): number {
+	if (!usage) return 0;
+	const denominator = usage.cacheRead + usage.input;
+	return denominator > 0 ? usage.cacheRead / denominator : 0;
+}
+
+/** Above this cache hit rate a compaction counts as "fast" (strictly above). */
+export const FAST_COMPACTION_HIT_RATE = 0.9;
+
+/** True when the summary request's cache hit rate is strictly above 90%. */
+export function isFastCompaction(usage: Usage | undefined): boolean {
+	return computeCacheHitRate(usage) > FAST_COMPACTION_HIT_RATE;
 }
 
 // ============================================================================
@@ -517,10 +550,56 @@ Use this EXACT format:
 Keep each section concise. Preserve exact file paths, function names, and error messages.`;
 
 /**
- * Generate a summary of the conversation using the LLM.
+ * Update prompt for the replay path. In replay the previous summary is not
+ * embedded as a `<previous-summary>` tag in the instruction — it is already in
+ * the replayed prefix as the compacted-summary message at the start of the
+ * conversation, byte-identical to the last real request.
+ */
+const UPDATE_SUMMARIZATION_PROMPT_REPLAY = `The conversation starts with a compacted summary of the earlier history. The messages after it are NEW conversation messages to incorporate into that existing summary.
+
+Update the existing structured summary with new information. RULES:
+- PRESERVE all existing information from the previous summary
+- ADD new progress, decisions, and context from the new messages
+- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
+- UPDATE "Next Steps" based on what was accomplished
+- PRESERVE exact file paths, function names, and error messages
+- If something is no longer relevant, you may remove it
+
+Use this EXACT format:
+
+## Goal
+[Preserve existing goals, add new ones if the task expanded]
+
+## Constraints & Preferences
+- [Preserve existing, add new ones discovered]
+
+## Progress
+### Done
+- [x] [Include previously done items AND newly completed items]
+
+### In Progress
+- [ ] [Current work - update based on progress]
+
+### Blocked
+- [Current blockers - remove if resolved]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+
+## Next Steps
+1. [Update based on current state]
+
+## Critical Context
+- [Preserve important context, add new if needed]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages.`;
+
+/**
+ * Generate or update a conversation summary over the serialization path,
+ * returning the provider usage alongside the text.
  * If previousSummary is provided, uses the update prompt to merge.
  */
-export async function generateSummary(
+export async function generateSummaryWithUsage(
 	currentMessages: AgentMessage[],
 	model: Model<any>,
 	reserveTokens: number,
@@ -529,7 +608,7 @@ export async function generateSummary(
 	customInstructions?: string,
 	previousSummary?: string,
 	sessionId?: string,
-): Promise<string> {
+): Promise<{ text: string; usage: Usage }> {
 	const maxTokens = Math.floor(0.8 * reserveTokens);
 
 	// Use update prompt if we have a previous summary, otherwise initial prompt
@@ -581,7 +660,35 @@ export async function generateSummary(
 		.map((c) => c.text)
 		.join("\n");
 
-	return textContent;
+	return { text: textContent, usage: response.usage };
+}
+
+/**
+ * Generate a summary of the conversation using the LLM.
+ * If previousSummary is provided, uses the update prompt to merge.
+ */
+export async function generateSummary(
+	currentMessages: AgentMessage[],
+	model: Model<any>,
+	reserveTokens: number,
+	apiKey: string,
+	signal?: AbortSignal,
+	customInstructions?: string,
+	previousSummary?: string,
+	sessionId?: string,
+): Promise<string> {
+	return (
+		await generateSummaryWithUsage(
+			currentMessages,
+			model,
+			reserveTokens,
+			apiKey,
+			signal,
+			customInstructions,
+			previousSummary,
+			sessionId,
+		)
+	).text;
 }
 
 /**
@@ -595,6 +702,9 @@ export interface ReplayContext {
 	tools: Tool[];
 	thinkingLevel: ThinkingLevel;
 	contextWindow: number;
+	/** Must match the live request path's image filtering (`images.blockImages`)
+	 * so the replayed prefix is byte-identical to the last real request. */
+	blockImages: boolean;
 	/** Extension `context` / `before_provider_request` handlers rewrite the
 	 * request, so a replayed prefix would diverge. Skip replay when active. */
 	hasTransformingExtensionHandlers: boolean;
@@ -602,57 +712,82 @@ export interface ReplayContext {
 
 interface ReplaySummaryResult {
 	text: string;
-	/** Number of trailing messagesToSummarize entries rolled back into the kept tail. */
+	/** Number of trailing discarded-range entries rolled back into the kept tail. */
 	rolledBackCount: number;
+	/** Usage from the replayed summary request. */
+	usage: Usage;
 }
 
 /**
- * Try to summarize by replaying the live request prefix. Returns undefined
- * when replay is unavailable or the response is not a clean summary, in
- * which case the caller falls back to the default serialization path.
+ * Outcome of a replay attempt: either a usable summary or the reason replay
+ * could not be used. The reason is recorded on the compaction result so
+ * fallbacks are inspectable instead of silent.
+ */
+type ReplayOutcome = { result: ReplaySummaryResult; reason?: undefined } | { result?: undefined; reason: string };
+
+/**
+ * Try to summarize by replaying the live request prefix: the previous
+ * compaction-summary message (when one exists — it was messages[0] of the
+ * last real request), then the discarded range, then the summarize
+ * instruction appended as a clearly labeled final user message. The server
+ * prefilled that identical prefix on the last real request, so the prefix
+ * cache hits and only the instruction and summary tokens are new.
+ *
+ * Trailing discarded-range messages roll back until the request fits; the
+ * anchor is never rolled back and rolledBackCount indexes the discarded
+ * range only, so the caller's kept-tail boundary logic is unaffected.
  */
 async function tryReplaySummary(
-	currentMessages: AgentMessage[],
+	discardedMessages: AgentMessage[],
+	previousSummaryMessage: AgentMessage | undefined,
 	model: Model<any>,
 	reserveTokens: number,
 	apiKey: string,
 	replay: ReplayContext,
 	signal?: AbortSignal,
 	customInstructions?: string,
-	previousSummary?: string,
 	sessionId?: string,
-): Promise<ReplaySummaryResult | undefined> {
-	if (replay.hasTransformingExtensionHandlers || replay.contextWindow <= 0) return undefined;
+): Promise<ReplayOutcome> {
+	if (replay.hasTransformingExtensionHandlers) {
+		return { reason: "extension context/before_provider_request handlers active" };
+	}
+	if (replay.contextWindow <= 0) {
+		return { reason: "model context window unknown" };
+	}
 
 	const maxTokens = Math.floor(0.8 * reserveTokens);
 
-	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+	// The anchor message carries the previous summary, so the instruction never
+	// re-embeds it; prompt selection follows the anchor's presence.
+	let basePrompt = previousSummaryMessage ? UPDATE_SUMMARIZATION_PROMPT_REPLAY : SUMMARIZATION_PROMPT;
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
 	}
-	let instructionText = "";
-	if (previousSummary) {
-		instructionText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
-	}
-	instructionText += `${basePrompt}\n\nDo not continue the task. Do not call any tools. Output only the structured summary.`;
+	const instructionText = `${basePrompt}\n\nDo not continue the task. Do not call any tools. Output only the structured summary.`;
 
-	// Roll trailing messages back until the replayed prefix plus instruction
-	// plus summary budget fits the window. Rolled-back messages join the kept
-	// tail verbatim (the caller moves firstKeptEntryId), so nothing is lost.
+	// Roll trailing discarded-range messages back until the replayed prefix
+	// (anchor + range) plus instruction plus summary budget fits the window.
+	// Rolled-back messages join the kept tail verbatim (the caller moves
+	// firstKeptEntryId), so nothing is lost. The anchor is part of the prefix
+	// identity and is never rolled back.
 	const instructionTokens = estimateTokens({
 		role: "user",
 		content: instructionText,
 		timestamp: Date.now(),
 	} as AgentMessage);
-	const replayMessages = currentMessages.slice();
+	const prefixMessages = previousSummaryMessage ? [previousSummaryMessage] : [];
+	const prefixTokens = prefixMessages.reduce((total, m) => total + estimateTokens(m), 0);
+	const replayMessages = discardedMessages.slice();
 	let rolledBackCount = 0;
 	while (replayMessages.length > 0) {
-		const estimated = replayMessages.reduce((total, m) => total + estimateTokens(m), 0);
+		const estimated = prefixTokens + replayMessages.reduce((total, m) => total + estimateTokens(m), 0);
 		if (estimated + instructionTokens + maxTokens <= replay.contextWindow) break;
 		replayMessages.pop();
 		rolledBackCount++;
 	}
-	if (replayMessages.length === 0) return undefined;
+	if (replayMessages.length === 0) {
+		return { reason: "replayed prefix does not fit even fully rolled back" };
+	}
 
 	let response: AssistantMessage;
 	try {
@@ -661,7 +796,7 @@ async function tryReplaySummary(
 			{
 				systemPrompt: replay.systemPrompt,
 				messages: [
-					...convertToLlm(replayMessages),
+					...convertToLlmWithBlockImages([...prefixMessages, ...replayMessages], replay.blockImages),
 					{
 						role: "user" as const,
 						content: [{ type: "text" as const, text: instructionText }],
@@ -678,19 +813,25 @@ async function tryReplaySummary(
 				...(sessionId ? { sessionId } : {}),
 			},
 		);
-	} catch {
-		return undefined;
+	} catch (error) {
+		return { reason: `replay request failed: ${error instanceof Error ? error.message : String(error)}` };
 	}
 
-	if (response.stopReason !== "stop") return undefined;
-	if (response.content.some((c) => c.type === "toolCall")) return undefined;
+	if (response.stopReason !== "stop") {
+		return { reason: `replay response stopped with reason "${response.stopReason}"` };
+	}
+	if (response.content.some((c) => c.type === "toolCall")) {
+		return { reason: "replay response attempted a tool call" };
+	}
 	const text = response.content
 		.filter((c): c is { type: "text"; text: string } => c.type === "text")
 		.map((c) => c.text)
 		.join("\n");
-	if (!text.trim()) return undefined;
+	if (!text.trim()) {
+		return { reason: "replay response was empty" };
+	}
 
-	return { text, rolledBackCount };
+	return { result: { text, rolledBackCount, usage: response.usage } };
 }
 
 // ============================================================================
@@ -700,7 +841,9 @@ async function tryReplaySummary(
 export interface CompactionPreparation {
 	/** UUID of first entry to keep */
 	firstKeptEntryId: string;
-	/** Messages that will be summarized and discarded */
+	/** Messages that will be summarized and discarded: the whole live
+	 * conversation up to the cut — the previous kept tail (when one exists)
+	 * plus everything since. */
 	messagesToSummarize: AgentMessage[];
 	/** Entry UUIDs parallel to `messagesToSummarize`, so a rolled-back trailing
 	 * message can be re-included in the kept tail by moving `firstKeptEntryId`. */
@@ -716,6 +859,12 @@ export interface CompactionPreparation {
 	tokensBefore: number;
 	/** Summary from previous compaction, for iterative update */
 	previousSummary?: string;
+	/** The previous compaction's summary message, when one exists. It was
+	 * messages[0] of the last real request, so the replayed prefix must include
+	 * it to stay byte-identical to what the server cached. Built exactly as
+	 * buildSessionContext builds it. Never rolled back and never part of the
+	 * kept-tail boundary logic. */
+	previousSummaryMessage?: AgentMessage;
 	/** File operations extracted from messagesToSummarize */
 	fileOps: FileOperations;
 	/** Compaction settions from settings.jsonl	*/
@@ -737,18 +886,40 @@ export function prepareCompaction(
 			break;
 		}
 	}
-	const boundaryStart = prevCompactionIndex + 1;
 	const boundaryEnd = pathEntries.length;
 
-	const usageStart = prevCompactionIndex >= 0 ? prevCompactionIndex : 0;
+	// Get previous summary for iterative update. The live conversation starts
+	// at the previous compaction's kept boundary: its kept tail is still part
+	// of the conversation, so it must be re-summarized here (and replayed for
+	// the prefix cache) instead of being silently dropped when this compaction
+	// replaces the context. The compaction entry itself contributes the summary
+	// message — the replayed prefix's anchor, built exactly as buildSessionContext
+	// builds it.
+	let previousSummary: string | undefined;
+	let previousSummaryMessage: AgentMessage | undefined;
+	let contextStartIndex = prevCompactionIndex >= 0 ? prevCompactionIndex + 1 : 0;
+	if (prevCompactionIndex >= 0) {
+		const prevCompaction = pathEntries[prevCompactionIndex] as CompactionEntry;
+		previousSummary = prevCompaction.summary;
+		previousSummaryMessage = getMessageFromEntry(prevCompaction);
+		const keptStart = pathEntries.findIndex((e) => e.id === prevCompaction.firstKeptEntryId);
+		if (keptStart >= 0) {
+			contextStartIndex = keptStart;
+		}
+	}
+
+	// The whole live context: the anchor (when one exists) plus everything from
+	// the kept boundary onward, excluding the compaction entry itself.
 	const usageMessages: AgentMessage[] = [];
-	for (let i = usageStart; i < boundaryEnd; i++) {
+	if (previousSummaryMessage) usageMessages.push(previousSummaryMessage);
+	for (let i = contextStartIndex; i < boundaryEnd; i++) {
+		if (pathEntries[i].type === "compaction") continue;
 		const msg = getMessageFromEntry(pathEntries[i]);
 		if (msg) usageMessages.push(msg);
 	}
 	const tokensBefore = estimateContextTokens(usageMessages).tokens;
 
-	const cutPoint = findCutPoint(pathEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
+	const cutPoint = findCutPoint(pathEntries, contextStartIndex, boundaryEnd, settings.keepRecentTokens);
 
 	// Get UUID of first kept entry
 	const firstKeptEntry = pathEntries[cutPoint.firstKeptEntryIndex];
@@ -759,10 +930,14 @@ export function prepareCompaction(
 
 	const historyEnd = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
 
-	// Messages to summarize (will be discarded after summary)
+	// Messages to summarize (will be discarded after summary): the whole live
+	// conversation up to the cut — the previous kept tail (when one exists)
+	// plus everything since — excluding the compaction entry, whose summary
+	// message is the replayed anchor and merges via previousSummary.
 	const messagesToSummarize: AgentMessage[] = [];
 	const summarizeEntryIds: string[] = [];
-	for (let i = boundaryStart; i < historyEnd; i++) {
+	for (let i = contextStartIndex; i < historyEnd; i++) {
+		if (pathEntries[i].type === "compaction") continue;
 		const msg = getMessageFromEntry(pathEntries[i]);
 		if (msg) {
 			messagesToSummarize.push(msg);
@@ -781,13 +956,6 @@ export function prepareCompaction(
 				turnPrefixEntryIds.push(pathEntries[i].id);
 			}
 		}
-	}
-
-	// Get previous summary for iterative update
-	let previousSummary: string | undefined;
-	if (prevCompactionIndex >= 0) {
-		const prevCompaction = pathEntries[prevCompactionIndex] as CompactionEntry;
-		previousSummary = prevCompaction.summary;
 	}
 
 	// Extract file operations from messages and previous compaction
@@ -809,6 +977,7 @@ export function prepareCompaction(
 		isSplitTurn: cutPoint.isSplitTurn,
 		tokensBefore,
 		previousSummary,
+		previousSummaryMessage,
 		fileOps,
 		settings,
 	};
@@ -842,6 +1011,7 @@ export async function compact(
 		turnPrefixEntryIds,
 		tokensBefore,
 		previousSummary,
+		previousSummaryMessage,
 		fileOps,
 		settings,
 	} = preparation;
@@ -854,22 +1024,29 @@ export async function compact(
 	const discardedEntryIds = [...summarizeEntryIds, ...turnPrefixEntryIds];
 
 	// Replay-based summarization reuses the live request prefix so the server's
-	// prefix cache hits.
+	// prefix cache hits. The replayed prefix is the previous compaction-summary
+	// message (when one exists — it was messages[0] of the last real request)
+	// followed by the discarded range, so it is byte-identical to what the
+	// server cached.
 	let effectiveFirstKeptEntryId = firstKeptEntryId;
 	let summary: string | undefined;
+	let summaryUsage: Usage | undefined;
+	let summaryPath: "replay" | "serialization" | undefined;
+	let fallbackReason: string | undefined;
+
 	if (replay) {
-		const replayed = await tryReplaySummary(
+		const outcome = await tryReplaySummary(
 			discardedMessages,
+			previousSummaryMessage,
 			model,
 			settings.reserveTokens,
 			apiKey,
 			replay,
 			signal,
 			customInstructions,
-			previousSummary,
 			sessionId,
 		);
-		if (replayed) {
+		if (outcome.result) {
 			// The kept tail must start at the first rolled-back message, at a
 			// valid cut point: never at a toolResult, whose tool call would be
 			// summarized away and orphan the result. Walk back to the preceding
@@ -880,8 +1057,8 @@ export async function compact(
 			// firstKeptEntryId into the turn prefix; rolled-back messages
 			// join the kept tail verbatim, so nothing is lost.
 			let boundaryValid = true;
-			if (replayed.rolledBackCount > 0) {
-				let keptIndex = discardedMessages.length - replayed.rolledBackCount;
+			if (outcome.result.rolledBackCount > 0) {
+				let keptIndex = discardedMessages.length - outcome.result.rolledBackCount;
 				while (keptIndex >= 0 && discardedMessages[keptIndex].role === "toolResult") {
 					keptIndex--;
 				}
@@ -893,14 +1070,22 @@ export async function compact(
 				}
 			}
 			if (boundaryValid) {
-				summary = replayed.text;
+				summary = outcome.result.text;
+				summaryUsage = outcome.result.usage;
+				summaryPath = "replay";
+			} else {
+				fallbackReason = "rollback boundary walked off the front of the discarded range";
 			}
+		} else {
+			fallbackReason = outcome.reason;
 		}
+	} else {
+		fallbackReason = "replay context unavailable";
 	}
 
 	if (summary === undefined) {
 		// Serialization fallback over the whole discarded range.
-		summary = await generateSummary(
+		const fallback = await generateSummaryWithUsage(
 			discardedMessages,
 			model,
 			settings.reserveTokens,
@@ -910,6 +1095,9 @@ export async function compact(
 			previousSummary,
 			sessionId,
 		);
+		summary = fallback.text;
+		summaryUsage = fallback.usage;
+		summaryPath = "serialization";
 	}
 
 	// Compute file lists and append to summary
@@ -924,6 +1112,15 @@ export async function compact(
 		summary,
 		firstKeptEntryId: effectiveFirstKeptEntryId,
 		tokensBefore,
-		details: { readFiles, modifiedFiles } as CompactionDetails,
+		usage: summaryUsage,
+		summaryPath,
+		fallbackReason,
+		details: {
+			readFiles,
+			modifiedFiles,
+			summaryUsage,
+			summaryPath,
+			fallbackReason,
+		} as CompactionDetails,
 	};
 }

@@ -26,7 +26,7 @@ import type {
 	BeforeLlmCallResult,
 	ThinkingLevel,
 } from "@dreb/agent-core";
-import type { AssistantMessage, ImageContent, Message, Model, TextContent, UserMessage } from "@dreb/ai";
+import type { AssistantMessage, ImageContent, Message, Model, TextContent, Usage, UserMessage } from "@dreb/ai";
 import {
 	clampThinkingLevel,
 	getAvailableThinkingLevels,
@@ -57,9 +57,11 @@ import {
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	compact,
+	computeCacheHitRate,
 	estimateContextTokens,
 	estimateTokens,
 	generateBranchSummary,
+	isFastCompaction,
 	prepareCompaction,
 	type ReplayContext,
 	shouldCompact,
@@ -198,6 +200,19 @@ export type AgentSessionEvent =
 			aborted: boolean;
 			willRetry: boolean;
 			errorMessage?: string;
+	  }
+	| {
+			/** Emitted when the compaction summary request completes, before the
+			 * compaction is finalized, so UIs can show whether it is going fast
+			 * (prefix cache hit) or slow (cold). */
+			type: "compaction_summary_usage";
+			/** Usage from the summary LLM request. */
+			usage: Usage;
+			/** cacheRead / (cacheRead + input) of the summary request. */
+			cacheHitRate: number;
+			/** True when the hit rate is strictly above the fast-compaction threshold. */
+			fast: boolean;
+			summaryPath: "replay" | "serialization";
 	  }
 	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
@@ -2994,11 +3009,30 @@ export class AgentSession {
 			tools: this.agent.state.tools,
 			thinkingLevel: this.agent.state.thinkingLevel,
 			contextWindow: this.model.contextWindow ?? 0,
+			// Must match the live request path's image filtering so the replayed
+			// prefix stays byte-identical to the last real request.
+			blockImages: this.settingsManager.getBlockImages(),
 			hasTransformingExtensionHandlers: Boolean(
 				this._extensionRunner?.hasHandlers("context") ||
 					this._extensionRunner?.hasHandlers("before_provider_request"),
 			),
 		};
+	}
+
+	/**
+	 * Emits `compaction_summary_usage` right after the summary request completes
+	 * (before finalization), so UIs can switch to the fast/slow compacting label.
+	 * No-op when no summary request ran (extension-provided compaction).
+	 */
+	private _emitCompactionSummaryUsage(result: CompactionResult): void {
+		if (!result.usage) return;
+		this._emit({
+			type: "compaction_summary_usage",
+			usage: result.usage,
+			cacheHitRate: computeCacheHitRate(result.usage),
+			fast: isFastCompaction(result.usage),
+			summaryPath: result.summaryPath ?? "serialization",
+		});
 	}
 
 	/**
@@ -3078,6 +3112,7 @@ export class AgentSession {
 					this.sessionId,
 					this._replayContext(),
 				);
+				this._emitCompactionSummaryUsage(result);
 				summary = result.summary;
 				firstKeptEntryId = result.firstKeptEntryId;
 				tokensBefore = result.tokensBefore;
@@ -3483,6 +3518,7 @@ export class AgentSession {
 					this.sessionId,
 					this._replayContext(),
 				);
+				this._emitCompactionSummaryUsage(compactResult);
 				summary = compactResult.summary;
 				firstKeptEntryId = compactResult.firstKeptEntryId;
 				tokensBefore = compactResult.tokensBefore;

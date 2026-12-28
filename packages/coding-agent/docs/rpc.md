@@ -1971,6 +1971,7 @@ Response:
 | `length_retry` | Response hit the token limit; retrying at the configured output limit |
 | `auto_compaction_start` | Auto-compaction begins |
 | `auto_compaction_end` | Auto-compaction completes |
+| `compaction_summary_usage` | Compaction summary request completed; carries `usage`, `cacheHitRate`, `fast`, `summaryPath` |
 | `context_window_upgrade` | Wire model tier auto-upgraded (e.g. Kimi K3 256k → 1M); includes `provider`, `modelId`, `fromContextWindow`, `toContextWindow` |
 | `auto_retry_start` | Auto-retry begins (after transient error) |
 | `auto_retry_end` | Auto-retry completes (success or final failure) |
@@ -2153,6 +2154,16 @@ Emitted when automatic compaction runs: when context is nearly full, or when a p
 ```
 
 The `reason` field is `"threshold"` (context getting large) or `"overflow"` (the provider rejected the request as too large). An overflow can be a context-window error or a byte cap on the request body, such as a gateway's `413 Payload Too Large`, so it can happen with token counts far below the window. See [compaction.md](compaction.md#when-it-triggers).
+
+### compaction_summary_usage
+
+Emitted when the compaction summary request completes, before the compaction is finalized — for manual and automatic compaction alike:
+
+```json
+{"type": "compaction_summary_usage", "usage": {"input": 12, "output": 850, "cacheRead": 148213, "cacheWrite": 0, "totalTokens": 149075}, "cacheHitRate": 0.99992, "fast": true, "summaryPath": "replay"}
+```
+
+`cacheHitRate` is `cacheRead / (cacheRead + input)` of the summary request. `fast` is true when the hit rate is strictly above 90%; the TUI loader and dashboard status line show a fast compaction label when it is and a slow one otherwise. `summaryPath` is `"replay"` when the summary request replayed the cached live prefix and `"serialization"` when it fell back. The same `usage`, `summaryPath`, and `fallbackReason` are recorded on the compaction result and persisted in the session log. See [compaction.md](compaction.md#how-the-summary-request-is-built).
 
 ```json
 {
