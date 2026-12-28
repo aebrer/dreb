@@ -137,6 +137,48 @@ export function createCustomMessage(
 	};
 }
 
+const BLOCKED_IMAGE_PLACEHOLDER = "Image reading is disabled.";
+
+/**
+ * Convert AgentMessages to LLM-compatible Messages, optionally replacing image
+ * blocks with a text placeholder.
+ *
+ * Shared by the live request path (driven by the `images.blockImages` setting)
+ * and the replay-based compaction summarization path, so a replayed prefix is
+ * byte-identical to the live request that produced it.
+ */
+export function convertToLlmWithBlockImages(messages: AgentMessage[], blockImages: boolean): Message[] {
+	const converted = convertToLlm(messages);
+	if (!blockImages) {
+		return converted;
+	}
+	// Filter out ImageContent from all messages, replacing with text placeholder
+	return converted.map((msg) => {
+		if (msg.role === "user" || msg.role === "toolResult") {
+			const content = msg.content;
+			if (Array.isArray(content)) {
+				const hasImages = content.some((c) => c.type === "image");
+				if (hasImages) {
+					const filteredContent = content
+						.map((c) => (c.type === "image" ? { type: "text" as const, text: BLOCKED_IMAGE_PLACEHOLDER } : c))
+						.filter(
+							(c, i, arr) =>
+								// Dedupe consecutive placeholder texts
+								!(
+									c.type === "text" &&
+									c.text === BLOCKED_IMAGE_PLACEHOLDER &&
+									i > 0 &&
+									(arr[i - 1] as { type: "text"; text: string }).text === BLOCKED_IMAGE_PLACEHOLDER
+								),
+						);
+					return { ...msg, content: filteredContent };
+				}
+			}
+		}
+		return msg;
+	});
+}
+
 /**
  * Transform AgentMessages (including custom types) to LLM-compatible Messages.
  *

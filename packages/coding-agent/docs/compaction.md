@@ -61,7 +61,7 @@ The setting never invents work: when the last message is a normally completed as
 ### How It Works
 
 1. **Find cut point**: Walk backwards from newest message, accumulating token estimates until `keepRecentTokens` (default 20k, configurable in `~/.dreb/agent/settings.json` or `<project-dir>/.dreb/settings.json`) is reached
-2. **Extract messages**: Collect messages from previous compaction (or start) up to cut point
+2. **Extract messages**: Collect messages from the previous kept boundary (or start) up to cut point — the previous kept tail is re-summarized, not dropped
 3. **Generate summary**: Call LLM to summarize with structured format (prefix replay when available — see [How the Summary Request Is Built](#how-the-summary-request-is-built))
 4. **Append entry**: Save `CompactionEntry` with summary and `firstKeptEntryId`
 5. **Reload**: Session reloads, using summary + messages from `firstKeptEntryId` onwards
@@ -270,15 +270,21 @@ path/to/changed.ts
 
 ### How the Summary Request Is Built
 
-By default, summarization **replays the live request prefix** instead of serializing the conversation into one cold prompt. The summary request is built like a real turn: the session's system prompt, tools, and thinking level, followed by the messages being summarized as live conversation messages, with the summarize instruction appended as a final user message. The server prefilled that identical prefix on the previous real request, so the prefix cache hits and only the instruction and summary tokens are new — which matters most on local stacks, where a cold prefill of the full history can take minutes.
+By default, summarization **replays the live request prefix** instead of serializing the conversation into one cold prompt. The summary request is built like a real turn: the session's system prompt, tools, and thinking level, followed by the conversation as live conversation messages — starting with the previous compaction-summary message when one exists (it was the first message of the last real request), then the messages being summarized — with the summarize instruction appended as a final user message. The replayed prefix is byte-identical to the last real request, so a server that reuses a cached prefix for requests sharing that prefix can serve the summary with only the instruction and summary tokens new. How much it hits depends on the server's cache-reuse semantics and the session's checkpoint history: on a basalt v0.9.0 local route, a realistic multi-turn session measured a 96% replay hit (the server resumes at the deepest conversation checkpoint inside the shared prefix and re-prefills only the remainder), while a session that compacts with little checkpoint history behind it — e.g. one huge first request — reuses far less, because no recent checkpoint sits near where the replay diverges. The recorded hit rate below makes this measurable per stack; it matters most on local stacks, where a cold prefill of the full history can take minutes and a hit is the difference between seconds and minutes.
+
+The replayed prefix is byte-identical to the last real request: messages go through the same conversion as the live request path (including image filtering), the previous summary rides in the replayed anchor message instead of being re-embedded in the instruction, and trailing messages are only ever cut from the end to fit the window. The instruction is a clearly labeled user message asking for the structured summary and forbidding tool calls or continuing the task.
+
+The summary request's `usage` is recorded on the compaction result and persisted in the session log (`CompactionEntry.details`: `summaryUsage`, `summaryPath`, `fallbackReason`), so cache hits, misses, and fallbacks are inspectable after the fact. Cache hit rate is `cacheRead / (cacheRead + input)`; when the summary response arrives, the compaction display (TUI loader, dashboard status line) switches to **fast compacting context** above a 90% hit rate and **slow compacting context** at or below it.
 
 Replay is skipped and the serialization fallback is used when:
 
 - An extension has active `context` or `before_provider_request` handlers that would transform the request.
 - The replay response is not a clean summary: a non-`stop` reason (provider error or length truncation), tool-call content, or empty text all fall back.
-- The replay request fails, or the replayed prefix does not fit the context window even after rollback (below).
+- The replay request fails, or the replayed prefix (including the anchor) does not fit the context window even after rollback (below).
 
-If the replayed messages plus instruction plus summary budget would not fit the model's context window, trailing messages are rolled back out of the summary request into the kept tail verbatim — `firstKeptEntryId` moves earlier, so nothing is lost. The new boundary always lands on a valid cut point, never at a tool result whose tool call would be summarized away. If the walk runs off the front of the messages being summarized, the replay is discarded and the fallback runs with the original boundary.
+Every fallback records its reason in `fallbackReason` instead of failing silently.
+
+If the replayed messages plus instruction plus summary budget would not fit the model's context window, trailing messages are rolled back out of the summary request into the kept tail verbatim — `firstKeptEntryId` moves earlier, so nothing is lost. The anchor message is never rolled back. The new boundary always lands on a valid cut point, never at a tool result whose tool call would be summarized away. If the walk runs off the front of the messages being summarized, the replay is discarded and the fallback runs with the original boundary.
 
 **Fallback: message serialization.** When replay is unavailable or rejected, messages are serialized to text via [`serializeConversation()`](https://github.com/aebrer/dreb/blob/master/packages/coding-agent/src/core/compaction/utils.ts):
 

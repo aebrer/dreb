@@ -210,6 +210,10 @@ export interface SessionViewState {
 	entries: TranscriptEntry[];
 	streaming: boolean;
 	compacting: boolean;
+	/** Measured cache-hit speed of the in-flight compaction's summary request,
+	 * once known. Undefined until the summary request completes (and reset on
+	 * the next compaction). */
+	compactionSpeed?: "fast" | "slow";
 	/** Working text for the status line (e.g. current tool + elapsed). */
 	workingText?: string;
 	workingSince?: number;
@@ -491,12 +495,16 @@ export function createStatusLineEntry(entry: Omit<StatusLineEntry, "id" | "dismi
  * flight, even when the start event was consumed before the snapshot barrier
  * and is no longer replayed. The entry is re-created rather than revived,
  * including after dismissal, so re-entering a compacting session restores
- * the indication.
+ * the indication. Once the summary request's cache hit rate is known
+ * (`compaction_summary_usage`), the entry says "fast" or "slow" compacting.
  */
 export function syncCompactionStatusEntry(state: SessionViewState): void {
 	state.statusEntries = state.statusEntries.filter((entry) => entry.key !== "compaction");
 	if (state.compacting) {
-		state.statusEntries.push(createStatusLineEntry({ key: "compaction", text: "compacting context…", tone: "info" }));
+		const speedPrefix = state.compactionSpeed ? `${state.compactionSpeed} ` : "";
+		state.statusEntries.push(
+			createStatusLineEntry({ key: "compaction", text: `${speedPrefix}compacting context…`, tone: "info" }),
+		);
 	}
 }
 
@@ -815,11 +823,13 @@ export function applySessionEvent(state: SessionViewState, event: any): void {
 			// Context-overflow errors are provisional while automatic compaction
 			// recovers the turn, just like provider errors entering auto-retry.
 			if (event.reason === "overflow") clearProviderErrorState(state);
+			state.compactionSpeed = undefined;
 			syncCompactionStatusEntry(state);
 			break;
 		}
 		case "auto_compaction_end": {
 			state.compacting = false;
+			state.compactionSpeed = undefined;
 			syncCompactionStatusEntry(state);
 			const result = event.result as { tokensBefore?: number; summary?: string } | undefined;
 			if (result && !event.aborted) {
@@ -849,6 +859,13 @@ export function applySessionEvent(state: SessionViewState, event: any): void {
 					createStatusLineEntry({ key: "compaction-error", text: String(event.errorMessage), tone: "error" }),
 				);
 			}
+			break;
+		}
+		case "compaction_summary_usage": {
+			// The summary request completed: while finalization runs, say whether
+			// the compaction is fast (prefix cache hit) or slow (cold).
+			state.compactionSpeed = event.fast ? "fast" : "slow";
+			syncCompactionStatusEntry(state);
 			break;
 		}
 		case "auto_retry_start": {

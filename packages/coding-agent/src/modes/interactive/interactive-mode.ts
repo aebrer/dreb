@@ -247,6 +247,10 @@ export class InteractiveMode {
 	private autoCompactionLoader: InlineStatusHandle | undefined = undefined;
 	private autoCompactionEscapeHandler?: () => void;
 
+	// Manual /compact loader (executeCompaction); updated to fast/slow by
+	// compaction_summary_usage events.
+	private manualCompactionLoader: InlineStatusHandle | undefined = undefined;
+
 	// Auto-retry state
 	private retryLoader: InlineStatusHandle | undefined = undefined;
 	private retryEscapeHandler?: () => void;
@@ -1761,6 +1765,7 @@ export class InteractiveMode {
 		this.pendingWorkingMessage = undefined;
 		this.stopInlineStatus();
 		this.autoCompactionLoader = undefined;
+		this.manualCompactionLoader = undefined;
 		this.retryLoader = undefined;
 		if (this.autoCompactionEscapeHandler) {
 			this.defaultEditor.onEscape = this.autoCompactionEscapeHandler;
@@ -2827,6 +2832,17 @@ export class InteractiveMode {
 					this.chatContainer.addChild(new Text(theme.fg("error", event.errorMessage), 1, 0, undefined, true));
 				}
 				void this.flushCompactionQueue({ willRetry: event.willRetry });
+				this.ui.requestRender();
+				break;
+			}
+
+			case "compaction_summary_usage": {
+				// The summary request completed: switch the active compaction
+				// loader to the fast/slow label while finalization runs.
+				const speedLabel = event.fast ? "Fast compacting context..." : "Slow compacting context...";
+				const text = `${speedLabel} (${keyText("app.interrupt")} to cancel)`;
+				const loader = this.autoCompactionLoader ?? this.manualCompactionLoader;
+				loader?.setText(text);
 				this.ui.requestRender();
 				break;
 			}
@@ -5457,6 +5473,8 @@ ${cycleModelForward || cycleModelBackward ? `| \`${cycleModelForward}\` / \`${cy
 		const cancelHint = `(${keyText("app.interrupt")} to cancel)`;
 		const label = isAuto ? `Auto-compacting context... ${cancelHint}` : `Compacting context... ${cancelHint}`;
 		const compactingLoader = this.startInlineLoader("compaction", label);
+		// compaction_summary_usage events switch this label to fast/slow.
+		this.manualCompactionLoader = compactingLoader;
 
 		let result: CompactionResult | undefined;
 
@@ -5482,6 +5500,7 @@ ${cycleModelForward || cycleModelBackward ? `| \`${cycleModelForward}\` / \`${cy
 			}
 		} finally {
 			compactingLoader.stop();
+			this.manualCompactionLoader = undefined;
 			this.statusContainer.clear();
 			this.defaultEditor.onEscape = originalOnEscape;
 		}
