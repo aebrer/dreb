@@ -303,6 +303,18 @@ describe("prepareCompaction — conversation range", () => {
 		} as AssistantMessage;
 	}
 
+	// Tool results with text content, sized like LONG for exact cut positions.
+	function toolResultMessage(text: string): AgentMessage {
+		return {
+			role: "toolResult",
+			toolCallId: "tc-1",
+			toolName: "read",
+			content: [{ type: "text", text }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+	}
+
 	it("first compaction summarizes from the start of the conversation", () => {
 		const u1 = createMessageEntry(createUserMessage(LONG));
 		const a1 = createMessageEntry(bareAssistantMessage(LONG));
@@ -357,6 +369,60 @@ describe("prepareCompaction — conversation range", () => {
 		// tokensBefore covers the whole live context: anchor + kept tail + new.
 		expect(preparation!.tokensBefore).toBe(
 			estimateContextTokens([anchor, u2.message, a2.message, u3.message, a3.message, u4.message, a4.message]).tokens,
+		);
+	});
+
+	it("split turn spanning a compaction entry keeps the entry out of the turn prefix", () => {
+		// Mid-turn shape: a compaction (kept from uPrev) sits inside the turn
+		// after its tool result, and the turn continues after the entry. The cut
+		// lands on a1 in the continuation, splitting the turn across the
+		// compaction entry.
+		const uPrev = createMessageEntry(createUserMessage(LONG));
+		const aPrev = createMessageEntry(bareAssistantMessage(LONG));
+		const u0 = createMessageEntry(createUserMessage(LONG));
+		const a0 = createMessageEntry(bareAssistantMessage(LONG));
+		const tr0 = createMessageEntry(toolResultMessage(LONG));
+		const compaction = createCompactionEntry("PREV SUMMARY", uPrev.id);
+		const a1 = createMessageEntry(bareAssistantMessage(LONG));
+		const tr1 = createMessageEntry(toolResultMessage(LONG));
+		const u1 = createMessageEntry(createUserMessage(LONG));
+		const a2 = createMessageEntry(bareAssistantMessage(LONG));
+		// keepRecentTokens 4500: the backward walk (1000-token messages; the
+		// compaction entry is not a message and adds nothing) stops at tr0, and
+		// the nearest valid cut point at or after it is a1 in the continuation.
+		const settings: CompactionSettings = { enabled: true, reserveTokens: 2048, keepRecentTokens: 4500 };
+
+		const preparation = prepareCompaction([uPrev, aPrev, u0, a0, tr0, compaction, a1, tr1, u1, a2], settings);
+
+		expect(preparation).toBeDefined();
+		expect(preparation!.isSplitTurn).toBe(true);
+		expect(preparation!.summarizeEntryIds).toEqual([uPrev.id, aPrev.id]);
+		expect(preparation!.firstKeptEntryId).toBe(a1.id);
+		// The turn prefix spans the compaction entry, but the entry itself must
+		// stay out: its summary message is the replay anchor, and a copy in the
+		// discarded range would duplicate the summary and diverge the replayed
+		// prefix from the live request at the entry's position.
+		expect(preparation!.turnPrefixEntryIds).toEqual([u0.id, a0.id, tr0.id]);
+		expect(preparation!.turnPrefixMessages).toHaveLength(3);
+		expect(preparation!.turnPrefixMessages.some((m) => m.role === "compactionSummary")).toBe(false);
+		// The summary still rides along as the anchor, not as a range member.
+		expect(preparation!.previousSummary).toBe("PREV SUMMARY");
+		const anchor = createCompactionSummaryMessage("PREV SUMMARY", 10000, compaction.timestamp);
+		expect(preparation!.previousSummaryMessage).toEqual(anchor);
+		// tokensBefore covers the whole live context: anchor + kept tail + new.
+		expect(preparation!.tokensBefore).toBe(
+			estimateContextTokens([
+				anchor,
+				uPrev.message,
+				aPrev.message,
+				u0.message,
+				a0.message,
+				tr0.message,
+				a1.message,
+				tr1.message,
+				u1.message,
+				a2.message,
+			]).tokens,
 		);
 	});
 });

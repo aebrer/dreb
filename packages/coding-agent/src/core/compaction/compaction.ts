@@ -950,6 +950,10 @@ export function prepareCompaction(
 	const turnPrefixEntryIds: string[] = [];
 	if (cutPoint.isSplitTurn) {
 		for (let i = cutPoint.turnStartIndex; i < cutPoint.firstKeptEntryIndex; i++) {
+			// Skip like the range loops above: the compaction entry's summary is
+			// the replay anchor; a copy here would duplicate it in the discarded
+			// range and diverge the replayed prefix from the live request.
+			if (pathEntries[i].type === "compaction") continue;
 			const msg = getMessageFromEntry(pathEntries[i]);
 			if (msg) {
 				turnPrefixMessages.push(msg);
