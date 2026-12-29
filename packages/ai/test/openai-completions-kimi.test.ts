@@ -432,6 +432,38 @@ describe("openai-completions kimi thinkingFormat", () => {
 		expect(historical).not.toHaveProperty("reasoning_details");
 	});
 
+	it.each(["reasoning_content", "reasoning", "reasoning_text"])(
+		"finishes %s before text when both arrive in one delta",
+		async (field) => {
+			mockState.chunks = [
+				{ choices: [{ delta: { [field]: "plan" }, finish_reason: null }] },
+				{ choices: [{ delta: { content: "Hello", [field]: "." }, finish_reason: null }] },
+				{ choices: [{ delta: { content: "!" }, finish_reason: "stop" }] },
+			];
+
+			const stream = streamSimple(
+				KIMI_MODEL,
+				{ messages: [{ role: "user", content: "Hi", timestamp: 0 }] },
+				{ apiKey: "test" },
+			);
+			const ends = [];
+			for await (const event of stream) {
+				if (event.type === "thinking_end" || event.type === "text_end") {
+					ends.push([event.type, event.contentIndex, event.content]);
+				}
+			}
+
+			expect((await stream.result()).content).toEqual([
+				{ type: "thinking", thinking: "plan.", thinkingSignature: field },
+				{ type: "text", text: "Hello!" },
+			]);
+			expect(ends).toEqual([
+				["thinking_end", 0, "plan."],
+				["text_end", 1, "Hello!"],
+			]);
+		},
+	);
+
 	it("parses reasoning_content deltas into thinking before visible text", async () => {
 		mockState.chunks = [
 			{
