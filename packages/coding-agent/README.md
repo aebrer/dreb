@@ -288,7 +288,7 @@ Long sessions can exhaust context windows. Compaction summarizes older messages 
 
 Compaction is lossy. The full history remains in the JSONL file; use `/tree` to revisit. Customize compaction behavior via [extensions](#extensions). See [docs/compaction.md](docs/compaction.md) for internals.
 
-The summary request replays the conversation prefix the server just cached, so compaction normally costs only the instruction and summary tokens. When the summary completes, the TUI and dashboard status show **fast** or **slow** compacting context based on the measured cache hit rate (strictly above / at or below 90%), and the summary request's usage, path, and fallback reason are recorded in the session log.
+The summary request replays the conversation prefix the server just cached, so compaction normally costs only the instruction and summary tokens. When the summary completes, the TUI and dashboard status show **fast** or **slow** compacting context based on the measured cache hit rate (strictly above / at or below 90%), and the summary request's usage, path, and fallback reason are recorded in the session log. The hit rate also stays on the post-compact summary block/card in both surfaces.
 
 ### Tab Title
 
