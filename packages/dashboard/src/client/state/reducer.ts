@@ -84,6 +84,9 @@ export interface SummaryEntry {
 	label: "compaction" | "branch";
 	text: string;
 	tokensBefore?: number;
+	/** Cache hit rate of the summary request; undefined when no summary
+	 * request ran. Only set for compaction summaries. */
+	cacheHitRate?: number;
 }
 
 export interface CustomEntry {
@@ -463,12 +466,13 @@ export function messagesToEntries(messages: MessageLike[]): TranscriptEntry[] {
 			// Persisted compaction summaries ride snapshot messages as their own
 			// role; render them the same way the live auto_compaction_end handler
 			// does so the card survives leaving and re-entering the session view.
-			const m = message as { summary?: string; tokensBefore?: number };
+			const m = message as { summary?: string; tokensBefore?: number; cacheHitRate?: number };
 			entries.push({
 				kind: "summary",
 				label: "compaction",
 				text: m.summary ?? "context compacted",
 				tokensBefore: m.tokensBefore,
+				cacheHitRate: m.cacheHitRate,
 			});
 		}
 	}
@@ -831,7 +835,7 @@ export function applySessionEvent(state: SessionViewState, event: any): void {
 			state.compacting = false;
 			state.compactionSpeed = undefined;
 			syncCompactionStatusEntry(state);
-			const result = event.result as { tokensBefore?: number; summary?: string } | undefined;
+			const result = event.result as { tokensBefore?: number; summary?: string; cacheHitRate?: number } | undefined;
 			if (result && !event.aborted) {
 				const text = result.summary ?? "context compacted";
 				// The same compaction can surface twice when it completes between
@@ -851,6 +855,7 @@ export function applySessionEvent(state: SessionViewState, event: any): void {
 						label: "compaction",
 						text,
 						tokensBefore: result.tokensBefore,
+						cacheHitRate: result.cacheHitRate,
 					});
 				}
 			}

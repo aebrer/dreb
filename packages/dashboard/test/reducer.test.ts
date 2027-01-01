@@ -87,6 +87,19 @@ describe("messagesToEntries — hydration", () => {
 		});
 	});
 
+	it("carries cacheHitRate from compactionSummary messages", () => {
+		const entries = messagesToEntries([
+			{ role: "compactionSummary", summary: "earlier work summarized", tokensBefore: 52410, cacheHitRate: 0.999 },
+		]);
+		expect(entries[0]).toMatchObject({
+			kind: "summary",
+			label: "compaction",
+			text: "earlier work summarized",
+			tokensBefore: 52410,
+			cacheHitRate: 0.999,
+		});
+	});
+
 	it("falls back to a generic compaction summary when the message has no text", () => {
 		const entries = messagesToEntries([{ role: "compactionSummary", tokensBefore: 1000 }]);
 		expect(entries).toEqual([
@@ -819,6 +832,18 @@ describe("applySessionEvent — session-level events", () => {
 		});
 		expect(state.compacting).toBe(false);
 		expect(state.entries[0]).toMatchObject({ kind: "summary", label: "compaction", tokensBefore: 52410 });
+	});
+
+	it("auto_compaction_end carries cacheHitRate onto the summary entry", () => {
+		const state = makeState();
+		applySessionEvent(state, { type: "auto_compaction_start", reason: "threshold" });
+		applySessionEvent(state, {
+			type: "auto_compaction_end",
+			result: { tokensBefore: 52410, summary: "earlier work summarized", cacheHitRate: 0.98 },
+			aborted: false,
+			willRetry: false,
+		});
+		expect(state.entries[0]).toMatchObject({ kind: "summary", label: "compaction", cacheHitRate: 0.98 });
 	});
 
 	it("status line says compacting context until the summary usage lands", () => {

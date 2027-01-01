@@ -64,6 +64,9 @@ export interface CompactionSummaryMessage {
 	summary: string;
 	tokensBefore: number;
 	timestamp: number;
+	/** Cache hit rate of the summary request (cacheRead / (cacheRead + input)).
+	 * Display-only; undefined when no summary request ran. */
+	cacheHitRate?: number;
 }
 
 // Extend CustomAgentMessages via declaration merging
@@ -110,12 +113,14 @@ export function createCompactionSummaryMessage(
 	summary: string,
 	tokensBefore: number,
 	timestamp: string,
+	cacheHitRate?: number,
 ): CompactionSummaryMessage {
 	return {
 		role: "compactionSummary",
 		summary: summary,
 		tokensBefore,
 		timestamp: new Date(timestamp).getTime(),
+		cacheHitRate,
 	};
 }
 

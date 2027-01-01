@@ -2824,6 +2824,7 @@ export class InteractiveMode {
 						tokensBefore: event.result.tokensBefore,
 						summary: event.result.summary,
 						timestamp: Date.now(),
+						cacheHitRate: event.result.cacheHitRate,
 					});
 					this.footer.invalidate();
 				} else if (event.errorMessage) {
@@ -5487,7 +5488,12 @@ ${cycleModelForward || cycleModelBackward ? `| \`${cycleModelForward}\` / \`${cy
 			this.ui.recommitAll();
 
 			// Add compaction component at bottom so user sees it without scrolling
-			const msg = createCompactionSummaryMessage(result.summary, result.tokensBefore, new Date().toISOString());
+			const msg = createCompactionSummaryMessage(
+				result.summary,
+				result.tokensBefore,
+				new Date().toISOString(),
+				result.cacheHitRate,
+			);
 			this.addMessageToChat(msg);
 
 			this.footer.invalidate();

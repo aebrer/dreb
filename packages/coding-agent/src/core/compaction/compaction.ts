@@ -95,7 +95,12 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 		return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);
 	}
 	if (entry.type === "compaction") {
-		return createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp);
+		return createCompactionSummaryMessage(
+			entry.summary,
+			entry.tokensBefore,
+			entry.timestamp,
+			compactionCacheHitRate(entry.details),
+		);
 	}
 	return undefined;
 }
@@ -114,6 +119,9 @@ export interface CompactionResult<T = unknown> {
 	fallbackReason?: string;
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
 	details?: T;
+	/** Cache hit rate of the summary request. Undefined when no summary
+	 * request ran (extension-provided compaction). */
+	cacheHitRate?: number;
 }
 
 /**
@@ -132,6 +140,16 @@ export const FAST_COMPACTION_HIT_RATE = 0.9;
 /** True when the summary request's cache hit rate is strictly above 90%. */
 export function isFastCompaction(usage: Usage | undefined): boolean {
 	return computeCacheHitRate(usage) > FAST_COMPACTION_HIT_RATE;
+}
+
+/**
+ * Cache hit rate from a persisted compaction entry's `details`, or undefined
+ * when the entry carries no summary usage (no summary request ran, or the
+ * entry predates usage recording). Distinguishes "no request" from a cold miss.
+ */
+export function compactionCacheHitRate(details: unknown): number | undefined {
+	const summaryUsage = (details as CompactionDetails | undefined)?.summaryUsage;
+	return summaryUsage ? computeCacheHitRate(summaryUsage) : undefined;
 }
 
 // ============================================================================

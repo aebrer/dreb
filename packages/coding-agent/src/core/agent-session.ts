@@ -3094,6 +3094,7 @@ export class AgentSession {
 			let firstKeptEntryId: string;
 			let tokensBefore: number;
 			let details: unknown;
+			let cacheHitRate: number | undefined;
 
 			if (extensionCompaction) {
 				// Extension provided compaction content
@@ -3101,6 +3102,7 @@ export class AgentSession {
 				firstKeptEntryId = extensionCompaction.firstKeptEntryId;
 				tokensBefore = extensionCompaction.tokensBefore;
 				details = extensionCompaction.details;
+				if (extensionCompaction.usage) cacheHitRate = computeCacheHitRate(extensionCompaction.usage);
 			} else {
 				// Generate compaction result
 				const result = await compact(
@@ -3117,6 +3119,7 @@ export class AgentSession {
 				firstKeptEntryId = result.firstKeptEntryId;
 				tokensBefore = result.tokensBefore;
 				details = result.details;
+				if (result.usage) cacheHitRate = computeCacheHitRate(result.usage);
 			}
 
 			if (this._compactionAbortController.signal.aborted) {
@@ -3151,6 +3154,7 @@ export class AgentSession {
 				firstKeptEntryId,
 				tokensBefore,
 				details,
+				cacheHitRate,
 			};
 		} finally {
 			this._compactionAbortController = undefined;
@@ -3500,6 +3504,7 @@ export class AgentSession {
 			let firstKeptEntryId: string;
 			let tokensBefore: number;
 			let details: unknown;
+			let cacheHitRate: number | undefined;
 
 			if (extensionCompaction) {
 				// Extension provided compaction content
@@ -3507,6 +3512,7 @@ export class AgentSession {
 				firstKeptEntryId = extensionCompaction.firstKeptEntryId;
 				tokensBefore = extensionCompaction.tokensBefore;
 				details = extensionCompaction.details;
+				if (extensionCompaction.usage) cacheHitRate = computeCacheHitRate(extensionCompaction.usage);
 			} else {
 				// Generate compaction result
 				const compactResult = await compact(
@@ -3523,6 +3529,7 @@ export class AgentSession {
 				firstKeptEntryId = compactResult.firstKeptEntryId;
 				tokensBefore = compactResult.tokensBefore;
 				details = compactResult.details;
+				if (compactResult.usage) cacheHitRate = computeCacheHitRate(compactResult.usage);
 			}
 
 			if (this._autoCompactionAbortController.signal.aborted) {
@@ -3563,6 +3570,7 @@ export class AgentSession {
 				firstKeptEntryId,
 				tokensBefore,
 				details,
+				cacheHitRate,
 			};
 
 			// Rebuilding from persisted entries can reintroduce the assistant error

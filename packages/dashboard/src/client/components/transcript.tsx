@@ -917,6 +917,10 @@ function EntryView(props: {
 								{" "}
 								— {(props.entry as { tokensBefore?: number }).tokensBefore!.toLocaleString()} tokens summarized
 							</Show>
+							<Show when={(props.entry as { cacheHitRate?: number }).cacheHitRate !== undefined}>
+								{" "}
+								— {((props.entry as { cacheHitRate?: number }).cacheHitRate! * 100).toFixed(1)}% cache hit
+							</Show>
 						</summary>
 						<div class="entry-body" style={{ "margin-top": "8px" }}>
 							{(props.entry as { text: string }).text}
