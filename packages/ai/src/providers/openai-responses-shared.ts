@@ -302,6 +302,17 @@ export async function processResponsesStream<TApi extends Api>(
 	let currentBlock: ThinkingContent | TextContent | (ToolCall & { partialJson: string }) | null = null;
 	const blocks = output.content;
 	const blockIndex = () => blocks.length - 1;
+	// Open message items by id. Some Responses bridges start a reasoning item while a message item is still open and
+	// only complete the message afterwards, so message events are routed by their own item id when it is known.
+	const openMessages = new Map<string, { item: ResponseOutputMessage; block: TextContent }>();
+	const resolveMessage = (itemId: string | undefined) => {
+		const known = itemId ? openMessages.get(itemId) : undefined;
+		if (known) return known;
+		if (currentItem?.type === "message" && currentBlock?.type === "text") {
+			return { item: currentItem, block: currentBlock };
+		}
+		return null;
+	};
 	let receivedResponseCompleted = false;
 
 	for await (const event of openaiStream) {
@@ -317,6 +328,7 @@ export async function processResponsesStream<TApi extends Api>(
 			} else if (item.type === "message") {
 				currentItem = item;
 				currentBlock = { type: "text", text: "" };
+				if (item.id) openMessages.set(item.id, { item, block: currentBlock });
 				output.content.push(currentBlock);
 				stream.push({ type: "text_start", contentIndex: blockIndex(), partial: output });
 			} else if (item.type === "function_call") {
@@ -367,42 +379,45 @@ export async function processResponsesStream<TApi extends Api>(
 				}
 			}
 		} else if (event.type === "response.content_part.added") {
-			if (currentItem?.type === "message") {
-				currentItem.content = currentItem.content || [];
+			const target = (event.item_id ? openMessages.get(event.item_id)?.item : undefined) ?? currentItem;
+			if (target?.type === "message") {
+				target.content = target.content || [];
 				// Filter out ReasoningText, only accept output_text and refusal
 				if (event.part.type === "output_text" || event.part.type === "refusal") {
-					currentItem.content.push(event.part);
+					target.content.push(event.part);
 				}
 			}
 		} else if (event.type === "response.output_text.delta") {
-			if (currentItem?.type === "message" && currentBlock?.type === "text") {
-				if (!currentItem.content || currentItem.content.length === 0) {
+			const target = resolveMessage(event.item_id);
+			if (target) {
+				if (!target.item.content || target.item.content.length === 0) {
 					continue;
 				}
-				const lastPart = currentItem.content[currentItem.content.length - 1];
+				const lastPart = target.item.content[target.item.content.length - 1];
 				if (lastPart?.type === "output_text") {
-					currentBlock.text += event.delta;
+					target.block.text += event.delta;
 					lastPart.text += event.delta;
 					stream.push({
 						type: "text_delta",
-						contentIndex: blockIndex(),
+						contentIndex: output.content.indexOf(target.block),
 						delta: event.delta,
 						partial: output,
 					});
 				}
 			}
 		} else if (event.type === "response.refusal.delta") {
-			if (currentItem?.type === "message" && currentBlock?.type === "text") {
-				if (!currentItem.content || currentItem.content.length === 0) {
+			const target = resolveMessage(event.item_id);
+			if (target) {
+				if (!target.item.content || target.item.content.length === 0) {
 					continue;
 				}
-				const lastPart = currentItem.content[currentItem.content.length - 1];
+				const lastPart = target.item.content[target.item.content.length - 1];
 				if (lastPart?.type === "refusal") {
-					currentBlock.text += event.delta;
+					target.block.text += event.delta;
 					lastPart.refusal += event.delta;
 					stream.push({
 						type: "text_delta",
-						contentIndex: blockIndex(),
+						contentIndex: output.content.indexOf(target.block),
 						delta: event.delta,
 						partial: output,
 					});
@@ -437,16 +452,18 @@ export async function processResponsesStream<TApi extends Api>(
 					partial: output,
 				});
 				currentBlock = null;
-			} else if (item.type === "message" && currentBlock?.type === "text") {
-				currentBlock.text = item.content.map((c) => (c.type === "output_text" ? c.text : c.refusal)).join("");
-				currentBlock.textSignature = encodeTextSignatureV1(item.id, item.phase ?? undefined);
+			} else if (item.type === "message" && resolveMessage(item.id)) {
+				const target = resolveMessage(item.id)!;
+				target.block.text = item.content.map((c) => (c.type === "output_text" ? c.text : c.refusal)).join("");
+				target.block.textSignature = encodeTextSignatureV1(item.id, item.phase ?? undefined);
 				stream.push({
 					type: "text_end",
-					contentIndex: blockIndex(),
-					content: currentBlock.text,
+					contentIndex: output.content.indexOf(target.block),
+					content: target.block.text,
 					partial: output,
 				});
-				currentBlock = null;
+				if (item.id) openMessages.delete(item.id);
+				if (currentBlock === target.block) currentBlock = null;
 			} else if (item.type === "function_call") {
 				const args =
 					currentBlock?.type === "toolCall" && currentBlock.partialJson
